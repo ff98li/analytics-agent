@@ -1,0 +1,64 @@
+{
+  "schema_version": "fixture-requests/v1",
+  "description": "Three structurally distinct, fully representable fixture requests for software composition tests. These are test doubles, not real cases or real model evidence.",
+  "requests": [
+    {
+      "case_id": "fixture-a-news-summary",
+      "request": "Summarize the three stored AAPL news articles with the lowest article ids, privately.",
+      "context_ref": "fixture",
+      "allowed_inputs": [
+        {"name": "symbols", "type": "text", "binding": {"kind": "literal_list", "values": ["AAPL", "NVDA"]}},
+        {"name": "row_limits", "type": "integer", "binding": {"kind": "range", "lo": 1, "hi": 10}}
+      ],
+      "output_needs": [
+        {"name": "summary", "description": "A short summary of the selected articles.", "format": "text", "nullable": false},
+        {"name": "selection", "description": "The selected article ids, titles and urls.", "format": "json", "nullable": false}
+      ],
+      "policy": {"policy_version": "privacy-v0.2", "execution_domain": "LOCAL_TRUSTED", "forbidden_capabilities": ["external_network", "shell", "host_path"]},
+      "split": "dev",
+      "retrieval_eligible": false,
+      "annotation_status": "draft_by_agent",
+      "human_review": {"status": "pending", "reviewer": null, "reviewed_at": null, "decision": null},
+      "source_attribution": "Synthetic fixture request; development protocol composition a."
+    },
+    {
+      "case_id": "fixture-b-entity-comparison",
+      "request": "For AAPL and NVDA in the window [2025-03-01T00:00:00Z, 2025-04-01T00:00:00Z), compute each symbol's percentage return from first observed open to last observed close, and the NVDA-minus-AAPL difference in percentage points. This fixture assumes both symbols have bars in the window; absent-entity handling is out of scope here.",
+      "context_ref": "fixture",
+      "allowed_inputs": [
+        {"name": "symbols", "type": "text", "binding": {"kind": "literal_list", "values": ["AAPL", "NVDA"]}},
+        {"name": "window", "type": "timestamp", "binding": {"kind": "literal_list", "values": ["2025-03-01T00:00:00Z", "2025-04-01T00:00:00Z"]}}
+      ],
+      "output_needs": [
+        {"name": "aapl_return", "description": "AAPL percentage return; null when endpoints are missing or the first open is zero.", "format": "number", "nullable": true},
+        {"name": "nvda_return", "description": "NVDA percentage return; null when endpoints are missing or the first open is zero.", "format": "number", "nullable": true},
+        {"name": "difference", "description": "NVDA return minus AAPL return in percentage points.", "format": "number", "nullable": true}
+      ],
+      "policy": {"policy_version": "privacy-v0.2", "execution_domain": "LOCAL_TRUSTED", "forbidden_capabilities": ["external_network", "shell", "host_path"]},
+      "split": "dev",
+      "retrieval_eligible": false,
+      "annotation_status": "draft_by_agent",
+      "human_review": {"status": "pending", "reviewer": null, "reviewed_at": null, "decision": null},
+      "source_attribution": "Synthetic fixture request; development protocol composition b; both-groups-present assumption review-accepted for this fixture only."
+    },
+    {
+      "case_id": "fixture-c-dual-synthesis",
+      "request": "Independently select the three stored NVDA news articles with the lowest article ids and the stored NVDA income statement rows with period Q3, then combine both branches into one asynchronous snapshot. Make no uniqueness or date-ordering claims.",
+      "context_ref": "fixture",
+      "allowed_inputs": [
+        {"name": "symbols", "type": "text", "binding": {"kind": "literal_list", "values": ["AAPL", "NVDA"]}},
+        {"name": "period", "type": "text", "binding": {"kind": "literal_list", "values": ["Q1", "Q2", "Q3", "Q4"]}}
+      ],
+      "output_needs": [
+        {"name": "snapshot", "description": "A combined asynchronous snapshot text.", "format": "text", "nullable": false},
+        {"name": "sources", "description": "The news and statement evidence consumed by the snapshot.", "format": "json", "nullable": false}
+      ],
+      "policy": {"policy_version": "privacy-v0.2", "execution_domain": "LOCAL_TRUSTED", "forbidden_capabilities": ["external_network", "shell", "host_path"]},
+      "split": "dev",
+      "retrieval_eligible": false,
+      "annotation_status": "draft_by_agent",
+      "human_review": {"status": "pending", "reviewer": null, "reviewed_at": null, "decision": null},
+      "source_attribution": "Synthetic fixture request; development protocol composition c; Q3 is a synthetic fixture value, no physical quarter vocabulary verified."
+    }
+  ]
+}

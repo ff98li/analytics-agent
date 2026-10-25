@@ -1,0 +1,10 @@
+{
+  "scope_version": "phase2-scope/v0.1",
+  "allowed_entities": ["AAPL", "NVDA"],
+  "allowed_data_sources": [
+    "lumilake_demo.financial_income_statement"
+  ],
+  "output_bucket": "lumilake-private",
+  "output_prefix": "runs/",
+  "max_compare_entities": 2
+}

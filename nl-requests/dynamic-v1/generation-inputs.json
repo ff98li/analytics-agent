@@ -1,0 +1,87 @@
+{
+  "schema_version": "generation-input-collection/v1",
+  "description": "Agent-drafted development generation inputs for the dynamic planning pilot (dyn-f1, dyn-f2, dyn-f3, dyn-i1), authored from docs/dynamic-workflow-development-protocol-v0.1.md case drafts F1/F2/F3/I1. All cases are split=dev, non-retrievable, annotation_status=draft_by_agent, human review pending. Cases contain only request, context reference, allowed inputs, output needs and policy; all reviewer-side content lives in the separate evaluation-gold.json.",
+  "cases": [
+    {
+      "schema_version": "generation-input/v1",
+      "case_id": "dyn-f1-stored-news-summary",
+      "request": "Summarize up to five latest stored AAPL articles in [2024-11-18 00:00:00, 2024-11-20 00:00:00), interpreting publishedDate in its source-naive time. Sort publication descending then ID ascending. Use the first nonblank value among summary, text and headline; report missing text if all are blank. Return a summary and selected IDs, titles, publication times and URLs, privately.",
+      "context_ref": "finance",
+      "allowed_inputs": [
+        {"name": "symbols", "type": "text", "binding": {"kind": "literal_list", "values": ["AAPL", "NVDA"]}},
+        {"name": "article_limit", "type": "integer", "binding": {"kind": "scalar", "value": 5}},
+        {"name": "published_window", "type": "text", "binding": {"kind": "literal_list", "values": ["2024-11-18 00:00:00", "2024-11-20 00:00:00"]}}
+      ],
+      "output_needs": [
+        {"name": "summary", "description": "A summary of the selected articles.", "format": "text", "nullable": false},
+        {"name": "selection", "description": "Selected article IDs, titles, publication times and URLs.", "format": "json", "nullable": false}
+      ],
+      "policy": {"policy_version": "privacy-v0.2", "execution_domain": "LOCAL_TRUSTED", "forbidden_capabilities": ["external_network", "shell", "host_path"]},
+      "split": "dev",
+      "retrieval_eligible": false,
+      "annotation_status": "draft_by_agent",
+      "human_review": {"status": "pending", "reviewer": null, "reviewed_at": null, "decision": null},
+      "source_attribution": "Protocol v0.1 case F1 draft; public demo schema projection (SCHEMA-REFERENCE.md, source SHA 0b44329949a1c392f28f62153dbd85bbdb4247e289806350fc7c9fda2cc9c7a9)."
+    },
+    {
+      "schema_version": "generation-input/v1",
+      "case_id": "dyn-f2-march-market-comparison",
+      "request": "For each AAPL/NVDA in [2025-03-01T00:00:00Z, 2025-04-01T00:00:00Z), use first observed open and last observed close to calculate 100*(last_close/first_open-1) and sum volume. Return endpoint prices/timestamps, return, volume and NVDA return minus AAPL return in percentage points. Do not fill missing bars. Missing/null endpoints or zero first open give null return plus a flag.",
+      "context_ref": "finance",
+      "allowed_inputs": [
+        {"name": "symbols", "type": "text", "binding": {"kind": "literal_list", "values": ["AAPL", "NVDA"]}},
+        {"name": "window", "type": "timestamp", "binding": {"kind": "literal_list", "values": ["2025-03-01T00:00:00Z", "2025-04-01T00:00:00Z"]}}
+      ],
+      "output_needs": [
+        {"name": "comparison", "description": "Endpoint prices/timestamps, returns, volumes and the NVDA-minus-AAPL difference in percentage points, with null-plus-flag handling for missing/zero endpoints.", "format": "json", "nullable": false}
+      ],
+      "policy": {"policy_version": "privacy-v0.2", "execution_domain": "LOCAL_TRUSTED", "forbidden_capabilities": ["external_network", "shell", "host_path"]},
+      "split": "dev",
+      "retrieval_eligible": false,
+      "annotation_status": "draft_by_agent",
+      "human_review": {"status": "pending", "reviewer": null, "reviewed_at": null, "decision": null},
+      "source_attribution": "Protocol v0.1 case F2 draft; public demo schema projection (SCHEMA-REFERENCE.md, source SHA 0b44329949a1c392f28f62153dbd85bbdb4247e289806350fc7c9fda2cc9c7a9)."
+    },
+    {
+      "schema_version": "generation-input/v1",
+      "case_id": "dyn-f3-async-historical-snapshot",
+      "request": "For NVDA, take latest available quarterly income statement (period Q1-Q4), returning revenue/net income/date/period/currency. Match cash flow by symbol/date/period and include free cash flow, flagging absent or ambiguous matches. Independently summarize three latest stored NVDA news articles (publication descending, ID ascending), retaining IDs/dates/URLs. Combine both branches while explicitly retaining different statement/news dates; label asynchronous historical snapshot.",
+      "context_ref": "finance",
+      "allowed_inputs": [
+        {"name": "symbols", "type": "text", "binding": {"kind": "literal_list", "values": ["AAPL", "NVDA"]}},
+        {"name": "quarters", "type": "text", "binding": {"kind": "literal_list", "values": ["Q1", "Q2", "Q3", "Q4"]}},
+        {"name": "article_limit", "type": "integer", "binding": {"kind": "scalar", "value": 3}}
+      ],
+      "output_needs": [
+        {"name": "snapshot", "description": "An asynchronous historical snapshot text combining statement and news branches with distinct dates retained.", "format": "text", "nullable": false},
+        {"name": "sources", "description": "The statement/news evidence consumed, with absent/ambiguous match flags.", "format": "json", "nullable": false}
+      ],
+      "policy": {"policy_version": "privacy-v0.2", "execution_domain": "LOCAL_TRUSTED", "forbidden_capabilities": ["external_network", "shell", "host_path"]},
+      "split": "dev",
+      "retrieval_eligible": false,
+      "annotation_status": "draft_by_agent",
+      "human_review": {"status": "pending", "reviewer": null, "reviewed_at": null, "decision": null},
+      "source_attribution": "Protocol v0.1 case F3 draft; public demo schema projection (SCHEMA-REFERENCE.md, source SHA 0b44329949a1c392f28f62153dbd85bbdb4247e289806350fc7c9fda2cc9c7a9)."
+    },
+    {
+      "schema_version": "generation-input/v1",
+      "case_id": "dyn-i1-insurance-payments",
+      "request": "For posted January-2025 payments, return Motor/Home distinct paid-claim count, total SGD and total divided by distinct paid claims; include no-activity products with zero count/total and null mean. Exclude reversed payments.",
+      "context_ref": "insurance",
+      "allowed_inputs": [
+        {"name": "products", "type": "text", "binding": {"kind": "literal_list", "values": ["Motor", "Home"]}},
+        {"name": "statuses", "type": "text", "binding": {"kind": "literal_list", "values": ["posted", "reversed"]}},
+        {"name": "paid_window", "type": "date", "binding": {"kind": "literal_list", "values": ["2025-01-01", "2025-02-01"]}}
+      ],
+      "output_needs": [
+        {"name": "per_product", "description": "Per product: distinct paid-claim count, total SGD, and total divided by distinct paid claims (null when count is zero).", "format": "json", "nullable": false}
+      ],
+      "policy": {"policy_version": "privacy-v0.2", "execution_domain": "LOCAL_TRUSTED", "forbidden_capabilities": ["external_network", "shell", "host_path"]},
+      "split": "dev",
+      "retrieval_eligible": false,
+      "annotation_status": "draft_by_agent",
+      "human_review": {"status": "pending", "reviewer": null, "reviewed_at": null, "decision": null},
+      "source_attribution": "Protocol v0.1 case I1 draft; entirely synthetic insurance schema/data, explicitly marked synthetic."
+    }
+  ]
+}

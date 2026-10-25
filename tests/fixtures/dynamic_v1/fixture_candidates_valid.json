@@ -1,0 +1,72 @@
+{
+  "schema_version": "fixture-candidates/v1",
+  "description": "Scripted valid dynamic-plan/v1 candidates for the three fixture requests. Test doubles only; never real model output or evidence.",
+  "candidates": {
+    "fixture-a-news-summary": {
+      "schema_version": "dynamic-plan/v1",
+      "disposition": "generate",
+      "nodes": [
+        {"node_id": "news_scan", "op": "scan", "inputs": [], "params": {"op": "scan", "table": "news"}},
+        {"node_id": "filter_symbol", "op": "filter", "inputs": ["news_scan"], "params": {"op": "filter", "predicates": [{"column": "symbol", "op": "eq", "value": "AAPL"}]}},
+        {"node_id": "sort_id", "op": "sort", "inputs": ["filter_symbol"], "params": {"op": "sort", "keys": [{"column": "id", "direction": "asc"}]}},
+        {"node_id": "limit_rows", "op": "limit", "inputs": ["sort_id"], "params": {"op": "limit", "count": 3}},
+        {"node_id": "project_cols", "op": "project", "inputs": ["limit_rows"], "params": {"op": "project", "columns": ["id", "title", "url"]}},
+        {"node_id": "summarize_news", "op": "summarize", "inputs": ["project_cols"], "params": {"op": "summarize", "instruction": "Summarize the selected AAPL articles; include ids, titles and urls in the selection field.", "output_fields": [{"name": "summary", "type": "text"}, {"name": "selection", "type": "json"}]}}
+      ],
+      "outputs": [
+        {"name": "summary", "from": "summarize_news", "field": "summary", "nullable": false},
+        {"name": "selection", "from": "summarize_news", "field": "selection", "nullable": false}
+      ],
+      "unsupported": [],
+      "unresolved": [],
+      "private_scope": "private"
+    },
+    "fixture-b-entity-comparison": {
+      "schema_version": "dynamic-plan/v1",
+      "disposition": "generate",
+      "nodes": [
+        {"node_id": "scan_ohlc", "op": "scan", "inputs": [], "params": {"op": "scan", "table": "ohlc"}},
+        {"node_id": "filter_window", "op": "filter", "inputs": ["scan_ohlc"], "params": {"op": "filter", "predicates": [{"column": "symbol", "op": "in", "values": ["AAPL", "NVDA"]}, {"column": "timestamp", "op": "ge", "value": "2025-03-01T00:00:00Z"}, {"column": "timestamp", "op": "lt", "value": "2025-04-01T00:00:00Z"}]}},
+        {"node_id": "agg_by_symbol", "op": "aggregate", "inputs": ["filter_window"], "params": {"op": "aggregate", "group_by": ["symbol"], "measures": [{"name": "first_open", "func": "first", "column": "open", "declared_type": "number", "order_by": [{"column": "timestamp", "direction": "asc"}]}, {"name": "last_close", "func": "last", "column": "close", "declared_type": "number", "order_by": [{"column": "timestamp", "direction": "asc"}]}]}},
+        {"node_id": "aapl_branch", "op": "filter", "inputs": ["agg_by_symbol"], "params": {"op": "filter", "predicates": [{"column": "symbol", "op": "eq", "value": "AAPL"}]}},
+        {"node_id": "nvda_branch", "op": "filter", "inputs": ["agg_by_symbol"], "params": {"op": "filter", "predicates": [{"column": "symbol", "op": "eq", "value": "NVDA"}]}},
+        {"node_id": "aapl_project", "op": "project", "inputs": ["aapl_branch"], "params": {"op": "project", "columns": ["first_open", "last_close"], "rename": {"first_open": "aapl_first_open", "last_close": "aapl_last_close"}}},
+        {"node_id": "nvda_project", "op": "project", "inputs": ["nvda_branch"], "params": {"op": "project", "columns": ["first_open", "last_close"], "rename": {"first_open": "nvda_first_open", "last_close": "nvda_last_close"}}},
+        {"node_id": "aapl_derive", "op": "derive", "inputs": ["aapl_project"], "params": {"op": "derive", "columns": [{"name": "k", "declared_type": "integer", "expr": {"kind": "literal", "value_type": "integer", "value": 1}}, {"name": "ret", "declared_type": "number", "expr": {"kind": "binary", "operator": "multiply", "operands": [{"kind": "literal", "value_type": "number", "value": 100}, {"kind": "binary", "operator": "subtract", "operands": [{"kind": "binary", "operator": "divide", "operands": [{"kind": "column", "name": "aapl_last_close"}, {"kind": "column", "name": "aapl_first_open"}]}, {"kind": "literal", "value_type": "number", "value": 1}]}]}}]}},
+        {"node_id": "nvda_derive", "op": "derive", "inputs": ["nvda_project"], "params": {"op": "derive", "columns": [{"name": "k_b", "declared_type": "integer", "expr": {"kind": "literal", "value_type": "integer", "value": 1}}, {"name": "nvda_ret", "declared_type": "number", "expr": {"kind": "binary", "operator": "multiply", "operands": [{"kind": "literal", "value_type": "number", "value": 100}, {"kind": "binary", "operator": "subtract", "operands": [{"kind": "binary", "operator": "divide", "operands": [{"kind": "column", "name": "nvda_last_close"}, {"kind": "column", "name": "nvda_first_open"}]}, {"kind": "literal", "value_type": "number", "value": 1}]}]}}]}},
+        {"node_id": "join_entities", "op": "join", "inputs": ["aapl_derive", "nvda_derive"], "params": {"op": "join", "how": "inner", "keys": [{"left_column": "k", "right_column": "k_b"}]}},
+        {"node_id": "derive_diff", "op": "derive", "inputs": ["join_entities"], "params": {"op": "derive", "columns": [{"name": "difference_pp", "declared_type": "number", "expr": {"kind": "binary", "operator": "subtract", "operands": [{"kind": "column", "name": "nvda_ret"}, {"kind": "column", "name": "ret"}]}}]}}
+      ],
+      "outputs": [
+        {"name": "aapl_return", "from": "aapl_derive", "field": "ret", "nullable": true},
+        {"name": "nvda_return", "from": "nvda_derive", "field": "nvda_ret", "nullable": true},
+        {"name": "difference", "from": "derive_diff", "field": "difference_pp", "nullable": true}
+      ],
+      "unsupported": [],
+      "unresolved": [],
+      "private_scope": "private"
+    },
+    "fixture-c-dual-synthesis": {
+      "schema_version": "dynamic-plan/v1",
+      "disposition": "generate",
+      "nodes": [
+        {"node_id": "news_scan", "op": "scan", "inputs": [], "params": {"op": "scan", "table": "news"}},
+        {"node_id": "news_filter", "op": "filter", "inputs": ["news_scan"], "params": {"op": "filter", "predicates": [{"column": "symbol", "op": "eq", "value": "NVDA"}]}},
+        {"node_id": "news_sort", "op": "sort", "inputs": ["news_filter"], "params": {"op": "sort", "keys": [{"column": "id", "direction": "asc"}]}},
+        {"node_id": "news_limit", "op": "limit", "inputs": ["news_sort"], "params": {"op": "limit", "count": 3}},
+        {"node_id": "news_project", "op": "project", "inputs": ["news_limit"], "params": {"op": "project", "columns": ["id", "title", "url"]}},
+        {"node_id": "income_scan", "op": "scan", "inputs": [], "params": {"op": "scan", "table": "income"}},
+        {"node_id": "income_filter", "op": "filter", "inputs": ["income_scan"], "params": {"op": "filter", "predicates": [{"column": "symbol", "op": "eq", "value": "NVDA"}, {"column": "period", "op": "eq", "value": "Q3"}]}},
+        {"node_id": "income_project", "op": "project", "inputs": ["income_filter"], "params": {"op": "project", "columns": ["date", "period", "reportedCurrency", "revenue", "netIncome"]}},
+        {"node_id": "synthesize_snapshot", "op": "synthesize", "inputs": ["news_project", "income_project"], "params": {"op": "synthesize", "instruction": "Combine the selected NVDA news and the Q3 income rows into one asynchronous snapshot; retain distinct dates and make no uniqueness claims.", "output_fields": [{"name": "snapshot", "type": "text"}, {"name": "sources", "type": "json"}]}}
+      ],
+      "outputs": [
+        {"name": "snapshot", "from": "synthesize_snapshot", "field": "snapshot", "nullable": false},
+        {"name": "sources", "from": "synthesize_snapshot", "field": "sources", "nullable": false}
+      ],
+      "unsupported": [],
+      "unresolved": [],
+      "private_scope": "private"
+    }
+  }
+}

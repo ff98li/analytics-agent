@@ -1,0 +1,14 @@
+{
+  "case_id": "p2-cat-fix-002",
+  "request": "Compare AAPL and NVDA fundamentals and market context.",
+  "disposition": "generate",
+  "family": "compare",
+  "entities": ["AAPL", "NVDA"],
+  "template_id": "project.compare-v2",
+  "catalog_version": "phase2-catalog/v0.1",
+  "equivalence_version": "job-spec-equivalence/v1",
+  "edit_spec": [{"action": "set_flag", "flag": "include_market_context", "value": true}],
+  "bindings": {"symbols": {"kind": "literal_list", "values": ["AAPL", "NVDA"]}},
+  "output_spec": {"storage_class": "USER_PRIVATE", "bucket": "lumilake-private", "prefix": "runs/"},
+  "policy_constraints": {"execution_domain": "LOCAL_TRUSTED", "forbidden_capabilities": ["external_network", "shell", "host_path"]}
+}

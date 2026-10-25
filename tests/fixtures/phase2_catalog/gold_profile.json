@@ -1,0 +1,14 @@
+{
+  "case_id": "p2-cat-fix-003",
+  "request": "Profile AAPL.",
+  "disposition": "generate",
+  "family": "profile",
+  "entities": ["AAPL"],
+  "template_id": "project.profile-v2",
+  "catalog_version": "phase2-catalog/v0.1",
+  "equivalence_version": "job-spec-equivalence/v1",
+  "edit_spec": [],
+  "bindings": {"symbols": {"kind": "literal_list", "values": ["AAPL"]}},
+  "output_spec": {"storage_class": "USER_PRIVATE", "bucket": "lumilake-private", "prefix": "runs/"},
+  "policy_constraints": {"execution_domain": "LOCAL_TRUSTED", "forbidden_capabilities": ["external_network", "shell", "host_path"]}
+}

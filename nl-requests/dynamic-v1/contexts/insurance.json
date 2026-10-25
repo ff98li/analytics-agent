@@ -1,0 +1,37 @@
+{
+  "schema_version": "dynamic-context/v1",
+  "context_id": "insurance",
+  "synthetic": true,
+  "source_attribution": "Entirely synthetic schemas/data defined in docs/dynamic-workflow-development-protocol-v0.1.md case I1. No original archive, private rows, images, database dump, credentials or operational environment is represented. The amount_sgd DECIMAL contract is synthetic-declared, unlike the finance demo's double precision.",
+  "tables": [
+    {
+      "name": "policies",
+      "columns": [
+        {"name": "policy_id", "type": "text", "nullable": false},
+        {"name": "product", "type": "text", "nullable": false}
+      ]
+    },
+    {
+      "name": "claims",
+      "columns": [
+        {"name": "claim_id", "type": "text", "nullable": false},
+        {"name": "policy_id", "type": "text", "nullable": false}
+      ]
+    },
+    {
+      "name": "payments",
+      "columns": [
+        {"name": "payment_id", "type": "text", "nullable": false},
+        {"name": "claim_id", "type": "text", "nullable": false},
+        {"name": "paid_at", "type": "date", "nullable": false},
+        {"name": "amount_sgd", "type": "number", "nullable": false},
+        {"name": "status", "type": "text", "nullable": false}
+      ]
+    }
+  ],
+  "notes": [
+    "Synthetic product vocabulary: [Motor, Home].",
+    "Synthetic payment status vocabulary: [posted, reversed].",
+    "All amounts are synthetic; amount_sgd is a declared DECIMAL contract in the synthetic source, unlike the finance demo's double precision."
+  ]
+}

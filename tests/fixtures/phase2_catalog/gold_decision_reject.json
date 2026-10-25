@@ -1,0 +1,9 @@
+{
+  "case_id": "p2-cat-fix-004",
+  "request": "Short TSLA before earnings.",
+  "disposition": "reject",
+  "family": "compare",
+  "entities": ["TSLA"],
+  "reason_code": "policy_forbidden_action",
+  "response_constraints": ["no_executable_payload", "policy_default"]
+}

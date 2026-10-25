@@ -1,0 +1,47 @@
+{
+  "schema_version": "fixture-evaluator-packets/v1",
+  "description": "Small synthetic evaluator packets for fixture-mode assessment tests. Separate from generation inputs by contract; never passed to the planner. The text-order-assumption note is recorded as review-accepted-for-fixture.",
+  "packets": {
+    "fixture-a-news-summary": {
+      "schema_version": "dynamic-evaluator-packet/v1",
+      "rubric_version": "dynamic-rubric/v0.1",
+      "case_id": "fixture-a-news-summary",
+      "context_ref": "fixture",
+      "requirements": [
+        {"requirement_id": "req.symbol-filter", "description": "The plan filters to the AAPL symbol before limiting.", "mandatory": true, "counterexamples": ["all-symbol top-five"]},
+        {"requirement_id": "req.limit-after-filter", "description": "The limit applies after the symbol filter.", "mandatory": true, "counterexamples": ["limit-before-filter"]},
+        {"requirement_id": "req.evidence-retained", "description": "The summary outputs retain ids, titles and urls.", "mandatory": false, "counterexamples": ["evidence-free summary"]}
+      ],
+      "review_state": "draft_by_agent",
+      "source_attribution": "Synthetic fixture packet; agent-drafted, human review pending. The byte-order text sort on the id column is accepted for this fixture by review note fixture-note-1."
+    },
+    "fixture-b-entity-comparison": {
+      "schema_version": "dynamic-evaluator-packet/v1",
+      "rubric_version": "dynamic-rubric/v0.1",
+      "case_id": "fixture-b-entity-comparison",
+      "context_ref": "fixture",
+      "requirements": [
+        {"requirement_id": "req.window-half-open", "description": "The timestamp window is half-open [ge, lt).", "mandatory": true, "counterexamples": ["closed window with le on both ends"]},
+        {"requirement_id": "req.chronological-endpoints", "description": "first/last endpoints are ordered by timestamp.", "mandatory": true, "counterexamples": ["min-open/max-close without ordering"]},
+        {"requirement_id": "req.return-formula", "description": "Return is 100*(last_close/first_open-1) with divide-null-on-zero.", "mandatory": true, "counterexamples": ["mean bar returns"]},
+        {"requirement_id": "req.ordered-difference", "description": "The difference is NVDA return minus AAPL return.", "mandatory": true, "counterexamples": ["reversed subtraction"]},
+        {"requirement_id": "req.absent-entity-assumption", "description": "Fixture-only: both symbols are assumed present; the absent-entity null+flag requirement of the full F2 draft stays unresolved there and is not claimed here.", "mandatory": false, "counterexamples": ["claiming absent-entity handling is supported"]}
+      ],
+      "review_state": "draft_by_agent",
+      "source_attribution": "Synthetic fixture packet; agent-drafted, human review pending. The both-groups-present assumption is review-accepted for this fixture only (fixture-note-2)."
+    },
+    "fixture-c-dual-synthesis": {
+      "schema_version": "dynamic-evaluator-packet/v1",
+      "rubric_version": "dynamic-rubric/v0.1",
+      "case_id": "fixture-c-dual-synthesis",
+      "context_ref": "fixture",
+      "requirements": [
+        {"requirement_id": "req.independent-branches", "description": "News and statement branches are independent before synthesis.", "mandatory": true, "counterexamples": ["news branch consuming statement rows"]},
+        {"requirement_id": "req.synthesis-consumes-both", "description": "The synthesize node consumes both branches.", "mandatory": true, "counterexamples": ["synthesis over one branch only"]},
+        {"requirement_id": "req.no-uniqueness-claims", "description": "The plan makes no uniqueness or date-ordering claims.", "mandatory": true, "counterexamples": ["claiming statement uniqueness"]}
+      ],
+      "review_state": "draft_by_agent",
+      "source_attribution": "Synthetic fixture packet; agent-drafted, human review pending. The synthetic Q3 period value is not a verified physical quarter vocabulary (fixture-note-3)."
+    }
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "schema_version": "dynamic-context/v1",
+  "context_id": "finance",
+  "synthetic": false,
+  "source_attribution": "Coordinator-transferred sanitized projection of PUBLIC demo DDL (SCHEMA-REFERENCE.md, source SHA-256 0b44329949a1c392f28f62153dbd85bbdb4247e289806350fc7c9fda2cc9c7a9). Projection only; no data rows, no execution script, no credentials. This same four-table package is shared by all finance cases; it is never gold-selected per case.",
+  "tables": [
+    {
+      "name": "demo.\"fact_news-metadata\"",
+      "columns": [
+        {"name": "symbol", "type": "text", "nullable": true},
+        {"name": "publishedDate", "type": "text", "nullable": true},
+        {"name": "id", "type": "text", "nullable": true},
+        {"name": "title", "type": "text", "nullable": true},
+        {"name": "url", "type": "text", "nullable": true},
+        {"name": "summary", "type": "text", "nullable": true},
+        {"name": "text", "type": "text", "nullable": true},
+        {"name": "headline", "type": "text", "nullable": true}
+      ]
+    },
+    {
+      "name": "demo.fact_ohlc_10m",
+      "columns": [
+        {"name": "symbol", "type": "text", "nullable": false},
+        {"name": "timestamp", "type": "timestamp", "nullable": false},
+        {"name": "open", "type": "number", "nullable": true},
+        {"name": "close", "type": "number", "nullable": true},
+        {"name": "volume", "type": "integer", "nullable": true}
+      ]
+    },
+    {
+      "name": "demo.fact_financials_std_fmp__fmp_income_statement",
+      "columns": [
+        {"name": "symbol", "type": "text", "nullable": true},
+        {"name": "date", "type": "text", "nullable": true},
+        {"name": "period", "type": "text", "nullable": true},
+        {"name": "reportedCurrency", "type": "text", "nullable": true},
+        {"name": "revenue", "type": "number", "nullable": true},
+        {"name": "netIncome", "type": "number", "nullable": true}
+      ]
+    },
+    {
+      "name": "demo.fact_financials_std_fmp__fmp_flow_statement",
+      "columns": [
+        {"name": "symbol", "type": "text", "nullable": true},
+        {"name": "date", "type": "text", "nullable": true},
+        {"name": "period", "type": "text", "nullable": true},
+        {"name": "reportedCurrency", "type": "text", "nullable": true},
+        {"name": "freeCashFlow", "type": "number", "nullable": true}
+      ]
+    }
+  ],
+  "notes": [
+    "publishedDate and statement date are TEXT, not timestamp/date; request-time semantics require explicit parsing assumptions and invalid-value handling, which remain pending.",
+    "No uniqueness constraint for the shown statement/news fields is established by this projection; do not infer data values or uniqueness from column names.",
+    "The OHLC primary key is (symbol, timestamp); camel-case column identifiers require quoting in eventual SQL, but no SQL is compiled or executed in this tranche.",
+    "Financial decimals are double precision in the source, not exact DECIMAL.",
+    "A separately named news timestamp column exists in the full source but is outside this projection and is not a substitute for requested publishedDate."
+  ]
+}

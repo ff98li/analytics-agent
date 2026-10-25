@@ -1,0 +1,57 @@
+{
+  "schema_version": "dynamic-context/v1",
+  "context_id": "fixture",
+  "synthetic": true,
+  "source_attribution": "Synthetic fixture schema mirroring sanitized public demo shapes; not real data. No physical quarter vocabulary or date format is verified by this package.",
+  "tables": [
+    {
+      "name": "news",
+      "columns": [
+        {"name": "symbol", "type": "text", "nullable": true},
+        {"name": "publishedDate", "type": "text", "nullable": true},
+        {"name": "id", "type": "text", "nullable": true},
+        {"name": "title", "type": "text", "nullable": true},
+        {"name": "url", "type": "text", "nullable": true},
+        {"name": "summary", "type": "text", "nullable": true},
+        {"name": "text", "type": "text", "nullable": true},
+        {"name": "headline", "type": "text", "nullable": true}
+      ]
+    },
+    {
+      "name": "ohlc",
+      "columns": [
+        {"name": "symbol", "type": "text", "nullable": false},
+        {"name": "timestamp", "type": "timestamp", "nullable": false},
+        {"name": "open", "type": "number", "nullable": true},
+        {"name": "close", "type": "number", "nullable": true},
+        {"name": "volume", "type": "integer", "nullable": true}
+      ]
+    },
+    {
+      "name": "income",
+      "columns": [
+        {"name": "symbol", "type": "text", "nullable": true},
+        {"name": "date", "type": "text", "nullable": true},
+        {"name": "period", "type": "text", "nullable": true},
+        {"name": "reportedCurrency", "type": "text", "nullable": true},
+        {"name": "revenue", "type": "number", "nullable": true},
+        {"name": "netIncome", "type": "number", "nullable": true}
+      ]
+    },
+    {
+      "name": "flow",
+      "columns": [
+        {"name": "symbol", "type": "text", "nullable": true},
+        {"name": "date", "type": "text", "nullable": true},
+        {"name": "period", "type": "text", "nullable": true},
+        {"name": "reportedCurrency", "type": "text", "nullable": true},
+        {"name": "freeCashFlow", "type": "number", "nullable": true}
+      ]
+    }
+  ],
+  "notes": [
+    "publishedDate and statement date are text; parsing and value semantics are pending.",
+    "No uniqueness constraint is established for news or statement fields.",
+    "The period value Q3 used by fixture requests is a synthetic fixture value; no physical quarter vocabulary is verified."
+  ]
+}

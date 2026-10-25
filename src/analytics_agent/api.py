@@ -43,6 +43,27 @@ def _request_id(nl_request: str) -> str:
     return f"b0-{digest}-{uuid.uuid4().hex[:12]}"
 
 
+def plan_dynamic(
+    generation_input: Any,
+    context: Any,
+    adapter: Any,
+    config: Any,
+) -> Any:
+    """One bounded logical dynamic generation attempt (never a ``JobSpec``).
+
+    This is the explicit product entry for the dynamic planner: typed
+    generation input/context, an injected configured adapter and planner
+    config go straight into the existing ``generate_plan`` implementation —
+    no second prompt builder, no fallback/retry/repair/retrieval, and no
+    executable ``JobSpec`` wrapper.  The frozen B0 ``plan()`` interface is
+    unchanged and separate.
+    """
+
+    from analytics_agent.dynamic.planner import generate_plan
+
+    return generate_plan(generation_input, context, adapter, config)
+
+
 def plan(
     nl_request: str,
     context: PlanningContext | dict[str, Any] | None = None,

@@ -233,3 +233,66 @@ def test_execution_outcome_mode_cannot_overclaim_runtime_evidence() -> None:
                 ),
             ),
         )
+
+
+# ---------------------------------------------------------------------------
+# Live-entry facade: one logical dynamic entry, never a JobSpec
+# ---------------------------------------------------------------------------
+
+
+def test_plan_dynamic_delegates_to_the_shared_planner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The facade shares the single generate_plan implementation."""
+
+    import analytics_agent.dynamic.planner as planner_module
+    from analytics_agent.api import plan_dynamic
+
+    sentinel = object()
+    seen: dict = {}
+
+    def fake_generate_plan(generation_input, context, adapter, config):
+        seen.update(
+            generation_input=generation_input,
+            context=context,
+            adapter=adapter,
+            config=config,
+        )
+        return sentinel
+
+    monkeypatch.setattr(planner_module, "generate_plan", fake_generate_plan)
+    result = plan_dynamic("typed-input", "typed-context", "adapter", "config")
+    assert result is sentinel
+    assert seen == {
+        "generation_input": "typed-input",
+        "context": "typed-context",
+        "adapter": "adapter",
+        "config": "config",
+    }
+
+
+def test_plan_dynamic_returns_logical_outcome_not_jobspec() -> None:
+    """A real facade call yields a logical PlannerOutcome, never a JobSpec."""
+
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_dynamic_validation import _context, _input, INPUTS  # noqa: E402
+
+    from analytics_agent.api import plan_dynamic
+    from analytics_agent.dynamic.models import PlannerConfig, PlannerOutcome
+    from analytics_agent.inference import FakeInferenceAdapter
+
+    outcome = plan_dynamic(
+        _input(INPUTS["a"]),
+        _context(),
+        FakeInferenceAdapter({"disposition": "reject", "reason": "x"}),
+        PlannerConfig(seed=17, temperature=0.0, max_tokens=2048),
+    )
+    assert isinstance(outcome, PlannerOutcome)
+    assert not isinstance(outcome, JobSpec)
+    assert outcome.generation_status == "model_response"
+    # The frozen B0 facade is untouched by the dynamic entry.
+    job = plan("Compare both companies")
+    assert isinstance(job, JobSpec)

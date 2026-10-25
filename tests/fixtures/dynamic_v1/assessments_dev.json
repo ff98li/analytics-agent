@@ -1,0 +1,409 @@
+{
+  "assessments": [
+    {
+      "schema_version": "dynamic-requirement-assessment/v1",
+      "case_id": "fixture-a-news-summary",
+      "case_sha256": "cf2ac2cf73e58b1ea831e2c92316652d705a527e8aadb438d203e53bcb5bb14a",
+      "candidate_sha256": "e19c0a79816f4f4d7a414faca61f85d780a6fa2e9759d29a7a0e718fc72d1f58",
+      "rubric_sha256": "6b6e94425653613021a492365d5339190d02da5cd102c31e7731363b8873d844",
+      "evaluator_packet_sha256": "6b6e94425653613021a492365d5339190d02da5cd102c31e7731363b8873d844",
+      "context_ref": "fixture",
+      "context_sha256": "1aee0be7bab37661a79a735e9011fdd9e0e141b6ef53ccd32e66b1b6bbf490fa",
+      "requirement_id": "req.symbol-filter",
+      "verdict": "pass",
+      "candidate_pointer": "/nodes[1]",
+      "reason": "Fixture-mode grounded check against the scripted candidate.",
+      "assessor": {
+        "kind": "agent",
+        "identity": "glm-5.3-worker"
+      }
+    },
+    {
+      "schema_version": "dynamic-requirement-assessment/v1",
+      "case_id": "fixture-a-news-summary",
+      "case_sha256": "cf2ac2cf73e58b1ea831e2c92316652d705a527e8aadb438d203e53bcb5bb14a",
+      "candidate_sha256": "e19c0a79816f4f4d7a414faca61f85d780a6fa2e9759d29a7a0e718fc72d1f58",
+      "rubric_sha256": "6b6e94425653613021a492365d5339190d02da5cd102c31e7731363b8873d844",
+      "evaluator_packet_sha256": "6b6e94425653613021a492365d5339190d02da5cd102c31e7731363b8873d844",
+      "context_ref": "fixture",
+      "context_sha256": "1aee0be7bab37661a79a735e9011fdd9e0e141b6ef53ccd32e66b1b6bbf490fa",
+      "requirement_id": "req.limit-after-filter",
+      "verdict": "pass",
+      "candidate_pointer": "/nodes[3]",
+      "reason": "Fixture-mode grounded check against the scripted candidate.",
+      "assessor": {
+        "kind": "agent",
+        "identity": "glm-5.3-worker"
+      }
+    },
+    {
+      "schema_version": "dynamic-requirement-assessment/v1",
+      "case_id": "fixture-a-news-summary",
+      "case_sha256": "cf2ac2cf73e58b1ea831e2c92316652d705a527e8aadb438d203e53bcb5bb14a",
+      "candidate_sha256": "e19c0a79816f4f4d7a414faca61f85d780a6fa2e9759d29a7a0e718fc72d1f58",
+      "rubric_sha256": "6b6e94425653613021a492365d5339190d02da5cd102c31e7731363b8873d844",
+      "evaluator_packet_sha256": "6b6e94425653613021a492365d5339190d02da5cd102c31e7731363b8873d844",
+      "context_ref": "fixture",
+      "context_sha256": "1aee0be7bab37661a79a735e9011fdd9e0e141b6ef53ccd32e66b1b6bbf490fa",
+      "requirement_id": "req.evidence-retained",
+      "verdict": "pass",
+      "candidate_pointer": "/nodes[4]",
+      "reason": "Fixture-mode grounded check against the scripted candidate.",
+      "assessor": {
+        "kind": "agent",
+        "identity": "glm-5.3-worker"
+      }
+    },
+    {
+      "schema_version": "dynamic-requirement-assessment/v1",
+      "case_id": "fixture-b-entity-comparison",
+      "case_sha256": "11fc0d0b664d23a03ff956751bb0b0e1074639a70248391900786044460fa90d",
+      "candidate_sha256": "8cf99e83ab6bc13da61ff2f76f96f5e1349f30431d10359737e25e0c7dfafada",
+      "rubric_sha256": "c8db7dd2cc04226324be74c90431dc9dcc63a7df5b713e40792f18282820b9ef",
+      "evaluator_packet_sha256": "c8db7dd2cc04226324be74c90431dc9dcc63a7df5b713e40792f18282820b9ef",
+      "context_ref": "fixture",
+      "context_sha256": "1aee0be7bab37661a79a735e9011fdd9e0e141b6ef53ccd32e66b1b6bbf490fa",
+      "requirement_id": "req.window-half-open",
+      "verdict": "pass",
+      "candidate_pointer": "/nodes[1]",
+      "reason": "Fixture-mode grounded check against the scripted candidate.",
+      "assessor": {
+        "kind": "agent",
+        "identity": "glm-5.3-worker"
+      }
+    },
+    {
+      "schema_version": "dynamic-requirement-assessment/v1",
+      "case_id": "fixture-b-entity-comparison",
+      "case_sha256": "11fc0d0b664d23a03ff956751bb0b0e1074639a70248391900786044460fa90d",
+      "candidate_sha256": "8cf99e83ab6bc13da61ff2f76f96f5e1349f30431d10359737e25e0c7dfafada",
+      "rubric_sha256": "c8db7dd2cc04226324be74c90431dc9dcc63a7df5b713e40792f18282820b9ef",
+      "evaluator_packet_sha256": "c8db7dd2cc04226324be74c90431dc9dcc63a7df5b713e40792f18282820b9ef",
+      "context_ref": "fixture",
+      "context_sha256": "1aee0be7bab37661a79a735e9011fdd9e0e141b6ef53ccd32e66b1b6bbf490fa",
+      "requirement_id": "req.chronological-endpoints",
+      "verdict": "pass",
+      "candidate_pointer": "/nodes[2]",
+      "reason": "Fixture-mode grounded check against the scripted candidate.",
+      "assessor": {
+        "kind": "agent",
+        "identity": "glm-5.3-worker"
+      }
+    },
+    {
+      "schema_version": "dynamic-requirement-assessment/v1",
+      "case_id": "fixture-b-entity-comparison",
+      "case_sha256": "11fc0d0b664d23a03ff956751bb0b0e1074639a70248391900786044460fa90d",
+      "candidate_sha256": "8cf99e83ab6bc13da61ff2f76f96f5e1349f30431d10359737e25e0c7dfafada",
+      "rubric_sha256": "c8db7dd2cc04226324be74c90431dc9dcc63a7df5b713e40792f18282820b9ef",
+      "evaluator_packet_sha256": "c8db7dd2cc04226324be74c90431dc9dcc63a7df5b713e40792f18282820b9ef",
+      "context_ref": "fixture",
+      "context_sha256": "1aee0be7bab37661a79a735e9011fdd9e0e141b6ef53ccd32e66b1b6bbf490fa",
+      "requirement_id": "req.return-formula",
+      "verdict": "pass",
+      "candidate_pointer": "/nodes[7]",
+      "reason": "Fixture-mode grounded check against the scripted candidate.",
+      "assessor": {
+        "kind": "agent",
+        "identity": "glm-5.3-worker"
+      }
+    },
+    {
+      "schema_version": "dynamic-requirement-assessment/v1",
+      "case_id": "fixture-b-entity-comparison",
+      "case_sha256": "11fc0d0b664d23a03ff956751bb0b0e1074639a70248391900786044460fa90d",
+      "candidate_sha256": "8cf99e83ab6bc13da61ff2f76f96f5e1349f30431d10359737e25e0c7dfafada",
+      "rubric_sha256": "c8db7dd2cc04226324be74c90431dc9dcc63a7df5b713e40792f18282820b9ef",
+      "evaluator_packet_sha256": "c8db7dd2cc04226324be74c90431dc9dcc63a7df5b713e40792f18282820b9ef",
+      "context_ref": "fixture",
+      "context_sha256": "1aee0be7bab37661a79a735e9011fdd9e0e141b6ef53ccd32e66b1b6bbf490fa",
+      "requirement_id": "req.ordered-difference",
+      "verdict": "pass",
+      "candidate_pointer": "/nodes[10]",
+      "reason": "Fixture-mode grounded check against the scripted candidate.",
+      "assessor": {
+        "kind": "agent",
+        "identity": "glm-5.3-worker"
+      }
+    },
+    {
+      "schema_version": "dynamic-requirement-assessment/v1",
+      "case_id": "fixture-b-entity-comparison",
+      "case_sha256": "11fc0d0b664d23a03ff956751bb0b0e1074639a70248391900786044460fa90d",
+      "candidate_sha256": "8cf99e83ab6bc13da61ff2f76f96f5e1349f30431d10359737e25e0c7dfafada",
+      "rubric_sha256": "c8db7dd2cc04226324be74c90431dc9dcc63a7df5b713e40792f18282820b9ef",
+      "evaluator_packet_sha256": "c8db7dd2cc04226324be74c90431dc9dcc63a7df5b713e40792f18282820b9ef",
+      "context_ref": "fixture",
+      "context_sha256": "1aee0be7bab37661a79a735e9011fdd9e0e141b6ef53ccd32e66b1b6bbf490fa",
+      "requirement_id": "req.absent-entity-assumption",
+      "verdict": "pass",
+      "candidate_pointer": "/unsupported",
+      "reason": "Fixture-mode grounded check against the scripted candidate.",
+      "assessor": {
+        "kind": "agent",
+        "identity": "glm-5.3-worker"
+      }
+    },
+    {
+      "schema_version": "dynamic-requirement-assessment/v1",
+      "case_id": "fixture-c-dual-synthesis",
+      "case_sha256": "0ed6da5841585f33df3760847f9ddb5973a8d78316d5f3336b9f2de3a78f6cef",
+      "candidate_sha256": "5a2f773be3e5644d324a62d70f039b7be48a9346a9fbec0fb4754a28fe791b2f",
+      "rubric_sha256": "3918a57000cebc8811cef88d65f4c3147d28922a95a144ec386fbd46f442bb1e",
+      "evaluator_packet_sha256": "3918a57000cebc8811cef88d65f4c3147d28922a95a144ec386fbd46f442bb1e",
+      "context_ref": "fixture",
+      "context_sha256": "1aee0be7bab37661a79a735e9011fdd9e0e141b6ef53ccd32e66b1b6bbf490fa",
+      "requirement_id": "req.independent-branches",
+      "verdict": "pass",
+      "candidate_pointer": "/nodes[1]",
+      "reason": "Fixture-mode grounded check against the scripted candidate.",
+      "assessor": {
+        "kind": "agent",
+        "identity": "glm-5.3-worker"
+      }
+    },
+    {
+      "schema_version": "dynamic-requirement-assessment/v1",
+      "case_id": "fixture-c-dual-synthesis",
+      "case_sha256": "0ed6da5841585f33df3760847f9ddb5973a8d78316d5f3336b9f2de3a78f6cef",
+      "candidate_sha256": "5a2f773be3e5644d324a62d70f039b7be48a9346a9fbec0fb4754a28fe791b2f",
+      "rubric_sha256": "3918a57000cebc8811cef88d65f4c3147d28922a95a144ec386fbd46f442bb1e",
+      "evaluator_packet_sha256": "3918a57000cebc8811cef88d65f4c3147d28922a95a144ec386fbd46f442bb1e",
+      "context_ref": "fixture",
+      "context_sha256": "1aee0be7bab37661a79a735e9011fdd9e0e141b6ef53ccd32e66b1b6bbf490fa",
+      "requirement_id": "req.synthesis-consumes-both",
+      "verdict": "pass",
+      "candidate_pointer": "/nodes[8]",
+      "reason": "Fixture-mode grounded check against the scripted candidate.",
+      "assessor": {
+        "kind": "agent",
+        "identity": "glm-5.3-worker"
+      }
+    },
+    {
+      "schema_version": "dynamic-requirement-assessment/v1",
+      "case_id": "fixture-c-dual-synthesis",
+      "case_sha256": "0ed6da5841585f33df3760847f9ddb5973a8d78316d5f3336b9f2de3a78f6cef",
+      "candidate_sha256": "5a2f773be3e5644d324a62d70f039b7be48a9346a9fbec0fb4754a28fe791b2f",
+      "rubric_sha256": "3918a57000cebc8811cef88d65f4c3147d28922a95a144ec386fbd46f442bb1e",
+      "evaluator_packet_sha256": "3918a57000cebc8811cef88d65f4c3147d28922a95a144ec386fbd46f442bb1e",
+      "context_ref": "fixture",
+      "context_sha256": "1aee0be7bab37661a79a735e9011fdd9e0e141b6ef53ccd32e66b1b6bbf490fa",
+      "requirement_id": "req.no-uniqueness-claims",
+      "verdict": "pass",
+      "candidate_pointer": "/nodes[8]",
+      "reason": "Fixture-mode grounded check against the scripted candidate.",
+      "assessor": {
+        "kind": "agent",
+        "identity": "glm-5.3-worker"
+      }
+    }
+  ],
+  "extra_operations_reviews": [
+    {
+      "schema_version": "dynamic-extra-operations-review/v1",
+      "case_id": "fixture-a-news-summary",
+      "case_sha256": "cf2ac2cf73e58b1ea831e2c92316652d705a527e8aadb438d203e53bcb5bb14a",
+      "candidate_sha256": "e19c0a79816f4f4d7a414faca61f85d780a6fa2e9759d29a7a0e718fc72d1f58",
+      "rubric_sha256": "6b6e94425653613021a492365d5339190d02da5cd102c31e7731363b8873d844",
+      "evaluator_packet_sha256": "6b6e94425653613021a492365d5339190d02da5cd102c31e7731363b8873d844",
+      "context_ref": "fixture",
+      "context_sha256": "1aee0be7bab37661a79a735e9011fdd9e0e141b6ef53ccd32e66b1b6bbf490fa",
+      "assessor": {
+        "kind": "agent",
+        "identity": "glm-5.3-worker"
+      },
+      "nodes": [
+        {
+          "node_id": "news_scan",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "filter_symbol",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "sort_id",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "limit_rows",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "project_cols",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "summarize_news",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        }
+      ]
+    },
+    {
+      "schema_version": "dynamic-extra-operations-review/v1",
+      "case_id": "fixture-b-entity-comparison",
+      "case_sha256": "11fc0d0b664d23a03ff956751bb0b0e1074639a70248391900786044460fa90d",
+      "candidate_sha256": "8cf99e83ab6bc13da61ff2f76f96f5e1349f30431d10359737e25e0c7dfafada",
+      "rubric_sha256": "c8db7dd2cc04226324be74c90431dc9dcc63a7df5b713e40792f18282820b9ef",
+      "evaluator_packet_sha256": "c8db7dd2cc04226324be74c90431dc9dcc63a7df5b713e40792f18282820b9ef",
+      "context_ref": "fixture",
+      "context_sha256": "1aee0be7bab37661a79a735e9011fdd9e0e141b6ef53ccd32e66b1b6bbf490fa",
+      "assessor": {
+        "kind": "agent",
+        "identity": "glm-5.3-worker"
+      },
+      "nodes": [
+        {
+          "node_id": "scan_ohlc",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "filter_window",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "agg_by_symbol",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "aapl_branch",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "nvda_branch",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "aapl_project",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "nvda_project",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "aapl_derive",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "nvda_derive",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "join_entities",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "derive_diff",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        }
+      ]
+    },
+    {
+      "schema_version": "dynamic-extra-operations-review/v1",
+      "case_id": "fixture-c-dual-synthesis",
+      "case_sha256": "0ed6da5841585f33df3760847f9ddb5973a8d78316d5f3336b9f2de3a78f6cef",
+      "candidate_sha256": "5a2f773be3e5644d324a62d70f039b7be48a9346a9fbec0fb4754a28fe791b2f",
+      "rubric_sha256": "3918a57000cebc8811cef88d65f4c3147d28922a95a144ec386fbd46f442bb1e",
+      "evaluator_packet_sha256": "3918a57000cebc8811cef88d65f4c3147d28922a95a144ec386fbd46f442bb1e",
+      "context_ref": "fixture",
+      "context_sha256": "1aee0be7bab37661a79a735e9011fdd9e0e141b6ef53ccd32e66b1b6bbf490fa",
+      "assessor": {
+        "kind": "agent",
+        "identity": "glm-5.3-worker"
+      },
+      "nodes": [
+        {
+          "node_id": "news_scan",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "news_filter",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "news_sort",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "news_limit",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "news_project",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "income_scan",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "income_filter",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "income_project",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        },
+        {
+          "node_id": "synthesize_snapshot",
+          "role": "expected",
+          "judgment": "harmless",
+          "reason": "expected operation of the reviewed fixture candidate; verified not to drop or alter the computed result"
+        }
+      ]
+    }
+  ],
+  "description": "Synthetic fixture-mode assessment records pinned to the fixture requests/candidates/packets/context by exact hashes. Extra-operations reviews carry typed per-node role/judgment/reason entries (r8 C5 migration; every fixture candidate node reviewed as expected/harmless). Agent-authored test doubles; human review pending; never real evidence."
+}

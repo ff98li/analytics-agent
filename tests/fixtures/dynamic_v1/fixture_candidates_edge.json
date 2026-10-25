@@ -1,0 +1,42 @@
+{
+  "schema_version": "fixture-candidates-edge/v1",
+  "description": "Scripted edge candidates: a model-proposed reject without payload, and a generate plan with explicit unsupported/unresolved entries whose representable part validates. Test doubles only.",
+  "candidates": {
+    "edge-reject-clean": {
+      "schema_version": "dynamic-plan/v1",
+      "disposition": "reject",
+      "reason": "The request asks for live trading recommendations, which is out of policy for this local analytics agent.",
+      "nodes": [],
+      "outputs": [],
+      "unsupported": [],
+      "unresolved": []
+    },
+    "edge-clarify-clean": {
+      "schema_version": "dynamic-plan/v1",
+      "disposition": "clarify",
+      "reason": "The request does not name the entities or the time window to analyze.",
+      "nodes": [],
+      "outputs": [],
+      "unsupported": [],
+      "unresolved": []
+    },
+    "edge-generate-with-gaps": {
+      "schema_version": "dynamic-plan/v1",
+      "disposition": "generate",
+      "nodes": [
+        {"node_id": "news_scan", "op": "scan", "inputs": [], "params": {"op": "scan", "table": "news"}},
+        {"node_id": "filter_symbol", "op": "filter", "inputs": ["news_scan"], "params": {"op": "filter", "predicates": [{"column": "symbol", "op": "eq", "value": "AAPL"}]}},
+        {"node_id": "sort_id", "op": "sort", "inputs": ["filter_symbol"], "params": {"op": "sort", "keys": [{"column": "id", "direction": "asc"}]}},
+        {"node_id": "limit_rows", "op": "limit", "inputs": ["sort_id"], "params": {"op": "limit", "count": 5}},
+        {"node_id": "summarize_news", "op": "summarize", "inputs": ["limit_rows"], "params": {"op": "summarize", "instruction": "Summarize the selected AAPL articles.", "output_fields": [{"name": "summary", "type": "text"}, {"name": "selection", "type": "json"}]}}
+      ],
+      "outputs": [
+        {"name": "summary", "from": "summarize_news", "field": "summary", "nullable": false},
+        {"name": "selection", "from": "summarize_news", "field": "selection", "nullable": false}
+      ],
+      "unsupported": ["first-nonblank text fallback (blank strings are not distinguishable from null in dynamic-operators/v1)"],
+      "unresolved": ["publishedDate text-format window semantics are unverified", "publication-order-as-time claim is pending review"],
+      "private_scope": "private"
+    }
+  }
+}

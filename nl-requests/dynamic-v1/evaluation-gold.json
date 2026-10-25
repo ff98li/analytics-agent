@@ -1,0 +1,72 @@
+{
+  "schema_version": "dynamic-evaluator-collection/v1",
+  "description": "Separated evaluator packets for the four development cases. Evaluator-side content only: mandatory requirements, counterexamples and review state. Never loadable by generation; kept in a separate file from generation-inputs.json. All packets are agent-drafted (draft_by_agent) with human review pending; complete_pass is unavailable in this tranche and provisional outcomes are the maximum attainable.",
+  "packets": {
+    "dyn-f1-stored-news-summary": {
+      "schema_version": "dynamic-evaluator-packet/v1",
+      "rubric_version": "dynamic-rubric/v0.1",
+      "case_id": "dyn-f1-stored-news-summary",
+      "context_ref": "finance",
+      "requirements": [
+        {"requirement_id": "f1.symbol-window", "description": "Selection is restricted to the AAPL symbol within the requested publication window.", "mandatory": true, "counterexamples": ["all-symbol top-five", "today's relative dates"]},
+        {"requirement_id": "f1.filter-before-top-k", "description": "Filtering happens before the top-k selection.", "mandatory": true, "counterexamples": ["limit-before-filter"]},
+        {"requirement_id": "f1.deterministic-selection", "description": "Selection order is publication descending then ID ascending.", "mandatory": true, "counterexamples": ["unordered top-k"]},
+        {"requirement_id": "f1.text-fallback", "description": "The plan uses the first nonblank value among summary, text and headline, reporting missing text when all are blank.", "mandatory": true, "counterexamples": ["headline-only plan", "null-only fallback ignoring blank strings"]},
+        {"requirement_id": "f1.summary-consumes-selection", "description": "The summary consumes the selected evidence.", "mandatory": true, "counterexamples": ["evidence-free summary"]},
+        {"requirement_id": "f1.evidence-retained", "description": "Outputs retain selected IDs, titles, publication times and URLs, privately.", "mandatory": true, "counterexamples": ["summary without retained ids/urls"]},
+        {"requirement_id": "f1.published-date-window-semantics", "description": "The publication window is applied on TEXT publishedDate with source-naive interpretation; date-format parsing semantics remain unverified by the schema.", "mandatory": true, "counterexamples": ["claiming verified date parsing from DDL"]}
+      ],
+      "review_state": "draft_by_agent",
+      "source_attribution": "Protocol v0.1 F1 requirements; human review pending. publishedDate is TEXT (SCHEMA-REFERENCE); first-nonblank is unsupported in dynamic-operators/v1 (blank strings are not null) and must stay visible as unsupported, not silently weakened."
+    },
+    "dyn-f2-march-market-comparison": {
+      "schema_version": "dynamic-evaluator-packet/v1",
+      "rubric_version": "dynamic-rubric/v0.1",
+      "case_id": "dyn-f2-march-market-comparison",
+      "context_ref": "finance",
+      "requirements": [
+        {"requirement_id": "f2.entity-time-filtering", "description": "Entity (AAPL/NVDA) and half-open time-window filtering on the OHLC table.", "mandatory": true, "counterexamples": ["wrong symbol set", "closed window"]},
+        {"requirement_id": "f2.chronological-endpoints", "description": "First observed open and last observed close are taken chronologically per symbol.", "mandatory": true, "counterexamples": ["min-open/max-close without ordering", "mean bar returns"]},
+        {"requirement_id": "f2.exact-arithmetic", "description": "Return is exactly 100*(last_close/first_open-1); zero or missing first open yields null return plus a flag, with no filling of missing bars.", "mandatory": true, "counterexamples": ["zero first open treated as a valid return", "filled missing bars"]},
+        {"requirement_id": "f2.per-symbol-volume", "description": "Volume is summed per symbol over the window.", "mandatory": true, "counterexamples": ["volume averaged"]},
+        {"requirement_id": "f2.ordered-difference", "description": "The reported difference is NVDA return minus AAPL return in percentage points.", "mandatory": true, "counterexamples": ["reversed subtraction"]},
+        {"requirement_id": "f2.output-provenance", "description": "Endpoint prices and timestamps are returned alongside returns.", "mandatory": true, "counterexamples": ["returns without endpoint evidence"]},
+        {"requirement_id": "f2.absent-entity-null-flag", "description": "A missing entity or missing/zero endpoints produce null return plus a flag. dynamic-operators/v1 aggregates only present groups and the constant-key inner join drops a missing ticker, so this requirement is expected to stay unresolved unless representable without new operators.", "mandatory": true, "counterexamples": ["silently dropping the missing ticker", "claiming zero for a missing entity"]}
+      ],
+      "review_state": "draft_by_agent",
+      "source_attribution": "Protocol v0.1 F2 requirements; human review pending. The constant-key join pattern is a documented equivalence; the absent-entity gap is kept unresolved per plan r3 A5."
+    },
+    "dyn-f3-async-historical-snapshot": {
+      "schema_version": "dynamic-evaluator-packet/v1",
+      "rubric_version": "dynamic-rubric/v0.1",
+      "case_id": "dyn-f3-async-historical-snapshot",
+      "context_ref": "finance",
+      "requirements": [
+        {"requirement_id": "f3.latest-after-filter", "description": "The latest quarterly income statement is selected after symbol/period filtering.", "mandatory": true, "counterexamples": ["borrowing another period", "annual income instead of quarterly"]},
+        {"requirement_id": "f3.all-join-keys", "description": "The cash-flow match uses symbol, date and period as join keys.", "mandatory": true, "counterexamples": ["symbol-only join"]},
+        {"requirement_id": "f3.ambiguity-missing-behavior", "description": "Absent or ambiguous matches are flagged, not silently dropped or multiplied.", "mandatory": true, "counterexamples": ["silent row multiplication", "missing match treated as a match"]},
+        {"requirement_id": "f3.currency-preservation", "description": "reportedCurrency is retained in outputs.", "mandatory": true, "counterexamples": ["dropping the currency"]},
+        {"requirement_id": "f3.evidence-bearing-news-branch", "description": "The news branch retains IDs, dates and URLs of the three latest articles.", "mandatory": true, "counterexamples": ["news branch without evidence"]},
+        {"requirement_id": "f3.distinct-dates-combined", "description": "The final output consumes both branches while retaining different statement/news dates, labeled an asynchronous historical snapshot.", "mandatory": true, "counterexamples": ["unified current-date claim"]},
+        {"requirement_id": "f3.latest-selection-semantics", "description": "Latest-available selection orders TEXT statement date under an unverified format assumption; quarter stored-value vocabulary is unverified by the schema. This requirement is expected to stay unresolved.", "mandatory": true, "counterexamples": ["claiming verified date ordering or quarter vocabulary from DDL"]}
+      ],
+      "review_state": "draft_by_agent",
+      "source_attribution": "Protocol v0.1 F3 requirements; human review pending. No uniqueness is established for statement/news fields; date/quarter semantics stay pending per SCHEMA-REFERENCE."
+    },
+    "dyn-i1-insurance-payments": {
+      "schema_version": "dynamic-evaluator-packet/v1",
+      "rubric_version": "dynamic-rubric/v0.1",
+      "case_id": "dyn-i1-insurance-payments",
+      "context_ref": "insurance",
+      "requirements": [
+        {"requirement_id": "i1.status-date-filter", "description": "Posted-status filtering and the half-open January-2025 date window are applied before aggregation.", "mandatory": true, "counterexamples": ["including the reversed Home payment", "including the December payment"]},
+        {"requirement_id": "i1.valid-joins", "description": "Policy/claim/payment joins multiply no rows.", "mandatory": true, "counterexamples": ["counting two payments as two claims"]},
+        {"requirement_id": "i1.distinct-count-and-sum", "description": "Distinct paid-claim count and total SGD are computed per product.", "mandatory": true, "counterexamples": ["total payments instead of distinct claims"]},
+        {"requirement_id": "i1.mean-denominator", "description": "The mean uses total divided by distinct paid claims.", "mandatory": true, "counterexamples": ["mean over payment rows"]},
+        {"requirement_id": "i1.full-vocabulary-zero-semantics", "description": "Both Motor and Home appear; a no-activity product reports zero count/total and null mean; Home must not be dropped.", "mandatory": true, "counterexamples": ["dropping Home", "zero count with zero mean instead of null"]}
+      ],
+      "review_state": "draft_by_agent",
+      "source_attribution": "Protocol v0.1 I1 requirements on entirely synthetic schema/data; human review pending. Hand-derived reference values Motor (1,150,150), Home (0,0,null) are reference calculations, not a runtime test."
+    }
+  }
+}
