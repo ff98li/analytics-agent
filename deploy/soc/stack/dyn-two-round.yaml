@@ -1,0 +1,60 @@
+name: dyn-two-round
+type: dynamic
+
+# Scripted two-round dynamic workflow for the stack-v0110 test job. The
+# planner is fake-planner.py on loopback (driver.api); dynamic-smoke.sh
+# replaces __PLANNER_PORT__ with the port it bound. Round 1 runs
+# largest_company; round 2 runs income_of wired to the round-1 node, so the
+# round-2 WHERE clause carries the symbol round 1 returned (AAPL), not the run
+# input (NVDA). The param path must start with `items.`: v0.1.10 forwards an
+# earlier round's value by stripping that prefix, so `items[0]...` fails.
+
+goal: >-
+  Find the company with the largest market capitalization, then read that
+  company's quarterly income by wiring the income query to the earlier
+  result. Stop once both are observed.
+
+driver:
+  model: scripted
+  max_tokens: 256
+  temperature: 0.0
+  job_timeout: 300.0
+  max_rounds: 3
+  api:
+    url: http://127.0.0.1:__PLANNER_PORT__/v1/chat/completions
+    timeout_sec: 30.0
+    retries: 0
+  output_location:
+    type: s3
+    prefix: dyn-stack1/
+
+library:
+  largest_company:
+    op: DataRetrievalOp
+    data_spec:
+      type: lumid
+      mode: sql
+      output_format: jsonl
+      template: |-
+        SELECT symbol, "marketCap"
+        FROM lumilake_demo.instrument_profile
+        ORDER BY "marketCap" DESC
+        LIMIT 1
+  income_of:
+    op: DataRetrievalOp
+    data_spec:
+      type: lumid
+      mode: sql
+      output_format: jsonl
+      template: |-
+        SELECT symbol, date, revenue, "netIncome"
+        FROM lumilake_demo.financial_income_statement
+        WHERE symbol = '{symbol}'
+        ORDER BY date
+      params:
+        - label: symbol
+          node: largest_company
+          path: items.table.symbol[0]
+      param_bindings:
+        - label: symbol
+          input: 0

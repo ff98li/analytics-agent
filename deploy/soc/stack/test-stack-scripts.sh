@@ -21,10 +21,19 @@ for file in "$SCRIPT_DIR"/*.sh "$SCRIPT_DIR"/*.sbatch; do
     bash -n "$file"
 done
 
+python3 - "$SCRIPT_DIR"/*.py <<'PY'
+import ast
+import sys
+
+for path in sys.argv[1:]:
+    ast.parse(open(path, encoding="utf-8").read(), path)
+PY
+
 if grep -En 'set -x|pkill[[:space:]]+-f|auth=trust|devtoken|lumilake_password' \
     "$SCRIPT_DIR/stack-env.sh" "$SCRIPT_DIR/stack-up.sh" \
     "$SCRIPT_DIR/stack-down.sh" "$SCRIPT_DIR/health.sh" \
-    "$SCRIPT_DIR/checkpoint.sh" "$SCRIPT_DIR/slurm-stack.sbatch"; then
+    "$SCRIPT_DIR/checkpoint.sh" "$SCRIPT_DIR/slurm-stack.sbatch" \
+    "$SCRIPT_DIR/dynamic-smoke.sh" "$SCRIPT_DIR/05e-lumilake-v0110.sbatch"; then
     echo "unsafe legacy pattern found" >&2
     exit 1
 fi
@@ -96,6 +105,82 @@ grep -Fq 'stack_redis_cli_has_user' "$SCRIPT_DIR/stack-env.sh"
 grep -Fq 'stack_redis_minor' "$SCRIPT_DIR/stack-env.sh"
 grep -Fq 'redis rejects unauthenticated clients' "$SCRIPT_DIR/health.sh"
 grep -Fq 'ACL WHOAMI' "$SCRIPT_DIR/health.sh"
+
+# stack-v0110: Lumilake tree by variable, started without syncing; the
+# install job pins the lock; the dynamic smoke is wired into test mode; the
+# cross-round param path is the form v0.1.10 can forward.
+grep -Fq 'STACK_LUMILAKE_SRC="${STACK_LUMILAKE_SRC:-$HOME/src/Lumilake}"' "$SCRIPT_DIR/stack-up.sh"
+grep -Fq 'uv run --no-sync python -m lumilake_server' "$SCRIPT_DIR/stack-up.sh"
+grep -Fq 'uv sync --frozen --python 3.12 --group server-runtime --extra cli --extra hook' \
+    "$SCRIPT_DIR/05e-lumilake-v0110.sbatch"
+grep -Fq 'bash "$STACK_DIR/dynamic-smoke.sh"' "$SCRIPT_DIR/slurm-stack.sbatch"
+grep -Fq 'path: items.table.symbol[0]' "$SCRIPT_DIR/dyn-two-round.yaml"
+
+# The sbatch refuses the August checkpoint root (exact path, trailing slash,
+# or another name for the same directory) before creating anything.
+guard_home="$test_root/guard-home"
+mkdir -p "$guard_home/lakehouse-checkpoints"
+ln -s "$guard_home/lakehouse-checkpoints" "$guard_home/alias-checkpoints"
+for guard_root in "$guard_home/lakehouse-checkpoints" \
+    "$guard_home/lakehouse-checkpoints/" "$guard_home/alias-checkpoints"; do
+    guard_rc=0
+    env -i "HOME=$guard_home" "PATH=$PATH" "SLURM_JOB_ID=guard-test" \
+        "STACK_DIR=$SCRIPT_DIR" "STACK_ROOT=$test_root/guard-root" \
+        "STACK_DEPLOYMENT_ID=guard-test" "STACK_CHECKPOINT_ROOT=$guard_root" \
+        bash "$SCRIPT_DIR/slurm-stack.sbatch" >"$test_root/guard.out" 2>&1 || guard_rc=$?
+    if [ "$guard_rc" -ne 2 ] || \
+        ! grep -Fq 'refusing to start: STACK_CHECKPOINT_ROOT is the August checkpoint root' "$test_root/guard.out"; then
+        cat "$test_root/guard.out" >&2
+        echo "checkpoint-root guard did not refuse $guard_root (rc=$guard_rc)" >&2
+        exit 1
+    fi
+done
+[ -z "$(ls -A "$guard_home/lakehouse-checkpoints")" ]
+[ ! -e "$guard_home/slurm" ]
+
+# fake-planner.py answers by the nodes already present, not by call order.
+planner_log_dir="$test_root/planner"
+python3 "$SCRIPT_DIR/fake-planner.py" --port-file "$test_root/planner.port" \
+    --log-dir "$planner_log_dir" >"$test_root/planner.log" 2>&1 &
+test_child_pid=$!
+for _ in $(seq 1 50); do
+    [ -s "$test_root/planner.port" ] && break
+    sleep 0.1
+done
+planner_port="$(cat "$test_root/planner.port")"
+planner_ask() {
+    local body
+    body="$(python3 -c '
+import json, sys
+system = "GOAL: g\nAVAILABLE NODES (existing, immutable, reference by id):\n" + sys.argv[1] + "\nrest"
+print(json.dumps({"model": "scripted", "messages": [
+    {"role": "system", "content": system}, {"role": "user", "content": "u"}]}))
+' "$1")"
+    curl -sS --max-time 5 -o "$test_root/planner-reply.json" -w '%{http_code}' \
+        -H 'Content-Type: application/json' --data "$body" \
+        "http://127.0.0.1:$planner_port/v1/chat/completions"
+}
+planner_plan() {
+    python3 -c '
+import json, sys
+reply = json.load(open(sys.argv[1]))
+plan = json.loads(reply["choices"][0]["message"]["content"])
+ops = plan.get("ops", [])
+print(plan["next"], " ".join("%s:%s:%s" % (o["id"], o["ref"], ",".join(o["inputs"])) for o in ops))
+' "$test_root/planner-reply.json"
+}
+[ "$(planner_ask 'Symbols, n_largest, n_income')" = 200 ]
+[ "$(planner_plan)" = "STOP " ]
+[ "$(planner_ask 'Symbols')" = 200 ]
+[ "$(planner_plan)" = "subgraph n_largest:largest_company:" ]
+[ "$(planner_ask 'Symbols, n_largest')" = 200 ]
+[ "$(planner_plan)" = "subgraph n_income:income_of:n_largest" ]
+[ "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+    --data '{"messages": []}' "http://127.0.0.1:$planner_port/v1/chat/completions")" = 422 ]
+[ -s "$planner_log_dir/request-003.json" ]
+kill "$test_child_pid"
+wait "$test_child_pid" 2>/dev/null || true
+test_child_pid=""
 
 # A live same-identity PID whose ownership evidence cannot be revalidated must
 # never be signalled and must retain its record for inspection/retry. `/proc`

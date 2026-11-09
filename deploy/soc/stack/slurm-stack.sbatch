@@ -33,6 +33,17 @@ source "$STACK_DIR/process-lib.sh"
 # shellcheck disable=SC1090
 source "$STACK_DIR/checkpoint.sh"
 
+# This copy of the stack runs a different Lumilake against a fresh database.
+# It must never restore from, write to, or prune the August checkpoints.
+august_checkpoint_root="$HOME/lakehouse-checkpoints"
+if [ "${STACK_CHECKPOINT_ROOT%/}" = "$august_checkpoint_root" ] || \
+    { [ -e "$STACK_CHECKPOINT_ROOT" ] && \
+        [ "$STACK_CHECKPOINT_ROOT" -ef "$august_checkpoint_root" ]; }; then
+    echo "refusing to start: STACK_CHECKPOINT_ROOT is the August checkpoint root $august_checkpoint_root" >&2
+    exit 2
+fi
+unset august_checkpoint_root
+
 mkdir -p "$STACK_CHECKPOINT_ROOT" "$STACK_LOG_ARCHIVE_ROOT"
 chmod 700 "$STACK_CHECKPOINT_ROOT" "$STACK_LOG_ARCHIVE_ROOT"
 
@@ -92,11 +103,20 @@ trap 'on_signal TERM 143' TERM
 trap 'on_signal INT 130' INT
 
 bash "$STACK_DIR/stack-up.sh"
+if [ "${STACK_DYNAMIC_SMOKE:-0}" = "1" ]; then
+    # Byte offset of lumilake.log at STACK_UP_OK; the dynamic smoke keeps the
+    # log from here to its own end as the window it reports on.
+    wc -c <"$STACK_ROOT/logs/lumilake.log" | tr -d ' ' >"$STACK_RUNTIME_DIR/lumilake-log-start-offset"
+fi
 bash "$STACK_DIR/health.sh" --level 2
 
 if [ "${STACK_TEST_MODE:-${STACK_ONESHOT:-0}}" = "1" ]; then
     echo "=== STACK_TEST_MODE: running state-changing smoke ==="
     bash "$STACK_DIR/e2e-smoke.sh"
+    if [ "${STACK_DYNAMIC_SMOKE:-0}" = "1" ]; then
+        echo "=== STACK_TEST_MODE: scripted two-round dynamic workflow ==="
+        bash "$STACK_DIR/dynamic-smoke.sh"
+    fi
     if [ "${STACK_TEST_RESTORE:-1}" = "1" ]; then
         echo "=== STACK_TEST_MODE: quiesced checkpoint + in-allocation restore rehearsal ==="
         bash "$STACK_DIR/stack-down.sh" --writers-only

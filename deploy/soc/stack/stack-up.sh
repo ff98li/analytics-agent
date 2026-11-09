@@ -17,6 +17,10 @@ chmod 700 "$STACK_ROOT" "$STACK_ROOT/logs" "$MC_CONFIG_DIR"
 log() { echo "[stack-up] $*"; }
 die() { echo "[stack-up] ERROR: $*" >&2; exit 1; }
 
+# Lumilake source tree. Its venv is installed by a separate job; the service
+# starts with `uv run --no-sync`, so stack start-up never installs packages.
+STACK_LUMILAKE_SRC="${STACK_LUMILAKE_SRC:-$HOME/src/Lumilake}"
+
 SERVICE_ENV_DIR="$STACK_RUNTIME_DIR/service-env"
 mkdir -p "$SERVICE_ENV_DIR"
 chmod 700 "$SERVICE_ENV_DIR"
@@ -175,6 +179,8 @@ grant_runtime_privileges() {
 }
 
 require_commands
+[ -x "$STACK_LUMILAKE_SRC/.venv/bin/python" ] || \
+    die "no Lumilake venv at $STACK_LUMILAKE_SRC/.venv; run its install job first"
 validate_pg_identifier "$STACK_PGADMIN"
 validate_pg_identifier "$STACK_PGUSER"
 validate_pg_identifier "$STACK_PGDB"
@@ -405,8 +411,8 @@ if ! tracked_process_alive lumilake; then
     start_tracked_service lumilake "$STACK_ROOT/logs/lumilake.log" \
         env -i "HOME=$HOME" "PATH=$PATH" \
         "STACK_DEPLOYMENT_ID=$STACK_DEPLOYMENT_ID" "STACK_RUNTIME_DIR=$STACK_RUNTIME_DIR" \
-        bash "$SCRIPT_DIR/run-service.sh" "$lumilake_env" "$HOME/src/Lumilake" \
-        env PYTHONPATH=src uv run python -m lumilake_server
+        bash "$SCRIPT_DIR/run-service.sh" "$lumilake_env" "$STACK_LUMILAKE_SRC" \
+        env PYTHONPATH=src uv run --no-sync python -m lumilake_server
 fi
 wait_http "http://127.0.0.1:$STACK_LUMILAKE_PORT/readyz" || die "Lumilake did not become ready"
 log "Lumilake ready"
