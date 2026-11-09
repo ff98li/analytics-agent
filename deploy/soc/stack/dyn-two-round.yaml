@@ -3,7 +3,8 @@ type: dynamic
 
 # Scripted two-round dynamic workflow for the stack-v0110 test job. The
 # planner is fake-planner.py on loopback (driver.api); dynamic-smoke.sh
-# replaces __PLANNER_PORT__ with the port it bound. Round 1 runs
+# fills in the port the planner bound and the per-run bearer it checks
+# (the two placeholders under driver.api). Round 1 runs
 # largest_company; round 2 runs income_of wired to the round-1 node, so the
 # round-2 WHERE clause carries the symbol round 1 returned (AAPL), not the run
 # input (NVDA). The param path must start with `items.`: v0.1.10 forwards an
@@ -22,6 +23,7 @@ driver:
   max_rounds: 3
   api:
     url: http://127.0.0.1:__PLANNER_PORT__/v1/chat/completions
+    authorization: Bearer __PLANNER_TOKEN__
     timeout_sec: 30.0
     retries: 0
   output_location:

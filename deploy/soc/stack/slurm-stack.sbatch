@@ -34,17 +34,41 @@ source "$STACK_DIR/process-lib.sh"
 source "$STACK_DIR/checkpoint.sh"
 
 # This copy of the stack runs a different Lumilake against a fresh database.
-# It must never restore from, write to, or prune the August checkpoints.
+# It must never restore from, write to, or prune the August checkpoints, so the
+# checkpoint root must be an absolute path without . or .. components that,
+# with symlinks resolved, neither is nor lies inside the August root.
 august_checkpoint_root="$HOME/lakehouse-checkpoints"
-if [ "${STACK_CHECKPOINT_ROOT%/}" = "$august_checkpoint_root" ] || \
-    { [ -e "$STACK_CHECKPOINT_ROOT" ] && \
-        [ "$STACK_CHECKPOINT_ROOT" -ef "$august_checkpoint_root" ]; }; then
-    echo "refusing to start: STACK_CHECKPOINT_ROOT is the August checkpoint root $august_checkpoint_root" >&2
+refuse_checkpoint_root() {
+    echo "refusing to start: STACK_CHECKPOINT_ROOT=$STACK_CHECKPOINT_ROOT $1 (August checkpoint root $august_checkpoint_root)" >&2
     exit 2
-fi
-unset august_checkpoint_root
+}
+physical_path() {
+    # The deepest existing ancestor resolved through symlinks, plus the rest.
+    local path="${1%/}" rest=""
+    while [ -n "$path" ] && [ ! -d "$path" ]; do
+        rest="/${path##*/}$rest"
+        path="${path%/*}"
+    done
+    printf '%s%s\n' "$(cd "${path:-/}" && pwd -P)" "$rest"
+}
+case "$STACK_CHECKPOINT_ROOT" in
+    /*) ;;
+    *) refuse_checkpoint_root "is not an absolute path" ;;
+esac
+case "/$STACK_CHECKPOINT_ROOT/" in
+    */./*|*/../*) refuse_checkpoint_root "has a . or .. component" ;;
+esac
+case "$(physical_path "$STACK_CHECKPOINT_ROOT")/" in
+    "$(physical_path "$august_checkpoint_root")"/*)
+        refuse_checkpoint_root "is or lies inside the August checkpoint root" ;;
+esac
 
 mkdir -p "$STACK_CHECKPOINT_ROOT" "$STACK_LOG_ARCHIVE_ROOT"
+if [ -e "$august_checkpoint_root" ] && [ "$STACK_CHECKPOINT_ROOT" -ef "$august_checkpoint_root" ]; then
+    refuse_checkpoint_root "resolves to the August checkpoint root after creation"
+fi
+unset -f refuse_checkpoint_root physical_path
+unset august_checkpoint_root
 chmod 700 "$STACK_CHECKPOINT_ROOT" "$STACK_LOG_ARCHIVE_ROOT"
 
 cleanup_started=0
@@ -115,7 +139,9 @@ if [ "${STACK_TEST_MODE:-${STACK_ONESHOT:-0}}" = "1" ]; then
     bash "$STACK_DIR/e2e-smoke.sh"
     if [ "${STACK_DYNAMIC_SMOKE:-0}" = "1" ]; then
         echo "=== STACK_TEST_MODE: scripted two-round dynamic workflow ==="
-        bash "$STACK_DIR/dynamic-smoke.sh"
+        # The whole smoke is limited to 15 minutes; a timeout (exit 124) fails
+        # the job and the EXIT trap cleans up as usual.
+        timeout --signal=TERM --kill-after=30 900 bash "$STACK_DIR/dynamic-smoke.sh"
     fi
     if [ "${STACK_TEST_RESTORE:-1}" = "1" ]; then
         echo "=== STACK_TEST_MODE: quiesced checkpoint + in-allocation restore rehearsal ==="

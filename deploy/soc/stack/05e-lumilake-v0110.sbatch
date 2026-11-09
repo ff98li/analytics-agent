@@ -21,6 +21,9 @@ for slurm_log in \
 done
 unset slurm_log slurm_log_dir
 export PATH="$HOME/.local/bin:$PATH"
+# The stack starts Lumilake from the tree's own .venv, so no inherited setting
+# may point uv at another environment.
+unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV
 lumilake_src="${STACK_LUMILAKE_SRC:-$HOME/src/Lumilake-v0110}"
 stack_dir="${STACK_DIR:-$HOME/lakehouse/stack-v0110}"
 cd "$lumilake_src"
@@ -28,10 +31,16 @@ cd "$lumilake_src"
 uv --version
 uv sync --frozen --python 3.12 --group server-runtime --extra cli --extra hook
 
-uv run --no-sync python - <<'PY'
+uv run --no-sync python - "$lumilake_src/.venv" <<'PY'
+import os
+import sys
 from importlib.metadata import version
 
 import fastapi, flowmesh, lumid_hooks, lumilake_hook, pandas, uvicorn  # noqa: F401
+
+venv = os.path.realpath(sys.argv[1])
+assert os.path.realpath(sys.prefix) == venv, f"interpreter {sys.prefix} is not {venv}"
+print(f"venv {venv}")
 
 pins = {
     "lumilake-sdk": "0.1.10",

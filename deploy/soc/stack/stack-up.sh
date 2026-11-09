@@ -17,8 +17,9 @@ chmod 700 "$STACK_ROOT" "$STACK_ROOT/logs" "$MC_CONFIG_DIR"
 log() { echo "[stack-up] $*"; }
 die() { echo "[stack-up] ERROR: $*" >&2; exit 1; }
 
-# Lumilake source tree. Its venv is installed by a separate job; the service
-# starts with `uv run --no-sync`, so stack start-up never installs packages.
+# Lumilake source tree. Its venv is installed by a separate job. Every Python
+# service starts with `uv run --no-sync`: start-up never installs or changes
+# packages, in this tree or in the gateway's and FlowMesh's existing venvs.
 STACK_LUMILAKE_SRC="${STACK_LUMILAKE_SRC:-$HOME/src/Lumilake}"
 
 SERVICE_ENV_DIR="$STACK_RUNTIME_DIR/service-env"
@@ -367,7 +368,7 @@ if ! tracked_process_alive gateway; then
         env -i "HOME=$HOME" "PATH=$PATH" \
         "STACK_DEPLOYMENT_ID=$STACK_DEPLOYMENT_ID" "STACK_RUNTIME_DIR=$STACK_RUNTIME_DIR" \
         bash "$SCRIPT_DIR/run-service.sh" "$gateway_env" "$HOME/src/analytics-agent" \
-        env PYTHONPATH=src uv run uvicorn \
+        env PYTHONPATH=src uv run --no-sync uvicorn \
         analytics_agent.lumid_gateway.app:create_app --factory \
         --host 127.0.0.1 --port "$STACK_GATEWAY_PORT"
 fi
@@ -392,7 +393,7 @@ if ! tracked_process_alive flowmesh; then
         "STACK_DEPLOYMENT_ID=$STACK_DEPLOYMENT_ID" "STACK_RUNTIME_DIR=$STACK_RUNTIME_DIR" \
         bash "$SCRIPT_DIR/run-service.sh" "$flowmesh_env" "$HOME/src/FlowMesh" \
         env PYTHONPATH=src CUDA_HOME=/usr/local/cuda-12.9 \
-        uv run python -m server.main
+        uv run --no-sync python -m server.main
 fi
 wait_http "http://127.0.0.1:$STACK_FLOWMESH_PORT/readyz" "$STACK_FLOWMESH_CURL_CONFIG" || die "FlowMesh did not become ready"
 log "FlowMesh ready (API key required, native workers managed in-process)"

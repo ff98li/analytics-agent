@@ -14,7 +14,8 @@ checks the spec names are then run explicitly:
 3. The round-2 SQL compiled from the round-1 result contains
    WHERE symbol = 'AAPL'.
 4. dynamic-check.py passes on the evidence this run leaves in the smoke's
-   layout, and fails when round 2 returns NVDA rows.
+   layout, and fails when round 2 returns NVDA rows or when the planner's
+   second request lacks round 1's observation.
 
 Usage (Lumilake v0.1.10 tree with its venv):
     <lumilake>/.venv/bin/python deploy/soc/stack/dynamic-offline-check.py \
@@ -26,6 +27,7 @@ import asyncio
 import copy
 import json
 import os
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -76,12 +78,13 @@ def seed_database():
     return db
 
 
-def start_planner(work):
+def start_planner(work, token_file):
     port_file = work / "planner.port"
     log_dir = work / "evidence" / "planner"
     process = subprocess.Popen(
         [sys.executable, str(STACK_DIR / "fake-planner.py"),
-         "--port-file", str(port_file), "--log-dir", str(log_dir)],
+         "--port-file", str(port_file), "--log-dir", str(log_dir),
+         "--token-file", str(token_file)],
         stdout=subprocess.DEVNULL, stderr=open(work / "fake-planner.log", "w"),
     )
     for _ in range(50):
@@ -122,16 +125,21 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="cp5105-dyn-offline."))
     evidence = work / "evidence"
     (evidence / "planner").mkdir(parents=True)
-    planner, port = start_planner(work)
+    token = secrets.token_hex(32)
+    token_file = work / "planner.token"
+    token_file.write_text(token + "\n")
+    planner, port = start_planner(work, token_file)
     try:
         # 1. The spec loads.
         rendered = work / "workflow.yaml"
         rendered.write_text(
-            (STACK_DIR / "dyn-two-round.yaml").read_text().replace("__PLANNER_PORT__", str(port))
+            (STACK_DIR / "dyn-two-round.yaml").read_text()
+            .replace("__PLANNER_PORT__", str(port)).replace("__PLANNER_TOKEN__", token)
         )
         spec = load_spec(rendered)
         driver.validate_library(spec.library)
-        report("load_spec", spec.driver.api is not None and spec.driver.max_rounds == 3,
+        report("load_spec", spec.driver.api is not None and spec.driver.max_rounds == 3
+               and spec.driver.api.authorization == "Bearer " + token,
                "dynamic spec %r, api %s, max_rounds %d"
                % (spec.name, spec.driver.api.url, spec.driver.max_rounds))
 
@@ -292,6 +300,20 @@ def main():
     failed = subprocess.run(check[:2] + [str(tampered)], stdout=subprocess.PIPE, universal_newlines=True)
     report("dynamic-check.py rejects NVDA rows in round 2", failed.returncode == 1,
            [line for line in failed.stdout.splitlines() if line.startswith("criterion 5")][0])
+
+    # Request 2 without round 1's observation must fail criterion 6.
+    no_observation = work / "no-observation"
+    shutil.copytree(str(evidence), str(no_observation))
+    request_2 = no_observation / "planner" / "request-002.json"
+    entry = json.loads(request_2.read_text())
+    for message in entry["request"]["messages"]:
+        if message["role"] == "user":
+            message["content"] = message["content"].split("\n\n")[0] + "\n\nAAPL"
+    request_2.write_text(json.dumps(entry))
+    failed = subprocess.run(check[:2] + [str(no_observation)], stdout=subprocess.PIPE,
+                            universal_newlines=True)
+    report("dynamic-check.py rejects request 2 without the observation", failed.returncode == 1,
+           [line for line in failed.stdout.splitlines() if line.startswith("criterion 6")][0])
     print("DYNAMIC_OFFLINE_CHECK_OK (work dir %s)" % work)
 
 

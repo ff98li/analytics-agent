@@ -106,30 +106,54 @@ grep -Fq 'stack_redis_minor' "$SCRIPT_DIR/stack-env.sh"
 grep -Fq 'redis rejects unauthenticated clients' "$SCRIPT_DIR/health.sh"
 grep -Fq 'ACL WHOAMI' "$SCRIPT_DIR/health.sh"
 
-# stack-v0110: Lumilake tree by variable, started without syncing; the
-# install job pins the lock; the dynamic smoke is wired into test mode; the
-# cross-round param path is the form v0.1.10 can forward.
+# stack-v0110: every Python service starts without syncing; the install job
+# pins the lock and checks the tree's own venv; the dynamic smoke is wired into
+# test mode under a 15-minute limit; the cross-round param path is the form
+# v0.1.10 can forward; the planner bearer is a placeholder in the workflow.
 grep -Fq 'STACK_LUMILAKE_SRC="${STACK_LUMILAKE_SRC:-$HOME/src/Lumilake}"' "$SCRIPT_DIR/stack-up.sh"
 grep -Fq 'uv run --no-sync python -m lumilake_server' "$SCRIPT_DIR/stack-up.sh"
+grep -Fq 'uv run --no-sync python -m server.main' "$SCRIPT_DIR/stack-up.sh"
+grep -Fq 'uv run --no-sync uvicorn' "$SCRIPT_DIR/stack-up.sh"
+if grep -En 'uv run( |$)' "$SCRIPT_DIR/stack-up.sh" | grep -v -- '--no-sync' | grep -v '^[0-9]*:#'; then
+    echo "a service in stack-up.sh starts with a syncing uv run" >&2
+    exit 1
+fi
 grep -Fq 'uv sync --frozen --python 3.12 --group server-runtime --extra cli --extra hook' \
     "$SCRIPT_DIR/05e-lumilake-v0110.sbatch"
-grep -Fq 'bash "$STACK_DIR/dynamic-smoke.sh"' "$SCRIPT_DIR/slurm-stack.sbatch"
+grep -Fq 'unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV' "$SCRIPT_DIR/05e-lumilake-v0110.sbatch"
+grep -Fq 'timeout --signal=TERM --kill-after=30 900 bash "$STACK_DIR/dynamic-smoke.sh"' \
+    "$SCRIPT_DIR/slurm-stack.sbatch"
 grep -Fq 'path: items.table.symbol[0]' "$SCRIPT_DIR/dyn-two-round.yaml"
+grep -Fq 'authorization: Bearer __PLANNER_TOKEN__' "$SCRIPT_DIR/dyn-two-round.yaml"
+if grep -En 'MC_HOST_' "$SCRIPT_DIR/dynamic-smoke.sh"; then
+    echo "dynamic-smoke.sh puts a storage credential on a command line" >&2
+    exit 1
+fi
 
-# The sbatch refuses the August checkpoint root (exact path, trailing slash,
-# or another name for the same directory) before creating anything.
+# The sbatch refuses a checkpoint root that is, or after creation would be, the
+# August root or inside it, and anything not absolute or with . or ..; it
+# refuses before creating anything.
 guard_home="$test_root/guard-home"
-mkdir -p "$guard_home/lakehouse-checkpoints"
+mkdir -p "$guard_home/lakehouse-checkpoints" "$guard_home/elsewhere"
 ln -s "$guard_home/lakehouse-checkpoints" "$guard_home/alias-checkpoints"
-for guard_root in "$guard_home/lakehouse-checkpoints" \
-    "$guard_home/lakehouse-checkpoints/" "$guard_home/alias-checkpoints"; do
+ln -s "$guard_home" "$guard_home/elsewhere/home-link"
+for guard_root in \
+    "$guard_home/lakehouse-checkpoints" \
+    "$guard_home/lakehouse-checkpoints/" \
+    "$guard_home/alias-checkpoints" \
+    "$guard_home/lakehouse-checkpoints/new-part/.." \
+    "$guard_home/./lakehouse-checkpoints" \
+    "$guard_home/lakehouse-checkpoints/inside" \
+    "$guard_home/alias-checkpoints/inside" \
+    "$guard_home/elsewhere/home-link/lakehouse-checkpoints" \
+    "relative/checkpoints"; do
     guard_rc=0
     env -i "HOME=$guard_home" "PATH=$PATH" "SLURM_JOB_ID=guard-test" \
         "STACK_DIR=$SCRIPT_DIR" "STACK_ROOT=$test_root/guard-root" \
         "STACK_DEPLOYMENT_ID=guard-test" "STACK_CHECKPOINT_ROOT=$guard_root" \
         bash "$SCRIPT_DIR/slurm-stack.sbatch" >"$test_root/guard.out" 2>&1 || guard_rc=$?
     if [ "$guard_rc" -ne 2 ] || \
-        ! grep -Fq 'refusing to start: STACK_CHECKPOINT_ROOT is the August checkpoint root' "$test_root/guard.out"; then
+        ! grep -Fq 'refusing to start: STACK_CHECKPOINT_ROOT=' "$test_root/guard.out"; then
         cat "$test_root/guard.out" >&2
         echo "checkpoint-root guard did not refuse $guard_root (rc=$guard_rc)" >&2
         exit 1
@@ -137,26 +161,37 @@ for guard_root in "$guard_home/lakehouse-checkpoints" \
 done
 [ -z "$(ls -A "$guard_home/lakehouse-checkpoints")" ]
 [ ! -e "$guard_home/slurm" ]
+[ ! -e "$guard_home/relative" ]
 
-# fake-planner.py answers by the nodes already present, not by call order.
+# fake-planner.py answers only this run's bearer, and by the nodes already
+# present, not by call order; rejected requests are not logged.
 planner_log_dir="$test_root/planner"
+python3 -c 'import secrets; print(secrets.token_hex(32))' >"$test_root/planner.token"
+chmod 600 "$test_root/planner.token"
+printf 'header = "Authorization: Bearer %s"\n' "$(cat "$test_root/planner.token")" \
+    >"$test_root/planner.curl"
+printf 'header = "Authorization: Bearer %s"\n' "$(python3 -c 'print("0" * 64)')" \
+    >"$test_root/planner-wrong.curl"
+chmod 600 "$test_root/planner.curl" "$test_root/planner-wrong.curl"
 python3 "$SCRIPT_DIR/fake-planner.py" --port-file "$test_root/planner.port" \
-    --log-dir "$planner_log_dir" >"$test_root/planner.log" 2>&1 &
+    --log-dir "$planner_log_dir" --token-file "$test_root/planner.token" \
+    >"$test_root/planner.log" 2>&1 &
 test_child_pid=$!
 for _ in $(seq 1 50); do
     [ -s "$test_root/planner.port" ] && break
     sleep 0.1
 done
 planner_port="$(cat "$test_root/planner.port")"
+# Usage: planner_ask NODES [curl config]; prints the HTTP code.
 planner_ask() {
-    local body
+    local body config="${2:-$test_root/planner.curl}"
     body="$(python3 -c '
 import json, sys
 system = "GOAL: g\nAVAILABLE NODES (existing, immutable, reference by id):\n" + sys.argv[1] + "\nrest"
 print(json.dumps({"model": "scripted", "messages": [
     {"role": "system", "content": system}, {"role": "user", "content": "u"}]}))
 ' "$1")"
-    curl -sS --max-time 5 -o "$test_root/planner-reply.json" -w '%{http_code}' \
+    curl -sS --max-time 5 --config "$config" -o "$test_root/planner-reply.json" -w '%{http_code}' \
         -H 'Content-Type: application/json' --data "$body" \
         "http://127.0.0.1:$planner_port/v1/chat/completions"
 }
@@ -169,18 +204,25 @@ ops = plan.get("ops", [])
 print(plan["next"], " ".join("%s:%s:%s" % (o["id"], o["ref"], ",".join(o["inputs"])) for o in ops))
 ' "$test_root/planner-reply.json"
 }
+[ "$(planner_ask 'Symbols' "$test_root/planner-wrong.curl")" = 401 ]
+[ "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+    --data '{}' "http://127.0.0.1:$planner_port/v1/chat/completions")" = 401 ]
 [ "$(planner_ask 'Symbols, n_largest, n_income')" = 200 ]
 [ "$(planner_plan)" = "STOP " ]
 [ "$(planner_ask 'Symbols')" = 200 ]
 [ "$(planner_plan)" = "subgraph n_largest:largest_company:" ]
 [ "$(planner_ask 'Symbols, n_largest')" = 200 ]
 [ "$(planner_plan)" = "subgraph n_income:income_of:n_largest" ]
-[ "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
-    --data '{"messages": []}' "http://127.0.0.1:$planner_port/v1/chat/completions")" = 422 ]
+[ "$(curl -sS --max-time 5 --config "$test_root/planner.curl" -o /dev/null -w '%{http_code}' \
+    -H 'Content-Type: application/json' --data '{"messages": []}' \
+    "http://127.0.0.1:$planner_port/v1/chat/completions")" = 422 ]
 [ -s "$planner_log_dir/request-003.json" ]
+[ ! -e "$planner_log_dir/request-004.json" ]
+grep -Fq '"available_nodes": [' "$planner_log_dir/request-001.json"
 kill "$test_child_pid"
 wait "$test_child_pid" 2>/dev/null || true
 test_child_pid=""
+grep -Fq 'fake-planner stopped: 3 answered, 2 rejected' "$test_root/planner.log"
 
 # A live same-identity PID whose ownership evidence cannot be revalidated must
 # never be signalled and must retain its record for inspection/retry. `/proc`

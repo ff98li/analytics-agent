@@ -151,8 +151,9 @@ def criterion_3(parent_result):
     return "round.plan = %s" % ", ".join(nexts)
 
 
-def criterion_4(directory, parent_result, notes):
+def criterion_4(directory, parent_result, notes, seen):
     rows, query = check_round(directory, parent_result, 1)
+    seen["round_1_rows"] = rows
     notes.append("round 1 query: %s" % query)
     symbols = [row.get("symbol") for row in rows]
     if symbols != [ROUND_1_SYMBOL]:
@@ -173,12 +174,39 @@ def criterion_5(directory, parent_result, notes):
         ROUND_1_SYMBOL, ", ".join(found_dates), "/".join(encodings))
 
 
-def request_text(entry):
+def messages_of(entry, role):
     messages = entry.get("request", {}).get("messages", [])
-    return "\n".join(str(message.get("content", "")) for message in messages if isinstance(message, dict))
+    return "\n".join(
+        str(message.get("content", ""))
+        for message in messages
+        if isinstance(message, dict) and message.get("role") == role
+    )
 
 
-def criterion_6(directory, notes):
+def observation_rows(user_text):
+    """Rows of the preview line Lumilake's observation puts in a user message."""
+    for line in user_text.splitlines():
+        if line.startswith("preview="):
+            preview = line[len("preview="):]
+            if preview.endswith("..."):
+                raise CheckError("observation preview is truncated: %s" % preview[:200])
+            rows = json.loads(preview)
+            if not isinstance(rows, list):
+                raise CheckError("observation preview is not a list: %s" % preview[:200])
+            return rows
+    raise CheckError("user message has no observation preview line")
+
+
+def criterion_6(directory, round_1_rows, notes):
+    """Lumilake's second planner request carries round 1's observation.
+
+    The planner logs only requests with this run's bearer, so the entries are
+    Lumilake's. Request 2 must be the call made after round 1 (nodes Symbols,
+    n_largest), its user message must hold an observation whose rows are round
+    1's rows, and AAPL must appear nowhere in request 1 or in request 2's
+    system message, so that it cannot have come from the goal, the library,
+    the run input or anything other than round 1's result.
+    """
     entries = []
     for path in sorted(glob.glob(os.path.join(directory, "planner", "request-*.json"))):
         with open(path, encoding="utf-8") as handle:
@@ -189,12 +217,22 @@ def criterion_6(directory, notes):
             "planner request %s: nodes %s -> %s"
             % (entry.get("seq"), entry.get("available_nodes"), entry.get("reply", {}).get("next"))
         )
-    if len(entries) < 2 or entries[1].get("seq") != 2:
-        raise CheckError("planner logged %d requests; no request 2" % len(entries))
-    if ROUND_1_SYMBOL not in request_text(entries[1]):
-        raise CheckError("planner request 2 does not mention %s" % ROUND_1_SYMBOL)
-    control = "does not" if ROUND_1_SYMBOL not in request_text(entries[0]) else "also does"
-    return "planner request 2 carries %s; request 1 %s" % (ROUND_1_SYMBOL, control)
+    if len(entries) < 2 or [entry.get("seq") for entry in entries[:2]] != [1, 2]:
+        raise CheckError("planner logged %d requests; requests 1 and 2 not both present" % len(entries))
+    first, second = entries[0], entries[1]
+    if second.get("available_nodes") != ["Symbols", "n_largest"]:
+        raise CheckError("request 2 lists nodes %r, not the call after round 1" % (second.get("available_nodes"),))
+    if ROUND_1_SYMBOL in json.dumps(first.get("request")):
+        raise CheckError("%s already appears in request 1, before round 1 ran" % ROUND_1_SYMBOL)
+    if ROUND_1_SYMBOL in messages_of(second, "system"):
+        raise CheckError("%s appears in request 2's system message" % ROUND_1_SYMBOL)
+    rows = observation_rows(messages_of(second, "user"))
+    if round_1_rows is not None and rows != round_1_rows:
+        raise CheckError("request 2's observation rows %s differ from round 1's rows %s" % (rows, round_1_rows))
+    if [row.get("symbol") for row in rows] != [ROUND_1_SYMBOL]:
+        raise CheckError("request 2's observation rows %s do not show %s" % (rows, ROUND_1_SYMBOL))
+    return "request 2 (nodes Symbols, n_largest) carries round 1's observation %s; request 1 has no %s" % (
+        json.dumps(rows), ROUND_1_SYMBOL)
 
 
 def criterion_7_record(directory, flowmesh_port):
@@ -249,12 +287,13 @@ def main():
     except (CheckError, AttributeError) as exc:
         parent_result = None
         parent_error = str(exc)
+    seen = {}
     checks = [
         ("2", lambda: criterion_2(directory, notes)),
         ("3", lambda: criterion_3(parent_result)),
-        ("4", lambda: criterion_4(directory, parent_result, notes)),
+        ("4", lambda: criterion_4(directory, parent_result, notes, seen)),
         ("5", lambda: criterion_5(directory, parent_result, notes)),
-        ("6", lambda: criterion_6(directory, notes)),
+        ("6", lambda: criterion_6(directory, seen.get("round_1_rows"), notes)),
     ]
     for number, check in checks:
         try:
@@ -266,12 +305,15 @@ def main():
             lines.append("criterion %s FAIL %s" % (number, exc))
     lines.extend(criterion_7_record(directory, args.flowmesh_port))
     lines.extend("recorded: %s" % note for note in notes)
-    s3_listing = os.path.join(directory, "s3-private-objects.txt")
+    s3_listing = os.path.join(directory, "s3-private-objects.json")
     if os.path.exists(s3_listing):
-        with open(s3_listing, encoding="utf-8", errors="replace") as handle:
-            objects = [line for line in handle.read().splitlines() if "dyn-stack1" in line]
-        lines.append("recorded: %d private-bucket objects under dyn-stack1" % len(objects))
-        lines.extend("  %s" % line for line in objects[:20])
+        try:
+            listing = load_json(directory, "s3-private-objects.json")
+            objects = [o for o in listing.get("objects", []) if "dyn-stack1" in str(o.get("key"))]
+            lines.append("recorded: %d private-bucket objects with dyn-stack1 in the key" % len(objects))
+            lines.extend("  %s (%s bytes)" % (o.get("key"), o.get("size")) for o in objects[:20])
+        except (CheckError, AttributeError) as exc:
+            lines.append("recorded: private-bucket listing unreadable: %s" % exc)
     lines.append("DYNAMIC_SMOKE_FAILED" if failed else "DYNAMIC_SMOKE_OK")
 
     summary = os.path.join(directory, "smoke-summary.txt")
