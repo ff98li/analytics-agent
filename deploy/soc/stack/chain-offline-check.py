@@ -12,14 +12,16 @@ worker does, runs on the temporary PostgreSQL holding the four demo tables,
 and comes back in the worker's shape ({"table": {"df": <pandas to_json>}}); a
 statement that returns no row fails the child, as the worker does.
 
-Four trajectories:
+Five trajectories:
   scripted   the pack's two scripted steps      -> final
   bad-step   a literal no allowed input covers  -> step_invalid, nothing runs
   zero-rows  an empty window                    -> execution_failure
   row-cap    1,794 unaggregated bars            -> row_cap_exceeded
+  late-zero  a good step, then an empty join    -> execution_failure in round 2
 
-Then chain-summary.py must give those four outcomes and pass --check-scripted
-with reference rows read straight from the same database.
+Then chain-summary.py must give those outcomes and pass --check-scripted with
+the reference rows chain-reference.py makes on the same database, and must
+fail criterion 4 when a reference value, statement or relation is wrong.
 
 Usage (Lumilake v0.1.10 venv; PGPASSFILE set for the database):
     <lumilake>/.venv/bin/python deploy/soc/stack/chain-offline-check.py \
@@ -34,6 +36,7 @@ import copy
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,6 +52,7 @@ EXPECTED = {
     "bad-step": "step_invalid",
     "zero-rows": "execution_failure",
     "row-cap": "row_cap_exceeded",
+    "late-zero": "execution_failure",
 }
 
 
@@ -72,7 +76,20 @@ def failure_replies(scripted_steps):
     wide = copy.deepcopy(scripted_steps[0])
     wide["nodes"] = wide["nodes"][:2]
     wide["materialize"] = [{"name": "feb_bars", "from": wide["nodes"][1]["node_id"]}]
-    return {"bad-step": [bad], "zero-rows": [empty], "row-cap": [wide]}
+    # A good first step, then a final step whose income filter matches nothing.
+    late = copy.deepcopy(scripted_steps[1])
+    for entry in late["nodes"]:
+        if entry["node_id"] == "quarterly":
+            entry["params"]["predicates"] = [
+                {"column": "symbol", "op": "eq", "value": "AAPL"},
+                {"column": "period", "op": "in", "values": ["Q1"]},
+                {"column": "period", "op": "in", "values": ["Q2"]},
+            ]
+        if entry["node_id"] == "joined":
+            entry["params"]["how"] = "inner"
+            entry["params"].pop("missing_flag", None)
+    return {"bad-step": [bad], "zero-rows": [empty], "row-cap": [wide],
+            "late-zero": [copy.deepcopy(scripted_steps[0]), late]}
 
 
 def main():
@@ -325,13 +342,18 @@ def main():
     report("validate_plan_text, validate_emitted_subgraph, build_round", emitted == 2,
            "%d subgraph plans of the scripted trajectory, ops %s" % (emitted, sorted(registry)))
 
-    # Reference rows for the scripted relations, straight from the database.
+    # Reference rows for the scripted relations, made the way they are made for
+    # the cluster run: chain-reference.py on the same database.
     reference = work / "reference"
-    reference.mkdir()
-    for call_file in sorted((root / "adapter" / "scripted").glob("call-*.json")):
-        step = json.loads(call_file.read_text("utf-8")).get("step") or {}
-        for entry in step.get("compiled") or []:
-            (reference / (entry["op_id"] + ".jsonl")).write_text(run_sql(entry["sql"]), "utf-8")
+    made = subprocess.run(
+        [args.agent_python, str(STACK_DIR / "chain-reference.py"),
+         "--agent-src", str(Path(args.agent_src).resolve()), "--pack-dir", str(pack),
+         "--dsn", args.dsn, "--out", str(reference)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
+    )
+    report("chain-reference.py", made.returncode == 0
+           and "CHAIN_REFERENCE_OK s1_feb_ohlc s2_r1 s2_r2" in made.stdout,
+           made.stdout.strip().splitlines()[-1] if made.stdout.strip() else "no output")
     (root / "run-state.json").write_text(
         json.dumps({entry["id"]: {"state": "finished"} for entry in specs}), "utf-8")
     summary_file = work / "summary.json"
@@ -347,7 +369,7 @@ def main():
     outcomes = {view["trajectory_id"]: view["outcome"] for view in summary["trajectories"]}
     problems = {view["trajectory_id"]: view["problems"] for view in summary["trajectories"]
                 if view["problems"]}
-    report("the four endings", outcomes == EXPECTED and not problems,
+    report("the five endings", outcomes == EXPECTED and not problems,
            "outcomes %s, problems %s" % (outcomes, problems))
     zero = next(v for v in summary["trajectories"] if v["trajectory_id"] == "zero-rows")
     report("zero rows fails the round and the parent",
@@ -361,6 +383,37 @@ def main():
            and bad["steps"][0]["issue_codes"][:1] == ["LITERAL_DOMAIN_UNKNOWN"],
            "plans %s, children %s, issues %s"
            % (bad["plans"], bad["children"], bad["steps"][0]["issue_codes"]))
+    # Earlier rounds keep their rows when a later round fails the parent: the
+    # scripted trajectory with its second step's window emptied.
+    late = next(v for v in summary["trajectories"] if v["trajectory_id"] == "late-zero")
+    report("rows of an earlier round survive a later failure",
+           late["outcome"] == "execution_failure" and late["rows"] == {"s1_feb_ohlc": 1}
+           and late["children"] == ["completed", "failed"] and not late["problems"],
+           "outcome %s, rows %s, children %s, problems %s"
+           % (late["outcome"], late["rows"], late["children"], late["problems"]))
+    # A tampered value or a missing relation must fail criterion 4.
+    for label, change in (("a value changed in the tenth decimal's place", "value"),
+                          ("a reference for another statement", "sql"),
+                          ("a relation missing from the reference", "missing")):
+        tampered = work / ("reference-" + change)
+        shutil.copytree(str(reference), str(tampered))
+        if change == "value":
+            path = tampered / "s1_feb_ohlc.jsonl"
+            row = json.loads(path.read_text("utf-8"))
+            row["return_percent"] += 2e-10
+            path.write_text(json.dumps(row) + "\n", "utf-8")
+        elif change == "sql":
+            path = tampered / "s2_r1.sql"
+            path.write_text(path.read_text("utf-8").replace("LIMIT 1001", "LIMIT 1000"), "utf-8")
+        else:
+            (tampered / "s2_r2.jsonl").rename(tampered / "s2_r2.jsonl.away")
+        failed = subprocess.run(
+            [sys.executable, str(STACK_DIR / "chain-summary.py"), str(root), "--check-scripted",
+             "--reference", str(tampered)], stdout=subprocess.PIPE, universal_newlines=True)
+        line = [l for l in failed.stdout.splitlines() if l.startswith("criterion 4")]
+        report("criterion 4 rejects " + label,
+               failed.returncode == 1 and bool(line) and "FAIL" in line[0],
+               line[0][:200] if line else "no criterion 4 line")
     cap = next(v for v in summary["trajectories"] if v["trajectory_id"] == "row-cap")
     report("a relation over the row cap stops the chain",
            cap["plans"] == ["subgraph", "STOP"] and list(cap["rows"].values()) == [1001]

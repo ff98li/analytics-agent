@@ -135,7 +135,7 @@ fi
 # executed rounds and never retries the planner; the run script takes the
 # model key from a 0600 env file and puts no secret on a command line, checks
 # the dump before restoring it, and restores only the four context tables.
-grep -Fq 'timeout --signal=TERM --kill-after=60 2880 bash "$STACK_DIR/chain-run.sh"' \
+grep -Fq 'timeout --signal=TERM --kill-after=180 3000 bash "$STACK_DIR/chain-run.sh"' \
     "$SCRIPT_DIR/slurm-stack.sbatch"
 grep -Fq 'if [ "${STACK_CHAIN_RUN:-0}" = "1" ]; then' "$SCRIPT_DIR/slurm-stack.sbatch"
 grep -Fq 'authorization: Bearer __ADAPTER_TOKEN__' "$SCRIPT_DIR/chain-trajectory.yaml"
@@ -151,6 +151,12 @@ if grep -En -- '--api-key|MC_HOST_|set -x' "$SCRIPT_DIR/chain-run.sh"; then
     echo "chain-run.sh puts a credential on a command line or traces" >&2
     exit 1
 fi
+if grep -En '(^|[^A-Za-z_])(rm|rmdir|unlink|mv)[[:space:]]' "$SCRIPT_DIR/chain-run.sh" | grep -v '^[0-9]*:[[:space:]]*#'; then
+    echo "chain-run.sh removes or moves a file" >&2
+    exit 1
+fi
+grep -Fq -- '--check-scripted \' "$SCRIPT_DIR/chain-run.sh"
+grep -Fq -- '--reference "$chain_reference"' "$SCRIPT_DIR/chain-run.sh"
 grep -Fq 'dump_sha256="4bf135762f322fd668631262b554978fc99a983442f457a853c9ab44d71d425a"' \
     "$SCRIPT_DIR/chain-run.sh"
 [ "$(grep -c -- "-t 'fact_news-metadata' -t fact_ohlc_10m" "$SCRIPT_DIR/chain-run.sh")" = 1 ]

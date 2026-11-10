@@ -61,6 +61,8 @@ from analytics_agent.chain.step import (
 
 MAX_BODY_BYTES = 1 << 20
 MAX_ROOTS = 16
+# 16384 tokens of context minus 8192 for the reply, at about four bytes a token.
+MAX_PROMPT_BYTES = 30 * 1024
 NODES_HEADER = "AVAILABLE NODES (existing, immutable, reference by id):"
 OBSERVATION_LEAD = "Here is the observation from the last round."
 _ROWS_RE = re.compile(r"^rows=(\d+)$", re.M)
@@ -306,17 +308,25 @@ class Engine:
             "request": body,
             "available_nodes": available_nodes(body),
             "observation": last_observation(body),
+            "state": "received",
             "step": None,
         }
+        # The call is on disk before anything can interrupt it; it is written
+        # again just before the reply source is asked and when it is answered.
+        self._write_call(trajectory, call)
         plan = self._advance(trajectory, call)
         text = json.dumps(plan, ensure_ascii=False)
+        call["state"] = "answered"
         call["reply"] = plan
         call["adapter_stop_reason"] = trajectory.stop_reason
         call["adapter_stop_detail"] = trajectory.stop_detail
         trajectory.replies[digest] = text
-        self._write(trajectory, f"call-{trajectory.calls:03d}.json", call)
+        self._write_call(trajectory, call)
         self._write(trajectory, "trajectory.json", self._summary(trajectory))
         return text
+
+    def _write_call(self, trajectory: Trajectory, call: dict[str, Any]) -> None:
+        self._write(trajectory, f"call-{call['call']:03d}.json", call)
 
     def _stop(self, trajectory: Trajectory, reason: str, detail: str | None = None) -> dict[str, Any]:
         if trajectory.stop_reason is None:
@@ -378,7 +388,12 @@ class Engine:
         record["prompt"] = [{"role": m.role, "content": m.content} for m in messages]
         record["prompt_sha256"] = messages_sha256(messages)
         record["prompt_bytes"] = sum(len(m.content.encode("utf-8")) for m in messages)
+        if record["prompt_bytes"] > MAX_PROMPT_BYTES:
+            return refuse("prompt_budget_exceeded", f"{record['prompt_bytes']} bytes")
 
+        call["state"] = "reply_requested"
+        self._write_call(trajectory, call)
+        self._write(trajectory, "trajectory.json", self._summary(trajectory))
         reply = trajectory.source.reply(step_index, messages, trajectory.seed)
         record["model"] = reply.record()
         if not reply.ok or reply.content is None:

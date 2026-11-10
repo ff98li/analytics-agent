@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from analytics_agent.chain.adapter import (
+    MAX_PROMPT_BYTES,
     Engine,
     ScriptedReplies,
     Trajectory,
@@ -96,6 +97,7 @@ def test_scripted_trajectory_reaches_final(tmp_path: Path) -> None:
         assert op["data_spec"]["template"].startswith("WITH c1 AS (")
     calls = records(tmp_path)
     assert [c["call"] for c in calls] == [1, 2, 3]
+    assert [c["state"] for c in calls] == ["answered"] * 3
     assert calls[0]["step"]["kind"] == "continue" and calls[1]["step"]["kind"] == "final"
     assert calls[1]["step"]["execution"] == {
         "roots": ["joined", "top3"], "not_run": ["note"], "downstream_of_text_node": []}
@@ -168,6 +170,38 @@ def test_row_cap_and_protocol_mismatch(tmp_path: Path) -> None:
     engine, source = engine_for(tmp_path / "early", scripted_steps())
     assert ask(engine, request([], OBSERVATION_1)) == {"next": "STOP"}
     assert source.calls == 0
+
+
+def test_an_interrupted_reply_leaves_the_call_on_disk(tmp_path: Path) -> None:
+    pack = require_pack()
+
+    class Interrupted:
+        def reply(self, step_index, messages, seed):
+            raise SystemExit(0)  # what SIGTERM does during a model call
+
+    trajectory = Trajectory("t1", pack.cases["chain-scripted-aapl-feb"], 0, "model",
+                            Interrupted())
+    engine = Engine(pack, {"t1": trajectory}, tmp_path)
+    with pytest.raises(SystemExit):
+        ask(engine, request([]))
+    (call,) = records(tmp_path)
+    assert call["state"] == "reply_requested" and "reply" not in call
+    assert call["step"]["step_index"] == 1 and call["step"]["prompt"][0]["role"] == "system"
+    assert "model" not in call["step"]
+    summary = json.loads((tmp_path / "t1" / "trajectory.json").read_text("utf-8"))
+    assert summary["planner_calls"] == 1 and summary["adapter_stop_reason"] is None
+
+
+def test_an_over_long_prompt_is_refused_before_any_reply(tmp_path: Path) -> None:
+    engine, source = engine_for(tmp_path, scripted_steps())
+    ask(engine, request([]))
+    huge = "rows=1\n" + "".join(f"c{i}: n=1 sum=1 min=1 max=1 avg=1\n" for i in range(400))
+    assert len(huge) > 12 * 1024
+    assert ask(engine, request(["s1_feb_ohlc"], huge)) == {"next": "STOP"}
+    assert source.calls == 1
+    summary = json.loads((tmp_path / "t1" / "trajectory.json").read_text("utf-8"))
+    assert summary["adapter_stop_reason"] == "prompt_budget_exceeded"
+    assert records(tmp_path)[1]["step"]["prompt_bytes"] > MAX_PROMPT_BYTES
 
 
 def test_the_last_step_must_be_final(tmp_path: Path) -> None:

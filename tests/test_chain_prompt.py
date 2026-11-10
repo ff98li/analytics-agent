@@ -14,7 +14,8 @@ from analytics_agent.chain.prompt import (
     chain_state,
     messages_sha256,
 )
-from analytics_agent.chain.step import STEP_BUDGET, step_context, validate_step
+from analytics_agent.chain.adapter import MAX_PROMPT_BYTES
+from analytics_agent.chain.step import STEP_BUDGET, Materialized, step_context, validate_step
 
 from chain_support import PACK_DIR, V04_DIR, require_pack, scripted_steps
 
@@ -84,18 +85,34 @@ def test_the_four_cases_are_the_v04_cases() -> None:
 
 
 def test_prompt_is_deterministic_and_bounded() -> None:
+    """A third-step prompt with two materialized relations and full observations.
+
+    The adapter refuses a prompt over MAX_PROMPT_BYTES instead of sending it
+    (tests/test_chain_adapter.py); here the ordinary case stays well under it.
+    Lumilake caps the preview at 900 characters and adds one statistics line
+    per numeric column.
+    """
+
     pack = require_pack()
-    observation = "rows=3\n" + "x" * 990
-    prior = [{"step": 1, "table": "chain.s1_a", "from_node": "n1", "observation": observation},
-             {"step": 2, "table": "chain.s2_b", "from_node": "n2", "observation": observation}]
-    for case in pack.cases.values():
-        first = build_chain_prompt(case, pack.context, chain_state(1, []))
-        again = build_chain_prompt(case, pack.context, chain_state(1, []))
-        assert messages_sha256(first) == messages_sha256(again)
-        last = build_chain_prompt(case, pack.context, chain_state(3, prior))
+    case = pack.cases["chain-scripted-aapl-feb"]
+    first, _second = scripted_steps()
+    one = validate_step(first, case, pack.context, step_index=1)
+    two = Materialized(2, "again", "m", list(one.materialized.columns))
+    context = step_context(pack.context, [one.materialized, two])
+    stats = "".join(f"{c.name}: n=1 sum=1.235e+09 min=1.235e+09 max=1.235e+09 avg=1.235e+09\n"
+                    for c in one.materialized.columns if c.type in ("integer", "number"))
+    observation = "rows=1\n" + stats + "preview=" + "x" * 900 + "..."
+    prior = [{"step": 1, "table": one.materialized.table, "from_node": "ret",
+              "observation": observation},
+             {"step": 2, "table": two.table, "from_node": "m", "observation": observation}]
+    for each in pack.cases.values():
+        start = build_chain_prompt(each, pack.context, chain_state(1, []))
+        again = build_chain_prompt(each, pack.context, chain_state(1, []))
+        assert messages_sha256(start) == messages_sha256(again)
+        last = build_chain_prompt(each, context, chain_state(3, prior))
         size = sum(len(m.content.encode("utf-8")) for m in last)
-        # 16384 tokens of context minus 8192 for the reply; about 4 bytes a token.
-        assert size <= 30 * 1024, (case.case_id, size)
+        assert "chain.s2_again" in last[1].content
+        assert size <= MAX_PROMPT_BYTES - 4096, (each.case_id, size)
 
 
 def test_chain_state_and_chain_tables_reach_the_prompt() -> None:

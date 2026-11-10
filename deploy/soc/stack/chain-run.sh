@@ -8,11 +8,13 @@
 #   3. start vLLM with A1's command line, then run the four cases with seeds 0
 #      and 1, one dynamic job each, within the model budget.
 #
-# The exit code is decided by 1 and 2 only. vLLM not starting, the budget
-# running out or a model trajectory failing are recorded and never change it;
-# when 1 or 2 fails the model trajectories still run and the script exits 1.
-# Evidence goes to logs/chain and is copied to the job's log archive after the
-# scripted phase and after every trajectory, with both secrets redacted.
+# The exit code is decided by 1 and 2 and by whether this script's own two
+# services stopped and its secrets could be redacted. vLLM not starting, the
+# budget running out or a model trajectory failing are recorded and never
+# change it; when 1 or 2 fails the model trajectories still run and the script
+# exits 1. Evidence goes to logs/chain; a redacted copy goes to the job's log
+# archive after the scripted phase and after every trajectory. This script
+# deletes nothing: its scratch files stay in the job's private runtime directory.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,6 +27,7 @@ log() { echo "[chain-run] $(date +%H:%M:%S) $*"; }
 
 chain_src="${STACK_CHAIN_SRC:-$HOME/src/analytics-agent-chain-v01}"
 chain_pack="${STACK_CHAIN_PACK:-$SCRIPT_DIR/chain-pack}"
+chain_reference="${STACK_CHAIN_REFERENCE:-$SCRIPT_DIR/chain-reference}"
 chain_python="${STACK_CHAIN_PYTHON:-$HOME/src/FlowMesh/.venv/bin/python}"
 dump="${STACK_CHAIN_DUMP:-$HOME/slurm/zhengyuan-intake-r2-20260908.McMobj/demo.dump}"
 dump_sha256="4bf135762f322fd668631262b554978fc99a983442f457a853c9ab44d71d425a"
@@ -35,15 +38,19 @@ model_budget_seconds="${STACK_CHAIN_MODEL_BUDGET_SECONDS:-2400}"
 vllm_ready_seconds="${STACK_CHAIN_VLLM_READY_SECONDS:-600}"
 call_deadline_seconds=300
 job_started_at="${STACK_JOB_STARTED_AT:-$(date +%s)}"
-# Leave the last quarter of the hour to the checkpoints and the teardown.
-hard_stop=$((job_started_at + 2700))
+# The model phase ends 43 minutes after the job started at the latest; the rest
+# of the hour is for collecting records, the checkpoints and the teardown.
+hard_stop=$((job_started_at + 2580))
 
 chain_dir="$STACK_ROOT/logs/chain"
 archive_dir="$STACK_LOG_ARCHIVE_ROOT/stack-logs-${SLURM_JOB_ID:-manual}-$(hostname)/chain"
 api_base="http://127.0.0.1:$STACK_LUMILAKE_PORT/api/v1"
 gateway_base="http://127.0.0.1:$STACK_GATEWAY_PORT"
 adapter_token_file="$STACK_RUNTIME_DIR/chain-adapter.token"
-adapter_port_file="$STACK_RUNTIME_DIR/chain-adapter.port"
+adapter_port_file=""
+current_trajectory=""
+stop_failed=0
+scratch_count=0
 vllm_key_file="$STACK_RUNTIME_DIR/chain-vllm.key"
 vllm_curl_config="$STACK_CURL_CONFIG_DIR/chain-vllm.conf"
 service_env_dir="$STACK_RUNTIME_DIR/service-env"
@@ -101,41 +108,54 @@ os.replace(path + ".tmp", path)
 PY
 }
 
-redact_evidence() {
-    python3 - "$chain_dir" "$adapter_token_file" "$vllm_key_file" <<'PY' || true
+redact_copy() {
+    # Usage: redact_copy in-place|archive. Both secrets are replaced by
+    # <redacted>. "archive" writes a redacted copy of logs/chain into the job's
+    # log archive and leaves the evidence untouched, so it is safe while the
+    # services still append to their logs; "in-place" rewrites the evidence
+    # itself and is used once, after both services have stopped, because the
+    # job's cleanup copies the whole logs directory. A secret file that exists
+    # but cannot be read, or any file that cannot be handled, fails the call.
+    python3 - "$1" "$chain_dir" "$archive_dir" "$adapter_token_file" "$vllm_key_file" <<'PY'
 import os
 import sys
 
+mode, source, target = sys.argv[1:4]
 secrets = []
-for path in sys.argv[2:]:
-    try:
-        value = open(path, encoding="utf-8").read().strip().encode("utf-8")
-    except OSError:
-        continue
-    if value:
-        secrets.append(value)
-for root, _dirs, files in os.walk(sys.argv[1]):
+for path in sys.argv[4:]:
+    if not os.path.exists(path):
+        continue  # not generated yet
+    value = open(path, encoding="utf-8").read().strip().encode("utf-8")
+    if len(value) < 32:
+        sys.exit("secret file %s is too short to redact safely" % os.path.basename(path))
+    secrets.append(value)
+for root, _dirs, files in os.walk(source):
+    relative = os.path.relpath(root, source)
+    out_dir = target if relative == "." else os.path.join(target, relative)
+    if mode == "archive":
+        os.makedirs(out_dir, mode=0o700, exist_ok=True)
     for name in files:
         path = os.path.join(root, name)
-        try:
-            with open(path, "rb") as handle:
-                data = handle.read()
-        except OSError:
-            continue
+        with open(path, "rb") as handle:
+            data = handle.read()
         cleaned = data
         for secret in secrets:
             cleaned = cleaned.replace(secret, b"<redacted>")
-        if cleaned != data:
+        if mode == "archive":
+            partial = os.path.join(out_dir, name + ".partial")
+            with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:
+                handle.write(cleaned)
+            os.replace(partial, os.path.join(out_dir, name))
+        elif cleaned != data:
             with open(path, "wb") as handle:
                 handle.write(cleaned)
 PY
 }
 
 archive_copy() {
-    # Evidence must survive a job that is killed later: redact, then copy.
-    redact_evidence
-    mkdir -p "$archive_dir" && chmod 700 "$archive_dir" && \
-        cp -a "$chain_dir/." "$archive_dir/" || log "archive copy failed"
+    # Evidence must survive a job that is killed later.
+    mkdir -p "$archive_dir" && chmod 700 "$archive_dir" && redact_copy archive || \
+        log "CHAIN_ARCHIVE_COPY_FAILED"
 }
 
 write_env_file() {
@@ -160,13 +180,35 @@ start_clean_service() {
         bash "$SCRIPT_DIR/run-service.sh" "$env_file" "$workdir" "$@"
 }
 
-stop_adapter() { stop_tracked_service chain-adapter 20 || log "could not confirm the adapter stopped"; }
-stop_vllm() { stop_tracked_service chain-vllm 60 || log "could not confirm vLLM stopped"; }
+stop_adapter() {
+    stop_tracked_service chain-adapter 20 || { log "could not confirm the adapter stopped"; stop_failed=1; }
+}
+stop_vllm() {
+    stop_tracked_service chain-vllm 60 || { log "could not confirm vLLM stopped"; stop_failed=1; }
+}
+
+finish_evidence() {
+    # Both services are stopped by now. A trajectory a signal cut short is
+    # closed as interrupted; then the evidence itself is redacted, because the
+    # job's cleanup copies the whole logs directory into the archive.
+    if [ -n "$current_trajectory" ]; then
+        set_state "$current_trajectory" interrupted
+        current_trajectory=""
+    fi
+    if ! redact_copy in-place; then
+        log "CHAIN_REDACTION_FAILED"
+        return 1
+    fi
+    archive_copy
+}
 
 on_exit() {
+    local rc=$?
     stop_adapter
     stop_vllm
-    archive_copy
+    finish_evidence || rc=1
+    [ "$stop_failed" -eq 0 ] || { log "CHAIN_SERVICE_STOP_FAILED"; rc=1; }
+    exit "$rc"
 }
 trap on_exit EXIT
 trap 'exit 143' TERM
@@ -174,7 +216,9 @@ trap 'exit 130' INT
 
 gateway_rows() {
     # Usage: gateway_rows SQL OUTFILE; rows as JSON lines, through /retrieve.
-    local sql="$1" out="$2" response="$STACK_RUNTIME_DIR/chain-retrieve.$$.json" uri
+    local sql="$1" out="$2" response uri
+    scratch_count=$((scratch_count + 1))
+    response="$STACK_RUNTIME_DIR/chain-retrieve.$$.$scratch_count.json"
     python3 -c 'import json, sys; print(json.dumps({"sql": sys.argv[1], "output_format": "jsonl"}))' \
         "$sql" >"$response.request" || return 1
     curl --connect-timeout 2 --max-time 60 -fsS --config "$STACK_GATEWAY_CURL_CONFIG" \
@@ -184,7 +228,6 @@ gateway_rows() {
     case "$uri" in /materialized/*) ;; *) return 1 ;; esac
     curl --connect-timeout 2 --max-time 60 -fsS --config "$STACK_GATEWAY_CURL_CONFIG" \
         "$gateway_base$uri" >"$out" || return 1
-    rm -f "$response" "$response.request"
 }
 
 # -- 1. data -----------------------------------------------------------------
@@ -268,9 +311,6 @@ print("[chain-run] data check: counts %s, timezone %s, statement_timeout %s, "
       "type mismatches %d" % (counts, timezone, timeout, len(mismatches)))
 sys.exit(0 if result["ok"] else 1)
 PY
-    local rc=$?
-    rm -rf "$work"
-    return "$rc"
 }
 
 # -- adapter and trajectories --------------------------------------------------
@@ -305,7 +345,9 @@ start_adapter() {
     # Usage: start_adapter PLAN_FILE [transport args...]; sets adapter_port.
     local plan="$1" tries
     shift
-    rm -f "$adapter_port_file"
+    # One port file per start, so a stale one is never read and none is deleted.
+    adapter_port_file="$STACK_RUNTIME_DIR/chain-adapter.$(basename "$plan" .json).port"
+    [ ! -e "$adapter_port_file" ] || { log "port file already exists: $adapter_port_file"; return 1; }
     start_clean_service chain-adapter "$chain_dir/adapter.log" "$adapter_env" "$chain_src" \
         "$chain_python" -m analytics_agent.chain.adapter \
         --pack-dir "$chain_pack" --trajectories "$plan" \
@@ -325,9 +367,11 @@ run_trajectory() {
     # Usage: run_trajectory ID DEADLINE_EPOCH; returns 0 when the parent job
     # reached a terminal status before the deadline.
     local id="$1" deadline="$2" base="$chain_dir/trajectories/$1" request code parent_id \
-        parent_status="" status index child_id started
+        parent_status="" status index child_id started started_local
     mkdir -p "$base"
     started="$(date +%s)"
+    started_local="$(date '+%m-%d %H:%M:%S')"
+    current_trajectory="$id"
     request="$STACK_RUNTIME_DIR/chain-$id.$$.request.json"
     python3 - "$SCRIPT_DIR/chain-trajectory.yaml" "$adapter_token_file" "$adapter_port" "$id" \
         "$request" "$base/workflow.yaml" "$base/submit-request.json" <<'PY' || return 1
@@ -355,14 +399,15 @@ PY
     code="$(lumilake_api POST /jobs "$base/submit-response.json" \
         -H 'Content-Type: application/json' -H 'Workflow-Format: yaml' \
         --data-binary @"$request")" || code=000
-    rm -f "$request"
     if [ "$code" != 200 ]; then
         log "$id: submit returned HTTP $code"
         set_state "$id" finished submit_http "$code"
+        current_trajectory=""
         return 1
     fi
     parent_id="$(json_field "$base/submit-response.json" data.job_id 2>/dev/null)"
-    safe_job_id "$parent_id" || { log "$id: unexpected parent job id"; set_state "$id" finished; return 1; }
+    safe_job_id "$parent_id" || {
+        log "$id: unexpected parent job id"; set_state "$id" finished; current_trajectory=""; return 1; }
     set_state "$id" running parent_id "$parent_id"
     while :; do
         code="$(lumilake_api GET "/jobs/$parent_id" "$base/parent-record.poll.json")" || code=000
@@ -374,7 +419,6 @@ PY
         [ "$(date +%s)" -ge "$deadline" ] && break
         sleep 2
     done
-    rm -f "$base/parent-record.poll.json"
     lumilake_api GET "/jobs/$parent_id/result" "$base/parent-result.json" >/dev/null || true
     lumilake_api GET "/jobs/$parent_id/progress" "$base/parent-progress.json" >/dev/null || true
     index=0
@@ -384,7 +428,9 @@ PY
         lumilake_api GET "/jobs/$child_id" "$base/child-$index-record.json" >/dev/null || true
         lumilake_api GET "/jobs/$child_id/result" "$base/child-$index-result.json" >/dev/null || true
     done
-    printf '{"started": %s, "ended": %s}\n' "$started" "$(date +%s)" >"$base/timing.json"
+    printf '{"started": %s, "ended": %s, "started_local": "%s", "ended_local": "%s"}\n' \
+        "$started" "$(date +%s)" "$started_local" "$(date '+%m-%d %H:%M:%S')" >"$base/timing.json"
+    current_trajectory=""
     case "$parent_status" in
         completed|failed|cancelled)
             set_state "$id" finished parent_status "$parent_status"
@@ -506,7 +552,7 @@ if start_adapter "$chain_dir/plan-scripted.json"; then
     run_trajectory scripted "$(( $(date +%s) + 600 ))" || true
     stop_adapter
     "$chain_python" "$SCRIPT_DIR/chain-summary.py" "$chain_dir" --check-scripted \
-        >"$chain_dir/scripted-check.txt" 2>&1
+        --reference "$chain_reference" >"$chain_dir/scripted-check.txt" 2>&1
     scripted_rc=$?
     cat "$chain_dir/scripted-check.txt"
 else
@@ -556,4 +602,6 @@ if [ "$pipeline_rc" -eq 0 ]; then
 else
     log "CHAIN_PIPELINE_FAILED"
 fi
+# The EXIT trap stops nothing more (both services are down), closes the
+# evidence and turns a failed stop or a failed redaction into exit code 1.
 exit "$pipeline_rc"

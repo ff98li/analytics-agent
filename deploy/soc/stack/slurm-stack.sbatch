@@ -148,11 +148,13 @@ if [ "${STACK_TEST_MODE:-${STACK_ONESHOT:-0}}" = "1" ]; then
     fi
     if [ "${STACK_CHAIN_RUN:-0}" = "1" ]; then
         echo "=== STACK_TEST_MODE: release chain1 (data, scripted trajectory, model trajectories) ==="
-        # chain-run.sh bounds its own phases and stops 45 minutes after the
-        # job started; this limit only guards against a hang. Its exit code is
-        # decided by the data and the scripted trajectory alone, and a non-zero
-        # one fails the job after the usual EXIT cleanup.
-        timeout --signal=TERM --kill-after=60 2880 bash "$STACK_DIR/chain-run.sh"
+        # chain-run.sh bounds its own phases and ends its model phase 43
+        # minutes after the job started; this limit only guards against a
+        # hang, and leaves it three minutes to stop its services. Its exit
+        # code is decided by the data and the scripted trajectory (and by its
+        # own services stopping), and a non-zero one fails the job after the
+        # usual EXIT cleanup.
+        timeout --signal=TERM --kill-after=180 3000 bash "$STACK_DIR/chain-run.sh"
     fi
     if [ "${STACK_TEST_RESTORE:-1}" = "1" ]; then
         echo "=== STACK_TEST_MODE: quiesced checkpoint + in-allocation restore rehearsal ==="

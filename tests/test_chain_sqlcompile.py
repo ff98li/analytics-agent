@@ -322,7 +322,8 @@ def test_pg_joins_and_null_predicates() -> None:
         right_aliases={"symbol": "income_symbol"})], "j").sql)
     assert [r["symbol"] for r in inner] == ["AAPL"]
 
-    # A null column satisfies no predicate, ne and not_in included.
+    # ne and not_in on real titles (none of them is null; nulls are covered by
+    # test_pg_null_semantics).
     titles = [node("news", "scan", [], table=NEWS, columns=["id", "title"]),
               node("f", "filter", ["news"], predicates=[
                   {"column": "title", "op": "ne", "value": "zzz-no-such-title"},
@@ -332,6 +333,71 @@ def test_pg_joins_and_null_predicates() -> None:
     counted = run_sql(compiled(titles, "n").sql)
     hand = run_sql('SELECT count(*) AS rows FROM demo."fact_news-metadata" WHERE title IS NOT NULL')
     assert counted == [dict(hand[0])]
+
+
+def test_pg_null_semantics() -> None:
+    """Nulls made by a left join: NVDA has no income row, so its income columns are null."""
+
+    joined = feb_bars(["AAPL", "NVDA"]) + [
+        node("counts", "aggregate", ["feb"], group_by=["symbol"], measures=[
+            {"name": "bars", "func": "count", "declared_type": "integer"}]),
+        node("income", "scan", [], table=INCOME, columns=["symbol", "date", "revenue"]),
+        node("aapl", "filter", ["income"], predicates=[
+            {"column": "symbol", "op": "eq", "value": "AAPL"}]),
+        node("by_date", "sort", ["aapl"], keys=[{"column": "date", "direction": "desc"}]),
+        node("latest", "limit", ["by_date"], count=1),
+        node("j", "join", ["counts", "latest"], how="left",
+             keys=[{"left_column": "symbol", "right_column": "symbol"}],
+             right_aliases={"symbol": "income_symbol"}),
+    ]
+    base = run_sql(compiled(joined, "j").sql)
+    assert [(r["symbol"], r["income_symbol"], r["revenue"] is None) for r in base] == [
+        ("AAPL", "AAPL", False), ("NVDA", None, True)]
+    # A null column satisfies no predicate, ne and not_in included.
+    for predicate in ({"column": "income_symbol", "op": "ne", "value": "zzz-no-such-title"},
+                      {"column": "income_symbol", "op": "not_in", "values": [ODD_TEXT]},
+                      {"column": "revenue", "op": "ge", "value": 0}):
+        kept = run_sql(compiled(joined + [node("k", "filter", ["j"], predicates=[predicate])],
+                                "k").sql)
+        assert [r["symbol"] for r in kept] == ["AAPL"], predicate
+    # Measures over a group whose values are all null.
+    measured = run_sql(compiled(joined + [node(
+        "m", "aggregate", ["j"], group_by=["symbol"], measures=[
+            {"name": "rows", "func": "count", "declared_type": "integer"},
+            {"name": "dated", "func": "count", "column": "date", "declared_type": "integer"},
+            {"name": "dates", "func": "count_distinct", "column": "date",
+             "declared_type": "integer"},
+            {"name": "total", "func": "sum", "column": "revenue", "declared_type": "number"},
+            {"name": "least", "func": "min", "column": "revenue", "declared_type": "number"},
+            {"name": "first_date", "func": "first", "column": "date", "declared_type": "text",
+             "order_by": [{"column": "symbol", "direction": "asc"}]},
+            {"name": "last_revenue", "func": "last", "column": "revenue",
+             "declared_type": "number",
+             "order_by": [{"column": "bars", "direction": "desc"}]},
+        ])], "m").sql)
+    assert measured[0]["symbol"] == "AAPL" and measured[0]["dated"] == 1
+    assert measured[0]["total"] == base[0]["revenue"]
+    assert measured[1] == {"symbol": "NVDA", "rows": 1, "dated": 0, "dates": 0, "total": None,
+                           "least": None, "first_date": None, "last_revenue": None}
+    # Arithmetic with a null operand is null; coalesce replaces it; is_null sees it.
+    derived = run_sql(compiled(joined + [node("d", "derive", ["j"], columns=[
+        {"name": "twice", "declared_type": "number",
+         "expr": binary("multiply", col("revenue"), lit("integer", 2))},
+        {"name": "or_zero", "declared_type": "number",
+         "expr": {"kind": "coalesce", "operands": [col("revenue"), lit("number", 0)]}},
+        {"name": "missing", "declared_type": "boolean",
+         "expr": {"kind": "is_null", "operand": col("revenue")}},
+        {"name": "positive", "declared_type": "boolean",
+         "expr": binary("gt", col("revenue"), lit("integer", 0))},
+    ])], "d").sql)
+    assert (derived[1]["twice"], derived[1]["or_zero"], derived[1]["missing"],
+            derived[1]["positive"]) == (None, 0.0, True, None)
+    assert derived[0]["twice"] == 2 * base[0]["revenue"] and derived[0]["missing"] is False
+    # Nulls sort last in both directions.
+    for direction in ("asc", "desc"):
+        ordered = run_sql(compiled(joined + [node("s", "sort", ["j"], keys=[
+            {"column": "revenue", "direction": direction}])], "s").sql)
+        assert [r["symbol"] for r in ordered] == ["AAPL", "NVDA"], direction
 
 
 def test_pg_chain_scan_recomputes_the_earlier_relation() -> None:

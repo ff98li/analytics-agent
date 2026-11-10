@@ -6,8 +6,10 @@ else. Everything here is a count or a comparison of recorded values; no
 scoring and no judgement of plan quality.
 
 Per trajectory it decides exactly one outcome from three records that must
-agree: the adapter's call records, Lumilake's parent and child job records,
-and (for model trajectories, as a total) the vLLM request log.
+agree: the adapter's call records, Lumilake's parent and child job records
+(row counts come from each child job's own result, which exists even when a
+later round fails the parent), and, for model trajectories, the lines the
+vLLM request log wrote inside the trajectory's time window.
 
     final                 the final step was emitted, ran and was observed
     row_cap_exceeded      a relation came back with more than 1000 rows
@@ -15,14 +17,17 @@ and (for model trajectories, as a total) the vLLM request log.
     lumilake_rejected     Lumilake refused the emitted subgraph
     planner_call_failed   Lumilake could not get an answer from the adapter
     model_clarify / model_reject / generation_failure / step_parse_failure /
-    step_invalid / compile_refused / protocol_mismatch / step_budget_exhausted
+    step_invalid / compile_refused / prompt_budget_exceeded /
+    protocol_mismatch / step_budget_exhausted
                           the adapter answered STOP for that reason
     interrupted / not_started
                           the run script stopped before or during it
     unknown               the records do not fit any of the above
 
 --check-scripted exits 1 unless the scripted trajectory meets criteria 3 and 5
-of the spec (and 4 when --reference holds the Air's rows for the same SQL).
+of the spec, and 4 when --reference holds, for every relation the trajectory
+emitted, the Air's rows (<op id>.jsonl) and the statement they came from
+(<op id>.sql), which must equal the statement the adapter compiled.
 
 Usage: chain-summary.py <chain evidence dir> [--check-scripted [TRAJECTORY]]
                         [--reference <dir with <op_id>.jsonl>] [--json <out>]
@@ -39,8 +44,12 @@ import sys
 ROW_CAP = 1000
 ADAPTER_REASONS = (
     "model_clarify", "model_reject", "generation_failure", "step_parse_failure",
-    "step_invalid", "compile_refused", "protocol_mismatch", "step_budget_exhausted",
+    "step_invalid", "compile_refused", "prompt_budget_exceeded", "protocol_mismatch",
+    "step_budget_exhausted",
 )
+# local-http phases after which the server has certainly taken the request.
+ANSWERED_PHASES = ("body_read", "body_parse", "identity", "completion", "content_parse",
+                   "result_validation")
 
 
 def load(path):
@@ -118,6 +127,32 @@ def round_tables(parent_result):
     return plans if isinstance(plans, list) else None, tables
 
 
+def child_tables(child_result):
+    """{op_id: rows} of one child job's own result (its archived leaf items)."""
+    outputs = data_of(child_result).get("result", {})
+    outputs = outputs.get("outputs", {}) if isinstance(outputs, dict) else {}
+    per_op = {}
+    for graph_outputs in outputs.values() if isinstance(outputs, dict) else []:
+        if not isinstance(graph_outputs, dict):
+            continue
+        for name, values in graph_outputs.items():
+            if not name.startswith("leaf_"):
+                continue
+            rows = []
+            for value in values if isinstance(values, list) else [None]:
+                try:
+                    item = json.loads(value) if isinstance(value, str) else value
+                except ValueError:
+                    item = None
+                part = frame_rows(item.get("table")) if isinstance(item, dict) else None
+                if part is None:
+                    rows = None
+                    break
+                rows.extend(part)
+            per_op[user_op_id(name[len("leaf_"):])] = rows
+    return per_op
+
+
 def adapter_view(directory):
     summary = load(os.path.join(directory, "trajectory.json"))
     calls = []
@@ -136,17 +171,25 @@ def trajectory_view(root, spec, runner):
     parent_result = load(os.path.join(base, "parent-result.json"))
     plans, tables = round_tables(parent_result)
     children = []
+    child_rows = []
     index = 1
     while os.path.exists(os.path.join(base, "child-%d-record.json" % index)):
         children.append(data_of(load(os.path.join(base, "child-%d-record.json" % index))))
+        child_rows.append(child_tables(load(os.path.join(base, "child-%d-result.json" % index))))
         index += 1
 
+    # A step is marked observed on the following call, so that flag is read
+    # from the adapter's running summary, not from the step's own call file.
+    observed = {entry.get("step_index"): entry
+                for entry in (summary or {}).get("steps") or [] if isinstance(entry, dict)}
     steps = []
     for call in calls:
         step = call.get("step")
         if not isinstance(step, dict):
             continue
         model = step.get("model") or {}
+        if not model and call.get("state") == "reply_requested":
+            model = {"mode": "in_flight"}
         steps.append({
             "step_index": step.get("step_index"),
             "kind": step.get("kind"),
@@ -162,16 +205,19 @@ def trajectory_view(root, spec, runner):
             "latency_ms": model.get("latency_ms"),
             "finish_reason": model.get("finish_reason"),
             "prompt_bytes": step.get("prompt_bytes"),
-            "observed": step.get("observed"),
+            "observed": (observed.get(step.get("step_index")) or {}).get("observed"),
+            "observed_rows": (observed.get(step.get("step_index")) or {}).get("observed_rows"),
         })
     emitted = [step for step in steps if step["outcome"] == "emitted"]
     adapter_reason = (summary or {}).get("adapter_stop_reason")
     parent_status = parent.get("status")
     parent_error = parent.get("error") or ""
     runner_state = (runner.get(trajectory_id) or {}).get("state")
+    if runner_state == "running":
+        runner_state = "interrupted"  # the run script never got to close it
 
     rows = {}
-    for per_op in tables:
+    for per_op in child_rows:
         for op_id, values in per_op.items():
             rows[op_id] = None if values is None else len(values)
     over_cap = sorted(op for op, count in rows.items() if count is not None and count > ROW_CAP)
@@ -232,6 +278,38 @@ def trajectory_view(root, spec, runner):
         for child in children[:-1] if parent_status != "completed" else children:
             if child.get("status") != "completed":
                 problems.append("child %s is %s" % (child.get("job_id"), child.get("status")))
+        # Same jobs, same relations, same plans on both sides.
+        listed = parent.get("child_job_ids")
+        if isinstance(listed, list) and listed != [child.get("job_id") for child in children]:
+            problems.append("child records do not match the parent's child_job_ids")
+        for child in children:
+            if child.get("parent_job_id") not in (None, parent.get("job_id")):
+                problems.append("child %s names another parent" % child.get("job_id"))
+        for position, child in enumerate(children):
+            if child.get("status") != "completed" or position >= len(emitted):
+                continue
+            stored = child_rows[position]
+            if sorted(stored) != sorted(emitted[position]["op_ids"]):
+                problems.append("round %d stored %s, step %s emitted %s" % (
+                    position + 1, sorted(stored), emitted[position]["step_index"],
+                    sorted(emitted[position]["op_ids"])))
+            if any(values is None for values in stored.values()):
+                problems.append("round %d has an unreadable relation" % (position + 1))
+        if plans is not None and parent_status == "completed":
+            replies = [call.get("reply") for call in calls]
+            for position, plan in enumerate(plans):
+                reply = replies[position] if position < len(replies) else None
+                if not isinstance(plan, dict) or not isinstance(reply, dict) \
+                        or plan.get("next") != reply.get("next") \
+                        or (plan.get("ops") or []) != (reply.get("ops") or []):
+                    problems.append("plan %d kept by Lumilake is not the adapter's reply"
+                                    % (position + 1))
+            for position, per_op in enumerate(tables):
+                stored = child_rows[position] if position < len(child_rows) else {}
+                for op_id, values in per_op.items():
+                    if (None if values is None else len(values)) != (
+                            None if stored.get(op_id) is None else len(stored[op_id])):
+                        problems.append("parent and child disagree on the rows of %s" % op_id)
     failed_child = None
     if outcome == "execution_failure" and children:
         last = children[-1]
@@ -255,13 +333,17 @@ def trajectory_view(root, spec, runner):
         "failed_child": failed_child,
         "rows": rows,
         "over_cap": over_cap,
+        "emitted_ops": [op for step in emitted for op in step["op_ids"]],
         "runner": runner.get(trajectory_id),
         "problems": problems,
     }
 
 
 def close(left, right):
-    return abs(left - right) <= 1e-9 * max(1.0, abs(left), abs(right))
+    """Equal to ten decimals, which is what the worker's pandas keeps."""
+    if isinstance(left, int) and isinstance(right, int):
+        return left == right
+    return abs(float(left) - float(right)) <= 1e-10
 
 
 def epoch_ms(text):
@@ -281,7 +363,7 @@ def same_value(reference, observed):
     if isinstance(reference, bool) or isinstance(observed, bool):
         return reference is observed
     if isinstance(reference, (int, float)) and isinstance(observed, (int, float)):
-        return close(float(reference), float(observed))
+        return close(reference, observed)
     if isinstance(reference, str) and isinstance(observed, str):
         return reference == observed
     if isinstance(reference, str) and isinstance(observed, (int, float)):
@@ -296,28 +378,43 @@ def same_value(reference, observed):
 
 
 def compare_reference(reference_dir, view, root):
-    """Compare each scripted relation with the Air's rows for the same SQL."""
-    parent_result = load(os.path.join(root, "trajectories", view["trajectory_id"],
-                                      "parent-result.json"))
-    _plans, tables = round_tables(parent_result)
+    """Compare every relation the trajectory emitted with the Air's rows.
+
+    A relation counts only when the reference was made from the very statement
+    the adapter compiled here, and when the round that ran it stored its rows.
+    """
+    trajectory_id = view["trajectory_id"]
+    base = os.path.join(root, "trajectories", trajectory_id)
     observed = {}
-    for per_op in tables:
-        observed.update(per_op)
+    index = 1
+    while os.path.exists(os.path.join(base, "child-%d-result.json" % index)):
+        observed.update(child_tables(load(os.path.join(base, "child-%d-result.json" % index))))
+        index += 1
+    compiled = {}
+    _summary, calls = adapter_view(os.path.join(root, "adapter", trajectory_id))
+    for call in calls:
+        for entry in (call.get("step") or {}).get("compiled") or []:
+            compiled[entry.get("op_id")] = entry.get("sql")
     details = []
-    ok = bool(observed)
-    for op_id in sorted(observed):
-        path = os.path.join(reference_dir, op_id + ".jsonl")
+    ok = bool(view["emitted_ops"])
+    for op_id in view["emitted_ops"]:
         try:
-            with open(path, encoding="utf-8") as handle:
+            with open(os.path.join(reference_dir, op_id + ".jsonl"), encoding="utf-8") as handle:
                 reference = [json.loads(line) for line in handle if line.strip()]
+            with open(os.path.join(reference_dir, op_id + ".sql"), encoding="utf-8") as handle:
+                statement = handle.read()
         except (OSError, ValueError):
-            details.append("%s: no reference rows" % op_id)
+            details.append("%s: no reference" % op_id)
             ok = False
             continue
-        rows = observed[op_id]
+        if compiled.get(op_id) is None or statement.rstrip("\n") != compiled[op_id]:
+            details.append("%s: the reference is for another statement" % op_id)
+            ok = False
+            continue
+        rows = observed.get(op_id)
         if rows is None or len(rows) != len(reference):
             details.append("%s: %s rows, reference %d" % (
-                op_id, "unreadable" if rows is None else len(rows), len(reference)))
+                op_id, "no stored" if rows is None else len(rows), len(reference)))
             ok = False
             continue
         mismatches = 0
@@ -330,7 +427,7 @@ def compare_reference(reference_dir, view, root):
                     mismatches += 1
         details.append("%s: %d rows, %d value mismatches" % (op_id, len(rows), mismatches))
         ok = ok and mismatches == 0
-    return ok, "; ".join(details) or "no relation stored"
+    return ok, "; ".join(details) or "no relation emitted"
 
 
 def check_scripted(root, view, reference_dir):
@@ -414,14 +511,36 @@ def main():
 
     extra = {}
     vllm_log = os.path.join(args.root, "vllm", "vllm.log")
-    model_calls = sum(
-        1 for view in views for step in view["steps"]
-        if step["mode"] == "local_http" and step["phase"] != "pre_send")
     if os.path.exists(vllm_log):
+        # One "Received request" line per request, stamped "MM-DD HH:MM:SS" by
+        # the node's clock; chain-run.sh stamps each trajectory the same way.
+        stamps = []
         with open(vllm_log, encoding="utf-8", errors="replace") as handle:
-            received = sum(1 for line in handle if "Received request" in line)
-        extra["vllm requests logged / adapter model calls"] = "%d / %d%s" % (
-            received, model_calls, "" if received == model_calls else "  MISMATCH")
+            for line in handle:
+                if "Received request" in line:
+                    match = re.search(r"(\d\d-\d\d \d\d:\d\d:\d\d)", line)
+                    stamps.append(match.group(1) if match else "")
+        claimed = 0
+        for view in views:
+            if view["mode"] != "model":
+                continue
+            timing = load(os.path.join(args.root, "trajectories", view["trajectory_id"],
+                                       "timing.json")) or {}
+            first, last = timing.get("started_local"), timing.get("ended_local")
+            logged = sum(1 for stamp in stamps if first and last and first <= stamp <= last)
+            claimed += logged
+            sure = sum(1 for step in view["steps"] if step["mode"] == "local_http"
+                       and (step["reply_ok"] or step["phase"] in ANSWERED_PHASES))
+            possible = sum(1 for step in view["steps"]
+                           if step["mode"] == "in_flight"
+                           or (step["mode"] == "local_http" and step["phase"] != "pre_send"))
+            view["vllm_requests"] = {"logged": logged, "at_least": sure, "at_most": possible}
+            if view["outcome"] != "not_started" and not sure <= logged <= possible:
+                view["problems"].append(
+                    "vLLM logged %d request(s) in the trajectory's window, the adapter "
+                    "recorded between %d and %d" % (logged, sure, possible))
+        extra["vllm requests logged in all / inside trajectory windows"] = "%d / %d%s" % (
+            len(stamps), claimed, "" if len(stamps) == claimed else "  MISMATCH")
     summary = {"trajectories": views, "extra": extra}
 
     status = 0
