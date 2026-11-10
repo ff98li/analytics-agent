@@ -130,6 +130,51 @@ if grep -En 'MC_HOST_' "$SCRIPT_DIR/dynamic-smoke.sh"; then
     exit 1
 fi
 
+# chain1: the chain run is wired into test mode behind its own switch; the
+# trajectory workflow carries placeholders, never a bearer, allows three
+# executed rounds and never retries the planner; the run script takes the
+# model key from a 0600 env file and puts no secret on a command line, checks
+# the dump before restoring it, and restores only the four context tables.
+grep -Fq 'timeout --signal=TERM --kill-after=60 2880 bash "$STACK_DIR/chain-run.sh"' \
+    "$SCRIPT_DIR/slurm-stack.sbatch"
+grep -Fq 'if [ "${STACK_CHAIN_RUN:-0}" = "1" ]; then' "$SCRIPT_DIR/slurm-stack.sbatch"
+grep -Fq 'authorization: Bearer __ADAPTER_TOKEN__' "$SCRIPT_DIR/chain-trajectory.yaml"
+grep -Fq 'url: http://127.0.0.1:__ADAPTER_PORT__/t/__TRAJECTORY__/v1/chat/completions' \
+    "$SCRIPT_DIR/chain-trajectory.yaml"
+grep -Fq 'max_rounds: 4' "$SCRIPT_DIR/chain-trajectory.yaml"
+grep -Fq 'retries: 0' "$SCRIPT_DIR/chain-trajectory.yaml"
+if grep -En '^library:|poll_interval' "$SCRIPT_DIR/chain-trajectory.yaml"; then
+    echo "chain-trajectory.yaml carries a library or a poll interval" >&2
+    exit 1
+fi
+if grep -En -- '--api-key|MC_HOST_|set -x' "$SCRIPT_DIR/chain-run.sh"; then
+    echo "chain-run.sh puts a credential on a command line or traces" >&2
+    exit 1
+fi
+grep -Fq 'dump_sha256="4bf135762f322fd668631262b554978fc99a983442f457a853c9ab44d71d425a"' \
+    "$SCRIPT_DIR/chain-run.sh"
+[ "$(grep -c -- "-t 'fact_news-metadata' -t fact_ohlc_10m" "$SCRIPT_DIR/chain-run.sh")" = 1 ]
+[ "$(grep -o -- ' -t ' "$SCRIPT_DIR/chain-run.sh" | wc -l | tr -d ' ')" = 4 ]
+grep -Fq -- "--override-generation-config '{\"temperature\": 0.7, \"top_p\": 0.8, \"top_k\": 20}'" \
+    "$SCRIPT_DIR/chain-run.sh"
+grep -Fq -- '--dtype bfloat16 --max-model-len 16384' "$SCRIPT_DIR/chain-run.sh"
+grep -Fq -- '--max-num-seqs 1 --gpu-memory-utilization 0.85 --enforce-eager --seed 0' \
+    "$SCRIPT_DIR/chain-run.sh"
+
+# chain-summary.py: an evidence directory without records gives every
+# trajectory an outcome and fails the scripted check.
+mkdir -p "$test_root/chain-empty"
+printf '%s\n' '{"trajectories": [{"id": "scripted", "case_id": "c", "seed": 0, "mode": "scripted"}]}' \
+    >"$test_root/chain-empty/run-plan.json"
+printf '%s\n' '{"scripted": {"state": "not_started"}}' >"$test_root/chain-empty/run-state.json"
+if python3 "$SCRIPT_DIR/chain-summary.py" "$test_root/chain-empty" --check-scripted \
+    >"$test_root/chain-empty.out"; then
+    echo "chain-summary.py passed a scripted check without any record" >&2
+    exit 1
+fi
+grep -Fq 'not_started' "$test_root/chain-empty.out"
+grep -Fq 'CHAIN_SCRIPTED_FAILED' "$test_root/chain-empty.out"
+
 # The sbatch refuses a checkpoint root that is, or after creation would be, the
 # August root or inside it, and anything not absolute or with . or ..; it
 # refuses before creating anything.

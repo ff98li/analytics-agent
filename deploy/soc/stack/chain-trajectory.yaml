@@ -1,0 +1,30 @@
+name: chain-__TRAJECTORY__
+type: dynamic
+
+# One chain trajectory of release chain1 as a Lumilake dynamic workflow. The
+# planner is analytics_agent.chain.adapter on loopback (driver.api); the
+# trajectory id is carried in the URL path, because the planner request holds
+# no run id. chain-run.sh fills in the three placeholders. No library: every
+# op the adapter emits is an inline DataRetrievalOp. max_rounds 4 lets three
+# steps run (round 0 only plans). The planner timeout sits above the adapter's
+# own deadline for one model call, and a failed call is never retried.
+
+goal: >-
+  Chain trajectory __TRAJECTORY__. The planner behind driver.api holds the
+  request and its own prompt; this text is not used by it.
+
+driver:
+  model: chain-adapter
+  max_tokens: 8192
+  temperature: 0.7
+  job_timeout: 300.0
+  max_rounds: 4
+  max_nodes_per_round: 16
+  api:
+    url: http://127.0.0.1:__ADAPTER_PORT__/t/__TRAJECTORY__/v1/chat/completions
+    authorization: Bearer __ADAPTER_TOKEN__
+    timeout_sec: 900.0
+    retries: 0
+  output_location:
+    type: s3
+    prefix: chain-v01/__TRAJECTORY__/

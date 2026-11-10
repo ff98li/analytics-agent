@@ -15,6 +15,8 @@
 # One-hour integration jobs can submit this same file with --time=01:00:00 and
 # --export=ALL,STACK_TEST_MODE=1. Test mode starts, runs L2 + E2E + an atomic
 # checkpoint, then exits cleanly so Slurm records COMPLETED (no scancel needed).
+# STACK_DYNAMIC_SMOKE=1 adds the scripted two-round workflow of stack1;
+# STACK_CHAIN_RUN=1 adds release chain1 (chain-run.sh).
 
 set -Eeuo pipefail
 umask 077
@@ -126,6 +128,7 @@ trap 'cleanup "$?"' EXIT
 trap 'on_signal TERM 143' TERM
 trap 'on_signal INT 130' INT
 
+export STACK_JOB_STARTED_AT="$(date +%s)"
 bash "$STACK_DIR/stack-up.sh"
 if [ "${STACK_DYNAMIC_SMOKE:-0}" = "1" ]; then
     # Byte offset of lumilake.log at STACK_UP_OK; the dynamic smoke keeps the
@@ -142,6 +145,14 @@ if [ "${STACK_TEST_MODE:-${STACK_ONESHOT:-0}}" = "1" ]; then
         # The whole smoke is limited to 15 minutes; a timeout (exit 124) fails
         # the job and the EXIT trap cleans up as usual.
         timeout --signal=TERM --kill-after=30 900 bash "$STACK_DIR/dynamic-smoke.sh"
+    fi
+    if [ "${STACK_CHAIN_RUN:-0}" = "1" ]; then
+        echo "=== STACK_TEST_MODE: release chain1 (data, scripted trajectory, model trajectories) ==="
+        # chain-run.sh bounds its own phases and stops 45 minutes after the
+        # job started; this limit only guards against a hang. Its exit code is
+        # decided by the data and the scripted trajectory alone, and a non-zero
+        # one fails the job after the usual EXIT cleanup.
+        timeout --signal=TERM --kill-after=60 2880 bash "$STACK_DIR/chain-run.sh"
     fi
     if [ "${STACK_TEST_RESTORE:-1}" = "1" ]; then
         echo "=== STACK_TEST_MODE: quiesced checkpoint + in-allocation restore rehearsal ==="
