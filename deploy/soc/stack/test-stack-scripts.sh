@@ -156,6 +156,25 @@ if grep -En '(^|[^A-Za-z_])(rm|rmdir|unlink|mv)[[:space:]]' "$SCRIPT_DIR/chain-r
     exit 1
 fi
 grep -Fq -- '--check-scripted \' "$SCRIPT_DIR/chain-run.sh"
+grep -Fq 'start_clean_service --supervise-child chain-vllm' "$SCRIPT_DIR/chain-run.sh"
+
+# start_clean_service passes --supervise-child through to run-service.sh, and
+# the supervised shell keeps the deployment marker while its child runs.
+(
+    STACK_ROOT="$test_root/deployment-chain"
+    STACK_DEPLOYMENT_ID=selftest-chain
+    # shellcheck disable=SC1091
+    source "$SCRIPT_DIR/stack-env.sh"
+    eval "$(sed -n '/^start_clean_service() {$/,/^}$/p' "$SCRIPT_DIR/chain-run.sh")"
+    start_tracked_service() { shift 2; printf '%s\n' "$*"; }
+    plain="$(start_clean_service a log env dir prog --flag '{"k": 1}')"
+    supervised="$(start_clean_service --supervise-child a log env dir prog --flag '{"k": 1}')"
+    case "$plain" in *"run-service.sh env dir prog --flag {\"k\": 1}") ;; *) exit 1 ;; esac
+    case "$supervised" in
+        *"run-service.sh --supervise-child env dir prog --flag {\"k\": 1}") ;;
+        *) exit 1 ;;
+    esac
+)
 grep -Fq -- '--reference "$chain_reference"' "$SCRIPT_DIR/chain-run.sh"
 grep -Fq 'dump_sha256="4bf135762f322fd668631262b554978fc99a983442f457a853c9ab44d71d425a"' \
     "$SCRIPT_DIR/chain-run.sh"

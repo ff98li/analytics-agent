@@ -171,13 +171,22 @@ write_env_file() {
 }
 
 start_clean_service() {
-    # Usage: start_clean_service NAME LOGFILE ENVFILE WORKDIR command...
+    # Usage: start_clean_service [--supervise-child] NAME LOGFILE ENVFILE WORKDIR command...
+    # --supervise-child keeps run-service.sh's shell as the tracked process, as
+    # stack-up.sh does for Redis: vLLM sets its own process title, which wipes
+    # the deployment marker the tracker reads from /proc/<pid>/environ.
+    local supervise=()
+    if [ "$1" = "--supervise-child" ]; then
+        supervise=(--supervise-child)
+        shift
+    fi
     local name="$1" logfile="$2" env_file="$3" workdir="$4"
     shift 4
     start_tracked_service "$name" "$logfile" \
         env -i "HOME=$HOME" "PATH=$PATH" \
         "STACK_DEPLOYMENT_ID=$STACK_DEPLOYMENT_ID" "STACK_RUNTIME_DIR=$STACK_RUNTIME_DIR" \
-        bash "$SCRIPT_DIR/run-service.sh" "$env_file" "$workdir" "$@"
+        bash "$SCRIPT_DIR/run-service.sh" ${supervise[@]+"${supervise[@]}"} \
+        "$env_file" "$workdir" "$@"
 }
 
 stop_adapter() {
@@ -458,7 +467,8 @@ start_vllm() {
         "VLLM_NO_USAGE_STATS=1" "HF_HUB_DISABLE_TELEMETRY=1" "DO_NOT_TRACK=1" \
         "CUDA_VISIBLE_DEVICES=$STACK_SLURM_GPU_TOKENS" "VLLM_API_KEY=$(cat "$vllm_key_file")"
     started="$(date +%s)"
-    start_clean_service chain-vllm "$chain_dir/vllm/vllm.log" "$SERVICE_ENV_FILE" "$STACK_ROOT" \
+    start_clean_service --supervise-child chain-vllm "$chain_dir/vllm/vllm.log" \
+        "$SERVICE_ENV_FILE" "$STACK_ROOT" \
         "$chain_python" -m vllm.entrypoints.openai.api_server \
         --model "$model_snapshot" --served-model-name "$model_alias" \
         --host 127.0.0.1 --port "$vllm_port" --dtype bfloat16 --max-model-len 16384 \
