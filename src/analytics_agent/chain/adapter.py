@@ -359,7 +359,6 @@ class Engine:
             trajectory.prior.append({
                 "step": relation.step_index,
                 "table": relation.table,
-                "from_node": relation.from_node,
                 "observation": observation,
             })
         elif observation is not None:

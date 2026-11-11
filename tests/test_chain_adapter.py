@@ -104,10 +104,16 @@ def test_scripted_trajectory_reaches_final(tmp_path: Path) -> None:
     assert calls[2]["step"] is None and calls[2]["adapter_stop_reason"] == "final"
     step_2_prompt = calls[1]["step"]["prompt"][1]["content"]
     assert repr(OBSERVATION_1) in step_2_prompt and "chain.s1_feb_ohlc" in step_2_prompt
+    # The chain state shows how to read the step-1 relation, not the node that made it.
+    assert ("'read_with': {'node_id': '<new id>', 'op': 'scan', 'inputs': [], "
+            "'params': {'op': 'scan', 'table': 'chain.s1_feb_ohlc'}}") in step_2_prompt
+    assert calls[0]["step"]["candidate"]["materialize"] == [{"name": "feb_ohlc", "from": "ret"}]
+    assert "from_node" not in step_2_prompt and "'ret'" not in step_2_prompt
     assert calls[0]["step"]["compiled"][0]["sql"].replace("{", "{{").replace("}", "}}") == \
         first["ops"][0]["data_spec"]["template"]
     summary = json.loads((tmp_path / "t1" / "trajectory.json").read_text("utf-8"))
     assert summary["adapter_stop_reason"] == "final" and summary["planner_calls"] == 3
+    assert summary["prompt_version"] == "dynamic-chain-planner/v2"
     assert summary["seed"] == 3 and len(summary["steps"]) == 2
     assert summary["steps"][0]["observed_rows"] == 1
 

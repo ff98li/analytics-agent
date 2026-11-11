@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Trajectory table and pipeline checks for release chain1 (RELEASE-SPEC-chain1).
+"""Trajectory table and pipeline checks for the chain releases
+(RELEASE-SPEC-chain1; the reply counts and the request pairing are chain2's).
 
 Reads the evidence directory chain-run.sh leaves (logs/chain) and nothing
 else. Everything here is a count or a comparison of recorded values; no
@@ -8,8 +9,8 @@ scoring and no judgement of plan quality.
 Per trajectory it decides exactly one outcome from three records that must
 agree: the adapter's call records, Lumilake's parent and child job records
 (row counts come from each child job's own result, which exists even when a
-later round fails the parent), and, for model trajectories, the lines the
-vLLM request log wrote inside the trajectory's time window.
+later round fails the parent), and, for model trajectories, the lines of the
+vLLM request log.
 
     final                 the final step was emitted, ran and was observed
     row_cap_exceeded      a relation came back with more than 1000 rows
@@ -23,6 +24,32 @@ vLLM request log wrote inside the trajectory's time window.
     interrupted / not_started
                           the run script stopped before or during it
     unknown               the records do not fit any of the above
+
+Model calls and vLLM request lines are paired one to one, in order: calls are
+sequential, so the k-th call that reached vLLM wrote the k-th "Received
+request" line. A line belongs to a call when its stamp lies between the moment
+the adapter received the planner call (received_at) and that moment plus the
+duration of the model call, with one second of slack on each side; both
+stamps come from the node's clock, cut to whole seconds. A call whose reply
+or failure phase shows that vLLM took the request must have its line; a call
+that was never sent must have none; an interrupted call may have one. A line
+without a call is reported for the run.
+
+Three counts over the model trajectories only (the scripted one is left out),
+read from the reply text the adapter recorded (step.model.raw_text), whether
+or not the reply was valid. A reply is one model call that returned a text.
+
+    wrapped       the text is a JSON object without a top-level "disposition"
+                  that has a top-level value which is an object carrying one;
+                  the key of the first such value is reported. A key written
+                  twice does not make a reply unreadable for this count: the
+                  last value is kept.
+    chain scan    among the replies of a second or later step: the step plan
+                  (taken out of its wrapper when wrapped) has a scan node
+                  whose table starts with "chain."
+    final         model trajectories whose outcome is final
+    Replies that are not a JSON object, or carry no step plan at all, are
+    counted on their own and belong to neither of the first two.
 
 --check-scripted exits 1 unless the scripted trajectory meets criteria 3 and 5
 of the spec, and 4 when --reference holds, for every relation the trajectory
@@ -50,6 +77,8 @@ ADAPTER_REASONS = (
 # local-http phases after which the server has certainly taken the request.
 ANSWERED_PHASES = ("body_read", "body_parse", "identity", "completion", "content_parse",
                    "result_validation")
+MODEL_MODE = "local_http"
+PAIR_SLACK = datetime.timedelta(seconds=1)
 
 
 def load(path):
@@ -153,6 +182,36 @@ def child_tables(child_result):
     return per_op
 
 
+def reply_shape(raw_text):
+    """(shape, outer key, step plan) of one reply text; see the module text."""
+    try:
+        value = json.loads(raw_text)
+    except (TypeError, ValueError, RecursionError):
+        return "unreadable", None, None
+    if not isinstance(value, dict):
+        return "unreadable", None, None
+    if "disposition" in value:
+        return "plan", None, value
+    for key, inner in value.items():
+        if isinstance(inner, dict) and "disposition" in inner:
+            return "wrapped", key, inner
+    return "no_plan", None, None
+
+
+def scans_chain_table(plan):
+    """True when a node of the step plan is a scan of a chain.* table."""
+    nodes = plan.get("nodes") if isinstance(plan, dict) else None
+    for node in nodes if isinstance(nodes, list) else []:
+        if not isinstance(node, dict):
+            continue
+        params = node.get("params") if isinstance(node.get("params"), dict) else {}
+        table = params.get("table")
+        if "scan" in (node.get("op"), params.get("op")) and isinstance(table, str) \
+                and table.startswith("chain."):
+            return True
+    return False
+
+
 def adapter_view(directory):
     summary = load(os.path.join(directory, "trajectory.json"))
     calls = []
@@ -190,6 +249,9 @@ def trajectory_view(root, spec, runner):
         model = step.get("model") or {}
         if not model and call.get("state") == "reply_requested":
             model = {"mode": "in_flight"}
+        raw_text = model.get("raw_text")
+        shape, outer_key, plan = (
+            reply_shape(raw_text) if isinstance(raw_text, str) else (None, None, None))
         steps.append({
             "step_index": step.get("step_index"),
             "kind": step.get("kind"),
@@ -205,6 +267,10 @@ def trajectory_view(root, spec, runner):
             "latency_ms": model.get("latency_ms"),
             "finish_reason": model.get("finish_reason"),
             "prompt_bytes": step.get("prompt_bytes"),
+            "received_at": call.get("received_at"),
+            "reply_shape": shape,
+            "outer_key": outer_key,
+            "scans_chain_table": None if shape is None else scans_chain_table(plan),
             "observed": (observed.get(step.get("step_index")) or {}).get("observed"),
             "observed_rows": (observed.get(step.get("step_index")) or {}).get("observed_rows"),
         })
@@ -470,6 +536,111 @@ def check_scripted(root, view, reference_dir):
     return checks
 
 
+def reply_counts(views):
+    """The three counts of RELEASE-SPEC-chain2, over model trajectories only."""
+    model = [view for view in views if view["mode"] == "model"]
+    calls = [step for view in model for step in view["steps"]
+             if step["mode"] in (MODEL_MODE, "in_flight")]
+    replies = [step for step in calls if step["reply_shape"] is not None]
+    later = [step for step in replies if isinstance(step["step_index"], int)
+             and step["step_index"] >= 2]
+    keys = {}
+    for step in replies:
+        if step["reply_shape"] == "wrapped":
+            keys[step["outer_key"]] = keys.get(step["outer_key"], 0) + 1
+    return {
+        "model_trajectories": len(model),
+        "model_final": sum(1 for view in model if view["outcome"] == "final"),
+        "model_calls": len(calls),
+        "model_replies": len(replies),
+        "wrapped": sum(keys.values()),
+        "wrapped_keys": keys,
+        "unreadable": sum(1 for step in replies if step["reply_shape"] == "unreadable"),
+        "no_plan": sum(1 for step in replies if step["reply_shape"] == "no_plan"),
+        "later_step_replies": len(later),
+        "later_step_chain_scan": sum(1 for step in later if step["scans_chain_table"]),
+    }
+
+
+def call_moment(text):
+    """The adapter's received_at (YYYY-MM-DDTHH:MM:SS+zzzz) as node-local time."""
+    try:
+        return datetime.datetime.strptime(text[:19], "%Y-%m-%dT%H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+
+
+def line_moment(stamp, year):
+    """A vLLM log stamp (MM-DD HH:MM:SS, node-local, no year) in that year."""
+    try:
+        return datetime.datetime.strptime("%d-%s" % (year, stamp), "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+
+
+def pair_vllm_requests(views, stamps):
+    """Pair model calls with request-log lines in order; see the module text.
+
+    Marks each paired step with the line's stamp, adds a problem to the
+    trajectory of a call that must have a line and has none, and returns the
+    run's totals with the stamps of the lines no call accounts for.
+    """
+    calls = []
+    for view in views:
+        if view["mode"] != "model":
+            continue
+        view["vllm_requests"] = {"calls": 0, "paired": 0}
+        for step in view["steps"]:
+            if step["mode"] == "in_flight":
+                need = "possible"
+            elif step["mode"] != MODEL_MODE or step["phase"] == "pre_send":
+                continue  # nothing was sent
+            elif step["reply_ok"] or step["phase"] in ANSWERED_PHASES:
+                need = "sure"
+            else:
+                need = "possible"
+            calls.append((view, step, need))
+    position = 0
+    unpaired = []
+    missing = 0
+    for view, step, need in calls:
+        counts = view["vllm_requests"]
+        counts["calls"] += 1
+        start = call_moment(step["received_at"])
+        paired = False
+        if start is not None:
+            low = start - PAIR_SLACK
+            high = None
+            if isinstance(step["latency_ms"], (int, float)):
+                high = start + datetime.timedelta(milliseconds=step["latency_ms"]) + PAIR_SLACK
+            while position < len(stamps):
+                moment = line_moment(stamps[position], start.year)
+                if moment is not None and moment >= low:
+                    break
+                unpaired.append(stamps[position])  # unreadable, or older than this call
+                position += 1
+            if position < len(stamps):
+                moment = line_moment(stamps[position], start.year)
+                if high is None or moment <= high:
+                    step["vllm_request_at"] = stamps[position]
+                    counts["paired"] += 1
+                    position += 1
+                    paired = True
+        if not paired and need == "sure":
+            missing += 1
+            view["problems"].append(
+                "no vLLM request line for the model call of step %s (received %s)"
+                % (step["step_index"], step["received_at"]))
+    unpaired.extend(stamps[position:])
+    return {
+        "request_lines": len(stamps),
+        "paired": len(stamps) - len(unpaired),
+        "unpaired_lines": unpaired,
+        "model_calls": len(calls),
+        "calls_missing_a_line": missing,
+    }
+
+
 def render(views, extra):
     lines = []
     for view in views:
@@ -513,35 +684,38 @@ def main():
     vllm_log = os.path.join(args.root, "vllm", "vllm.log")
     if os.path.exists(vllm_log):
         # One "Received request" line per request, stamped "MM-DD HH:MM:SS" by
-        # the node's clock; chain-run.sh stamps each trajectory the same way.
+        # the node's clock, which also stamps the adapter's received_at.
         stamps = []
         with open(vllm_log, encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 if "Received request" in line:
                     match = re.search(r"(\d\d-\d\d \d\d:\d\d:\d\d)", line)
                     stamps.append(match.group(1) if match else "")
-        claimed = 0
-        for view in views:
-            if view["mode"] != "model":
-                continue
-            timing = load(os.path.join(args.root, "trajectories", view["trajectory_id"],
-                                       "timing.json")) or {}
-            first, last = timing.get("started_local"), timing.get("ended_local")
-            logged = sum(1 for stamp in stamps if first and last and first <= stamp <= last)
-            claimed += logged
-            sure = sum(1 for step in view["steps"] if step["mode"] == "local_http"
-                       and (step["reply_ok"] or step["phase"] in ANSWERED_PHASES))
-            possible = sum(1 for step in view["steps"]
-                           if step["mode"] == "in_flight"
-                           or (step["mode"] == "local_http" and step["phase"] != "pre_send"))
-            view["vllm_requests"] = {"logged": logged, "at_least": sure, "at_most": possible}
-            if view["outcome"] != "not_started" and not sure <= logged <= possible:
-                view["problems"].append(
-                    "vLLM logged %d request(s) in the trajectory's window, the adapter "
-                    "recorded between %d and %d" % (logged, sure, possible))
-        extra["vllm requests logged in all / inside trajectory windows"] = "%d / %d%s" % (
-            len(stamps), claimed, "" if len(stamps) == claimed else "  MISMATCH")
-    summary = {"trajectories": views, "extra": extra}
+        pairing = pair_vllm_requests(views, stamps)
+        extra["vllm request lines / paired with an adapter call"] = "%d / %d%s" % (
+            pairing["request_lines"], pairing["paired"],
+            "" if not pairing["unpaired_lines"] and not pairing["calls_missing_a_line"]
+            else "  MISMATCH (lines without a call: %s; calls without a line: %d)" % (
+                ", ".join(stamp or "?" for stamp in pairing["unpaired_lines"]) or "none",
+                pairing["calls_missing_a_line"]))
+    else:
+        pairing = None
+    counts = reply_counts(views)
+    if counts["model_trajectories"]:
+        extra["replies wrapped in an outer key"] = "%d of %d%s" % (
+            counts["wrapped"], counts["model_replies"],
+            "" if not counts["wrapped_keys"] else " (%s)" % ", ".join(
+                "%s x%d" % item for item in sorted(counts["wrapped_keys"].items())))
+        extra["later-step replies that scan a chain table"] = "%d of %d" % (
+            counts["later_step_chain_scan"], counts["later_step_replies"])
+        extra["model trajectories that reached final"] = "%d of %d" % (
+            counts["model_final"], counts["model_trajectories"])
+        extra["replies that are not a JSON object / carry no step plan"] = "%d / %d of %d" % (
+            counts["unreadable"], counts["no_plan"], counts["model_replies"])
+        extra["model calls without a reply text"] = "%d of %d" % (
+            counts["model_calls"] - counts["model_replies"], counts["model_calls"])
+    summary = {"trajectories": views, "extra": extra, "counts": counts,
+               "vllm_pairing": pairing}
 
     status = 0
     if args.check_scripted:

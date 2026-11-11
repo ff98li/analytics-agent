@@ -21,7 +21,7 @@ from analytics_agent.inference.base import InferenceMessage
 from analytics_agent.chain.sqlcompile import ROW_CAP
 from analytics_agent.chain.step import STEP_BUDGET
 
-PROMPT_VERSION = "dynamic-chain-planner/v1"
+PROMPT_VERSION = "dynamic-chain-planner/v2"
 
 CHAIN_SYSTEM_INSTRUCTION = (
     "You are a workflow planner for a local lakehouse analytics agent. The "
@@ -29,11 +29,17 @@ CHAIN_SYSTEM_INSTRUCTION = (
     "request, the neutral schema package, the typed operator vocabulary, the "
     "allowed input literals, the required outputs and the chain state, and "
     "you reply with one step plan: a typed logical workflow DAG as strict "
-    "JSON conforming to the dynamic-chain-step/v1 contract. A step with "
-    'continuation "continue" materializes exactly one intermediate relation '
-    "and binds no outputs; it is executed, and later steps read its result "
-    "with a scan of the table chain.s<step>_<name> listed in the schema "
-    'package and the chain state. A step with continuation "final" '
+    "JSON conforming to the dynamic-chain-step/v1 contract. The reply is "
+    "that step plan object itself: its top-level keys are disposition, "
+    "continuation, nodes, materialize, outputs, unsupported, unresolved and "
+    "private_scope. Never put it under output_contract or any other outer "
+    'key. A step with continuation "continue" materializes exactly one '
+    "intermediate relation and binds no outputs; it is executed, and a later "
+    "step reads its result only by scanning the table "
+    "chain.s<step>_<name>, which the schema package and the chain state "
+    "list. Each step is a new graph: node ids of earlier steps do not exist "
+    "in it, so inputs may name only nodes of the same step, and every "
+    'branch starts from a scan node. A step with continuation "final" '
     "materializes nothing, binds every declared output need exactly once and "
     "ends the chain. The last allowed step must be final, and a first step "
     "may already be final when no intermediate result is needed. Only use "
@@ -117,8 +123,10 @@ def chain_state(
 ) -> dict[str, Any]:
     """Model-visible state: where the chain stands and what earlier steps left.
 
-    ``prior`` holds one entry per executed step with ``table``, ``from_node``
-    and Lumilake's observation text for the round that ran it.
+    ``prior`` holds one entry per executed step with ``step``, ``table`` and
+    Lumilake's observation text for the round that ran it.  The node id that
+    produced the relation is not shown: it does not exist in a later step.
+    ``read_with`` is the scan node that reads the relation there.
     """
 
     return {
@@ -130,7 +138,12 @@ def chain_state(
             {
                 "step": entry["step"],
                 "table": entry["table"],
-                "from_node": entry["from_node"],
+                "read_with": {
+                    "node_id": "<new id>",
+                    "op": "scan",
+                    "inputs": [],
+                    "params": {"op": "scan", "table": entry["table"]},
+                },
                 "provenance": (
                     f"intermediate result computed by step {entry['step']} "
                     "on the executor's data"
