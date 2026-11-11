@@ -185,6 +185,10 @@ grep -Fq -- "--override-generation-config '{\"temperature\": 0.7, \"top_p\": 0.8
 grep -Fq -- '--dtype bfloat16 --max-model-len 16384' "$SCRIPT_DIR/chain-run.sh"
 grep -Fq -- '--max-num-seqs 1 --gpu-memory-utilization 0.85 --enforce-eager --seed 0' \
     "$SCRIPT_DIR/chain-run.sh"
+# vLLM's own start pins the CUDA toolkit and records it.
+grep -Fq 'vllm_cuda_home="${STACK_CHAIN_CUDA_HOME:-/usr/local/cuda}"' "$SCRIPT_DIR/chain-run.sh"
+grep -Fq '"HOME=$HOME" "CUDA_HOME=$vllm_cuda_home"' "$SCRIPT_DIR/chain-run.sh"
+grep -Fq '>"$chain_dir/vllm/toolkit.txt"' "$SCRIPT_DIR/chain-run.sh"
 
 # chain-summary.py: an evidence directory without records gives every
 # trajectory an outcome and fails the scripted check.

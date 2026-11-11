@@ -36,6 +36,9 @@ model_snapshot="${STACK_CHAIN_MODEL_SNAPSHOT:-$HOME/.cache/huggingface/hub/model
 model_alias="cp5105-qwen3-8b"
 model_budget_seconds="${STACK_CHAIN_MODEL_BUDGET_SECONDS:-2400}"
 vllm_ready_seconds="${STACK_CHAIN_VLLM_READY_SECONDS:-600}"
+# The toolkit FlashInfer compiles vLLM's sampler with. Without CUDA_HOME it takes the first
+# nvcc on the node's PATH, which differs between nodes.
+vllm_cuda_home="${STACK_CHAIN_CUDA_HOME:-/usr/local/cuda}"
 call_deadline_seconds=300
 job_started_at="${STACK_JOB_STARTED_AT:-$(date +%s)}"
 # The model phase ends 43 minutes after the job started at the latest; the rest
@@ -461,7 +464,14 @@ start_vllm() {
     chmod 600 "$vllm_key_file"
     printf 'header = "Authorization: Bearer %s"\n' "$(cat "$vllm_key_file")" >"$vllm_curl_config"
     chmod 600 "$vllm_curl_config"
-    write_env_file chain-vllm "PATH=$venv_bin:$PATH" "HOME=$HOME" \
+    {
+        echo "nvcc on PATH: $(command -v nvcc 2>/dev/null || echo none)"
+        echo "CUDA_HOME for vLLM: $vllm_cuda_home"
+        "$vllm_cuda_home/bin/nvcc" --version 2>&1 | tail -n 2
+    } >"$chain_dir/vllm/toolkit.txt" 2>&1
+    [ -x "$vllm_cuda_home/bin/nvcc" ] || {
+        log "no nvcc under $vllm_cuda_home; vLLM is not started"; return 1; }
+    write_env_file chain-vllm "PATH=$venv_bin:$PATH" "HOME=$HOME" "CUDA_HOME=$vllm_cuda_home" \
         "LANG=${LANG:-C.UTF-8}" "LC_ALL=${LC_ALL:-C.UTF-8}" \
         "PYTHONDONTWRITEBYTECODE=1" "HF_HUB_OFFLINE=1" "TRANSFORMERS_OFFLINE=1" \
         "VLLM_NO_USAGE_STATS=1" "HF_HUB_DISABLE_TELEMETRY=1" "DO_NOT_TRACK=1" \
