@@ -189,6 +189,21 @@ grep -Fq -- '--max-num-seqs 1 --gpu-memory-utilization 0.85 --enforce-eager --se
 grep -Fq 'vllm_cuda_home="${STACK_CHAIN_CUDA_HOME:-/usr/local/cuda}"' "$SCRIPT_DIR/chain-run.sh"
 grep -Fq '"HOME=$HOME" "CUDA_HOME=$vllm_cuda_home"' "$SCRIPT_DIR/chain-run.sh"
 grep -Fq '>"$chain_dir/vllm/toolkit.txt"' "$SCRIPT_DIR/chain-run.sh"
+# chain3: only the model phase's adapter may send a refused step back, at most
+# twice, and a planner call with rewrites still ends below the planner timeout:
+# the last rewrite starts within the limit and one model call has its deadline.
+grep -Fq -- '--max-rewrites 2 --rewrite-start-limit "$rewrite_start_limit_seconds"; then' \
+    "$SCRIPT_DIR/chain-run.sh"
+[ "$(grep -c -- '--max-rewrites' "$SCRIPT_DIR/chain-run.sh")" = 1 ]
+[ "$(grep -c -- '--rewrite-start-limit' "$SCRIPT_DIR/chain-run.sh")" = 1 ]
+grep -Fq 'if start_adapter "$chain_dir/plan-scripted.json"; then' "$SCRIPT_DIR/chain-run.sh"
+rewrite_start_limit="$(sed -n 's/^rewrite_start_limit_seconds=\([0-9][0-9]*\)$/\1/p' "$SCRIPT_DIR/chain-run.sh")"
+model_call_deadline="$(sed -n 's/^call_deadline_seconds=\([0-9][0-9]*\)$/\1/p' "$SCRIPT_DIR/chain-run.sh")"
+planner_timeout="$(sed -n 's/^ *timeout_sec: \([0-9][0-9]*\)\.0$/\1/p' "$SCRIPT_DIR/chain-trajectory.yaml")"
+[ "$rewrite_start_limit" = 540 ]
+[ "$model_call_deadline" = 300 ]
+[ "$planner_timeout" = 900 ]
+[ $((rewrite_start_limit + model_call_deadline)) -lt "$planner_timeout" ]
 
 # chain-summary.py: an evidence directory without records gives every
 # trajectory an outcome and fails the scripted check.

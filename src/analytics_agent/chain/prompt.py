@@ -4,14 +4,20 @@ Same two-message skeleton and ``key: value`` serialization as the v1 planner
 prompt, with a chain system text, the ``dynamic-chain-step/v1`` skeleton, the
 compiler's fixed semantics and the chain state.  The v1 prompt builder and its
 constants are read, never changed.
+
+A refused step may be asked again (release chain3): the rewrite request is the
+step's two messages unchanged, the refused reply as the assistant's message and
+one repair message that carries what the validator reported.  The repair text
+is fixed here; nothing in it depends on the case.
 """
 
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Sequence
 from typing import Any
 
-from analytics_agent.dynamic.models import ContextPackage, GenerationInput
+from analytics_agent.dynamic.models import ContextPackage, GenerationInput, ValidationIssue
 from analytics_agent.dynamic.planner import (
     _context_description,
     _operator_vocabulary_description,
@@ -22,6 +28,11 @@ from analytics_agent.chain.sqlcompile import ROW_CAP
 from analytics_agent.chain.step import STEP_BUDGET
 
 PROMPT_VERSION = "dynamic-chain-planner/v2"
+REPAIR_VERSION = "dynamic-chain-repair/v1"
+# At most this many lines of each kind in a repair message, and this many
+# characters of one contract error's message.
+REPAIR_MAX_LINES = 8
+REPAIR_MESSAGE_CAP = 300
 
 CHAIN_SYSTEM_INSTRUCTION = (
     "You are a workflow planner for a local lakehouse analytics agent. The "
@@ -199,6 +210,93 @@ def build_chain_prompt(
     ]
 
 
+REPAIR_HEAD = (
+    "Your reply above was refused, so nothing from it was run. The validator reported:"
+)
+REPAIR_NOTES = (
+    "The validator stops at the first layer that fails, so other issues may be "
+    "reported after these are fixed.",
+    "In a path, $ is the whole reply, nodes[...] holds a node_id and outputs[...] "
+    "an output name; every other number is a list position counted from 0.",
+    "In a position, a word that repeats an op or kind value, as in params.derive, "
+    "names the variant that was checked and is not a key in your JSON.",
+    "In a continue step the root that every node must lead to is the node named by "
+    "materialize[0].from, and a continue step binds no outputs.",
+)
+REPAIR_TAIL = (
+    "Write the step plan again as one complete JSON object that fixes every issue "
+    "listed and still follows the contract and the request above.",
+    "Output JSON only, no prose, no code fences.",
+)
+PARSE_FAILURE_FALLBACK = "not strict JSON"
+NOT_OBJECT_MESSAGE = "the reply is JSON but not an object"
+
+
+def repair_issue_lines(
+    issues: Sequence[ValidationIssue],
+    contract_errors: Sequence[dict[str, str]] = (),
+    contract_error_count: int | None = None,
+) -> list[str]:
+    """The lines that report a step the validator refused.
+
+    One line per issue, as the validator worded it.  Under SCHEMA_INVALID, one
+    indented line per contract error with its position, which the issue itself
+    does not carry.  Lines beyond REPAIR_MAX_LINES of either kind are replaced
+    by one line, "(N more not shown)", at the indentation of the lines it
+    stands for.
+    """
+
+    total_errors = len(contract_errors) if contract_error_count is None else contract_error_count
+    lines: list[str] = []
+    for issue in issues[:REPAIR_MAX_LINES]:
+        lines.append(f"- {issue.code} at {issue.path}: {issue.message}")
+        if issue.code != "SCHEMA_INVALID":
+            continue
+        for error in contract_errors[:REPAIR_MAX_LINES]:
+            lines.append(
+                f"  - at {error['loc'] or '$'}: {error['msg'][:REPAIR_MESSAGE_CAP]} "
+                f"[{error['type']}]"
+            )
+        if total_errors > REPAIR_MAX_LINES:
+            lines.append(f"  ({total_errors - REPAIR_MAX_LINES} more not shown)")
+    if len(issues) > REPAIR_MAX_LINES:
+        lines.append(f"({len(issues) - REPAIR_MAX_LINES} more not shown)")
+    return lines
+
+
+def repair_parse_line(error_code: str, reason: str | None = None) -> str:
+    """The one line for a reply that is not a strict JSON object.
+
+    ``reason`` is the strict parser's own wording for CONTENT_PARSE_FAILURE; it
+    never quotes the reply.
+    """
+
+    if error_code == "CONTENT_NOT_OBJECT":
+        return f"- CONTENT_NOT_OBJECT at $: {NOT_OBJECT_MESSAGE}"
+    return f"- {error_code} at $: {reason or PARSE_FAILURE_FALLBACK}"
+
+
+def build_repair_message(lines: Sequence[str]) -> str:
+    """The fixed repair text around the reported lines."""
+
+    return "\n".join([REPAIR_HEAD, *lines, "", *REPAIR_NOTES, "", *REPAIR_TAIL])
+
+
+def build_rewrite_prompt(
+    messages: Sequence[InferenceMessage], refused_text: str, repair: str
+) -> list[InferenceMessage]:
+    """The step's two messages unchanged, the refused reply, the repair message."""
+
+    if len(messages) != 2:
+        raise ValueError("a rewrite is built on the step's two first messages")
+    return [
+        messages[0],
+        messages[1],
+        InferenceMessage(role="assistant", content=refused_text),
+        InferenceMessage(role="user", content=repair),
+    ]
+
+
 def messages_sha256(messages: list[InferenceMessage]) -> str:
     hasher = hashlib.sha256()
     for message in messages:
@@ -213,9 +311,21 @@ __all__ = [
     "CHAIN_SYSTEM_INSTRUCTION",
     "EXECUTION_SEMANTICS",
     "OUTPUT_CONTRACT_HINT",
+    "NOT_OBJECT_MESSAGE",
+    "PARSE_FAILURE_FALLBACK",
     "PROMPT_VERSION",
+    "REPAIR_HEAD",
+    "REPAIR_MAX_LINES",
+    "REPAIR_MESSAGE_CAP",
+    "REPAIR_NOTES",
+    "REPAIR_TAIL",
+    "REPAIR_VERSION",
     "build_chain_prompt",
+    "build_repair_message",
+    "build_rewrite_prompt",
     "chain_state",
     "messages_sha256",
+    "repair_issue_lines",
+    "repair_parse_line",
     "step_output_contract",
 ]

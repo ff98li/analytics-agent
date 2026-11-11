@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline end-to-end check for release chain1 (RELEASE-SPEC-chain1, "运行前").
+"""Offline end-to-end check for releases chain1 and chain3 (RELEASE-SPEC, "运行前").
 
 Runs Lumilake v0.1.10's own driver loop (``_run_dynamic_job``) against the
 real adapter (analytics_agent.chain.adapter) over HTTP, with scripted
@@ -12,16 +12,31 @@ worker does, runs on the temporary PostgreSQL holding the four demo tables,
 and comes back in the worker's shape ({"table": {"df": <pandas to_json>}}); a
 statement that returns no row fails the child, as the worker does.
 
-Five trajectories:
+Six trajectories:
   scripted   the pack's two scripted steps      -> final
   bad-step   a literal no allowed input covers  -> step_invalid, nothing runs
   zero-rows  an empty window                    -> execution_failure
   row-cap    1,794 unaggregated bars            -> row_cap_exceeded
   late-zero  a good step, then an empty join    -> execution_failure in round 2
+  rewrite    a refused first step, rewritten    -> final
+
+The first five run on one adapter process without any rewrite flag. The sixth
+(chain3) is a model trajectory on a second adapter process started as in the
+model phase: --max-rewrites 2 --rewrite-start-limit 540, --local-http-config
+and --serving-manifest. Its model calls go through the product's local-http
+transport to a fake model endpoint in this script, which keeps every request
+body, writes one vLLM-style "Received request" line per chat request to
+vllm/vllm.log, and answers in order: the scripted first step with
+materialize[0].from moved so that a node is left unused (the validator
+refuses it), the valid first step, the valid second step. Lumilake must see
+one plan per round; the second request must be the first one's two messages,
+the refused reply verbatim and the repair message.
 
 Then chain-summary.py must give those outcomes and pass --check-scripted with
-the reference rows chain-reference.py makes on the same database, and must
-fail criterion 4 when a reference value, statement or relation is wrong.
+the reference rows chain-reference.py makes on the same database, must pair
+the three model calls with the three request-log lines and count the rewrite
+as passed, and must fail criterion 4 when a reference value, statement or
+relation is wrong.
 
 Usage (Lumilake v0.1.10 venv; PGPASSFILE set for the database):
     <lumilake>/.venv/bin/python deploy/soc/stack/chain-offline-check.py \
@@ -33,6 +48,7 @@ Usage (Lumilake v0.1.10 venv; PGPASSFILE set for the database):
 import argparse
 import asyncio
 import copy
+import http.server
 import json
 import os
 import secrets
@@ -40,6 +56,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import warnings
@@ -53,7 +70,16 @@ EXPECTED = {
     "zero-rows": "execution_failure",
     "row-cap": "row_cap_exceeded",
     "late-zero": "execution_failure",
+    "rewrite": "final",
 }
+ALIAS = "cp5105-qwen3-8b"
+REVISION = "b968826d9c46dd6066d109eabc6255188de91218"
+# The model phase's adapter flags (chain-run.sh).
+REWRITE_FLAGS = ["--max-rewrites", "2", "--rewrite-start-limit", "540"]
+# The repair message's first line as RELEASE-SPEC-chain3 prints it; taken from
+# the spec, not from the product, so that a drift in either one shows here.
+REPAIR_HEAD = "Your reply above was refused, so nothing from it was run. The validator reported:"
+REFUSED_CODE = "NODE_UNREACHABLE"
 
 
 def report(label, ok, detail):
@@ -64,6 +90,104 @@ def report(label, ok, detail):
 
 class ZeroRows(Exception):
     pass
+
+
+class FakeModel:
+    """A loopback stand-in for vLLM's OpenAI-compatible chat endpoint.
+
+    Answers chat requests from a fixed list of reply texts, in order, keeps
+    every request body, and writes one "Received request" line per chat
+    request to a request log in vLLM's format, stamped with local time as
+    vLLM stamps it. A request beyond the list is answered 503, so that an
+    extra model call shows in the count instead of being served.
+    """
+
+    def __init__(self, key, replies, log_path):
+        self.key = key
+        self.replies = list(replies)
+        self.log_path = log_path
+        self.requests = []
+        self._lock = threading.Lock()
+        self._server = None
+        self._thread = None
+
+    def start(self):
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                return
+
+            def _send(self, status, payload):
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):  # noqa: N802 - http.server naming
+                if self.path != "/v1/chat/completions":
+                    self._send(404, {"error": "not found"})
+                    return
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                authorised = self.headers.get("Authorization") == "Bearer " + fake.key
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    body = None
+                request_id = uuid.uuid4().hex[:16]
+                with fake._lock:
+                    index = len(fake.requests)
+                    fake.requests.append({"authorised": authorised, "body": body})
+                    # Written on receipt, before the answer, as vLLM logs it.
+                    with open(fake.log_path, "a", encoding="utf-8") as log:
+                        log.write("(APIServer pid=%d) INFO %s [request_logger.py:63] "
+                                  "Received request chatcmpl-%s: params: SamplingParams("
+                                  "seed=%s, temperature=%s, max_tokens=%s)\n" % (
+                                      os.getpid(), time.strftime("%m-%d %H:%M:%S"),
+                                      request_id,
+                                      *((body or {}).get(k) for k in
+                                        ("seed", "temperature", "max_tokens"))))
+                if not authorised:
+                    self._send(401, {"error": "unauthorised"})
+                    return
+                if index >= len(fake.replies) or not isinstance(body, dict):
+                    self._send(503, {"error": "no scripted reply for request %d" % (index + 1)})
+                    return
+                text = fake.replies[index]
+                # Plausible counts from the sizes: about four bytes a token.
+                prompt_tokens = sum(len(str(m.get("content", "")).encode("utf-8")) // 4 + 4
+                                    for m in body.get("messages") or [])
+                completion_tokens = max(1, len(text.encode("utf-8")) // 4)
+                self._send(200, {
+                    "id": "chatcmpl-%s" % request_id,
+                    "object": "chat.completion",
+                    "created": int(time.time()),
+                    "model": ALIAS,
+                    "choices": [{"index": 0, "finish_reason": "stop",
+                                 "message": {"role": "assistant", "content": text}}],
+                    "usage": {"prompt_tokens": prompt_tokens,
+                              "completion_tokens": completion_tokens,
+                              "total_tokens": prompt_tokens + completion_tokens},
+                })
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return int(self._server.server_address[1])
+
+    def stop(self):
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
 
 
 def failure_replies(scripted_steps):
@@ -90,6 +214,17 @@ def failure_replies(scripted_steps):
             entry["params"].pop("missing_flag", None)
     return {"bad-step": [bad], "zero-rows": [empty], "row-cap": [wide],
             "late-zero": [copy.deepcopy(scripted_steps[0]), late]}
+
+
+def rewrite_replies(scripted_steps):
+    """The fake model's three reply texts: a refused first step, then the two good ones.
+
+    The refused one materializes "ends", which leaves "ret" leading nowhere; it
+    is still a JSON object, so the refusal comes from the validator.
+    """
+    refused = copy.deepcopy(scripted_steps[0])
+    refused["materialize"][0]["from"] = "ends"
+    return [json.dumps(refused), json.dumps(scripted_steps[0]), json.dumps(scripted_steps[1])]
 
 
 def main():
@@ -131,32 +266,55 @@ def main():
         path.write_text(json.dumps({"steps": steps}), "utf-8")
         specs.append({"id": name, "case_id": "chain-scripted-aapl-feb", "seed": 0,
                       "mode": "scripted", "replies": str(path)})
-    plan_file = root / "run-plan.json"
-    plan_file.write_text(json.dumps({"trajectories": specs}), "utf-8")
+    model_specs = [{"id": "rewrite", "case_id": "chain-scripted-aapl-feb", "seed": 0,
+                    "mode": "model"}]
+    # As chain-run.sh: one plan per adapter process, and the run plan with all.
+    for file_name, items in (("plan-scripted.json", specs), ("plan-model.json", model_specs),
+                             ("run-plan.json", specs + model_specs)):
+        (root / file_name).write_text(json.dumps({"trajectories": items}), "utf-8")
+
+    # The fake model endpoint and the transport files the model phase writes.
+    model_key = secrets.token_hex(16)
+    (root / "vllm").mkdir()
+    fake_replies = rewrite_replies(scripted_steps)
+    fake = FakeModel(model_key, fake_replies, root / "vllm" / "vllm.log")
 
     token = secrets.token_hex(32)
     token_file = work / "adapter.token"
     token_file.write_text(token + "\n", "utf-8")
-    port_file = work / "adapter.port"
-    adapter_log = open(work / "adapter.log", "w")
-    adapter = subprocess.Popen(
-        [args.agent_python, "-m", "analytics_agent.chain.adapter",
-         "--pack-dir", str(pack), "--trajectories", str(plan_file),
-         "--record-dir", str(root / "adapter"), "--token-file", str(token_file),
-         "--port-file", str(port_file)],
-        env=dict(os.environ, PYTHONPATH=str(Path(args.agent_src).resolve())),
-        stdout=adapter_log, stderr=subprocess.STDOUT,
-    )
-    try:
+    running = []
+
+    def start_adapter(label, plan_name, log_name, extra_args, extra_env):
+        port_file = work / (plan_name + ".port")
+        adapter_log = open(work / log_name, "w")
+        process = subprocess.Popen(
+            [args.agent_python, "-m", "analytics_agent.chain.adapter",
+             "--pack-dir", str(pack), "--trajectories", str(root / plan_name),
+             "--record-dir", str(root / "adapter"), "--token-file", str(token_file),
+             "--port-file", str(port_file)] + extra_args,
+            env=dict(os.environ, PYTHONPATH=str(Path(args.agent_src).resolve()), **extra_env),
+            stdout=adapter_log, stderr=subprocess.STDOUT,
+        )
+        running.append((process, adapter_log))
         for _ in range(100):
             if port_file.exists() and port_file.read_text().strip():
                 break
-            if adapter.poll() is not None:
+            if process.poll() is not None:
                 break
             time.sleep(0.1)
         if not port_file.exists():
-            report("adapter start", False, (work / "adapter.log").read_text())
-        port = int(port_file.read_text())
+            report(label, False, (work / log_name).read_text())
+        return int(port_file.read_text())
+
+    def stop_adapters():
+        while running:
+            process, adapter_log = running.pop()
+            process.terminate()
+            process.wait()
+            adapter_log.close()
+
+    try:
+        port = start_adapter("adapter start", "plan-scripted.json", "adapter.log", [], {})
         template = (STACK_DIR / "chain-trajectory.yaml").read_text("utf-8")
 
         def run_sql(sql):
@@ -267,7 +425,7 @@ def main():
             data.pop("result", None)
             return {"ok": True, "data": data}
 
-        for spec_entry in specs:
+        def run_trajectory(spec_entry, port):
             trajectory_id = spec_entry["id"]
             current["trajectory"] = trajectory_id
             workflow = (template.replace("__ADAPTER_PORT__", str(port))
@@ -317,10 +475,42 @@ def main():
                 trajectory_id, parent.status, parent.error,
                 [p["next"] for p in plans],
                 [(e["round"], e["rows"]) for e in executed.get(trajectory_id, [])]), flush=True)
+
+        for spec_entry in specs:
+            run_trajectory(spec_entry, port)
+        stop_adapters()
+
+        # The rewrite trajectory: a second adapter started as in the model phase,
+        # its model calls going through the product's transport to the fake.
+        fake_port = fake.start()
+        snapshot = str(work / "model-snapshot")
+        config = {
+            "host": "127.0.0.1", "port": fake_port, "path": "/v1/chat/completions",
+            "expected_server_alias": ALIAS, "model_artifact": snapshot,
+            "model_revision": REVISION, "api_key_env": "CP5105_SOC_LOCAL_KEY",
+            "socket_timeout_seconds": 60.0, "total_deadline_seconds": 60.0,
+            "max_response_bytes": 1048576, "enable_thinking": False,
+        }
+        manifest = {
+            "expected_server_alias": ALIAS, "model_artifact": snapshot,
+            "model_revision": REVISION, "origin": "http://127.0.0.1:%d" % fake_port,
+            "runtime": "fake model endpoint", "lifecycle_owner": "offline-check",
+            "resource_owner": "offline-check", "reviewed_by": "offline-check",
+            "reviewed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        for file_name, payload in (("local-http.json", config),
+                                   ("serving-manifest.json", manifest)):
+            (root / "vllm" / file_name).write_text(json.dumps(payload), "utf-8")
+        model_port = start_adapter(
+            "rewrite adapter start", "plan-model.json", "adapter-model.log",
+            ["--local-http-config", str(root / "vllm" / "local-http.json"),
+             "--serving-manifest", str(root / "vllm" / "serving-manifest.json")] + REWRITE_FLAGS,
+            {"CP5105_SOC_LOCAL_KEY": model_key})
+        for spec_entry in model_specs:
+            run_trajectory(spec_entry, model_port)
     finally:
-        adapter.terminate()
-        adapter.wait()
-        adapter_log.close()
+        stop_adapters()
+        fake.stop()
 
     # Every plan the adapter emitted passes Lumilake's own plan checks.
     registry = {}
@@ -355,7 +545,8 @@ def main():
            and "CHAIN_REFERENCE_OK s1_feb_ohlc s2_r1 s2_r2" in made.stdout,
            made.stdout.strip().splitlines()[-1] if made.stdout.strip() else "no output")
     (root / "run-state.json").write_text(
-        json.dumps({entry["id"]: {"state": "finished"} for entry in specs}), "utf-8")
+        json.dumps({entry["id"]: {"state": "finished"} for entry in specs + model_specs}),
+        "utf-8")
     summary_file = work / "summary.json"
     done = subprocess.run(
         [sys.executable, str(STACK_DIR / "chain-summary.py"), str(root), "--check-scripted",
@@ -363,13 +554,15 @@ def main():
         stdout=subprocess.PIPE, universal_newlines=True,
     )
     print(done.stdout, end="", flush=True)
+    # The rewrite block follows the verdict line, so the verdict is looked up.
+    verdict = [line for line in done.stdout.splitlines() if line.startswith("CHAIN_SCRIPTED_")]
     report("chain-summary.py --check-scripted", done.returncode == 0,
-           done.stdout.strip().splitlines()[-1])
+           verdict[-1] if verdict else "no CHAIN_SCRIPTED_ line")
     summary = json.loads(summary_file.read_text("utf-8"))
     outcomes = {view["trajectory_id"]: view["outcome"] for view in summary["trajectories"]}
     problems = {view["trajectory_id"]: view["problems"] for view in summary["trajectories"]
                 if view["problems"]}
-    report("the five endings", outcomes == EXPECTED and not problems,
+    report("the six endings", outcomes == EXPECTED and not problems,
            "outcomes %s, problems %s" % (outcomes, problems))
     zero = next(v for v in summary["trajectories"] if v["trajectory_id"] == "zero-rows")
     report("zero rows fails the round and the parent",
@@ -420,7 +613,80 @@ def main():
            and cap["adapter_stop_reason"] == "row_cap_exceeded",
            "plans %s, rows %s, adapter stop %s"
            % (cap["plans"], cap["rows"], cap["adapter_stop_reason"]))
-    print("CHAIN_OFFLINE_CHECK_OK (work dir %s)" % work)
+
+    # The rewrite trajectory: the rewrite stays inside one planner call.
+    rewrite = next(v for v in summary["trajectories"] if v["trajectory_id"] == "rewrite")
+    report("Lumilake kept one plan per round of the rewrite trajectory",
+           rewrite["plans"] == ["subgraph", "subgraph", "STOP"] and rewrite["outcome"] == "final"
+           and rewrite["planner_calls"] == 3 and rewrite["children"] == ["completed", "completed"],
+           "plans %s, outcome %s, planner calls %d, children %s"
+           % (rewrite["plans"], rewrite["outcome"], rewrite["planner_calls"],
+              rewrite["children"]))
+
+    # What the fake endpoint received, read against the adapter's record of step 1.
+    bodies = [entry["body"] if isinstance(entry["body"], dict) else {}
+              for entry in fake.requests]
+    sent = [body.get("messages") if isinstance(body.get("messages"), list) else []
+            for body in bodies]
+    step_1 = json.loads((root / "adapter" / "rewrite" / "call-001.json").read_text("utf-8"))["step"]
+    attempts = step_1.get("attempts") or []
+    issues = ((attempts[0].get("validation") or {}).get("issues") or []) if attempts else []
+    # The spec's first kind of report line: "- <code> at <path>: <message>".
+    issue_line = ("- %s at %s: %s" % (issues[0]["code"], issues[0]["path"], issues[0]["message"])
+                  if issues else None)
+    settings = [tuple(body.get(key) for key in ("seed", "temperature", "max_tokens"))
+                for body in bodies]
+    repair = sent[1][3] if len(sent) > 1 and len(sent[1]) == 4 else {}
+    repair_text = repair.get("content") if isinstance(repair.get("content"), str) else ""
+    report("the endpoint got the first request, the rewrite and the next step",
+           len(fake.requests) == 3 and all(entry["authorised"] for entry in fake.requests)
+           and [len(messages) for messages in sent] == [2, 4, 2]
+           and sent[1][:2] == sent[0]
+           and sent[1][2] == {"role": "assistant", "content": fake_replies[0]}
+           and repair.get("role") == "user"
+           and repair_text.startswith(REPAIR_HEAD + "\n")
+           and issues[:1] != [] and issues[0]["code"] == REFUSED_CODE
+           and issue_line in repair_text.splitlines()
+           and len(set(settings)) == 1 and settings[0][0] == 0,
+           "%d chat requests, messages %s, first two of request 2 equal request 1's: %s, "
+           "third is reply 1 verbatim: %s, issue line %r in the repair message: %s, "
+           "seed/temperature/max_tokens per request %s"
+           % (len(fake.requests), [len(messages) for messages in sent],
+              len(sent) > 1 and sent[1][:2] == sent[0],
+              len(sent) > 1 and len(sent[1]) > 2
+              and sent[1][2] == {"role": "assistant", "content": fake_replies[0]},
+              issue_line, issue_line is not None and issue_line in repair_text.splitlines(),
+              settings))
+    report("the adapter recorded step 1 as two attempts",
+           len(attempts) == 2 and step_1.get("outcome") == "emitted"
+           and step_1.get("rewrite_stop") is None
+           and attempts[0].get("verdict") == "step_invalid"
+           and attempts[1].get("verdict") == "accepted"
+           and len(sent) > 1 and attempts[1].get("added_messages") == sent[1][2:],
+           "attempts %s, outcome %s, rewrite_stop %r, added messages equal request 2's last two: %s"
+           % ([a.get("verdict") for a in attempts], step_1.get("outcome"),
+              step_1.get("rewrite_stop"),
+              len(attempts) == 2 and len(sent) > 1
+              and attempts[1].get("added_messages") == sent[1][2:]))
+
+    pairing = summary["vllm_pairing"]
+    pair_line = summary["extra"].get("vllm request lines / paired with an adapter call", "")
+    rewrites = summary["rewrites"]
+    report("chain-summary.py pairs every model call and counts the rewrite",
+           pairing["request_lines"] == 3 and pairing["paired"] == 3
+           and pairing["model_calls"] == 3 and not pairing["unpaired_lines"]
+           and pairing["calls_missing_a_line"] == 0 and "MISMATCH" not in pair_line
+           and rewrite.get("vllm_requests") == {"calls": 3, "paired": 3}
+           and not rewrite["problems"]
+           and rewrites["fates"] == {"identical": 0, "passed": 1, "refused_same_first_code": 0,
+                                     "refused_other_first_code": 0, "other": 0}
+           and rewrites["model_trajectories_ran"] == 1
+           and rewrites["final_within"] == [0, 1, 1],
+           "request lines / paired: %s, fates %s, final with at most 0/1/2 rewrites %s of %d"
+           % (pair_line, rewrites["fates"], rewrites["final_within"],
+              rewrites["model_trajectories_ran"]))
+    print("CHAIN_OFFLINE_CHECK_OK (%d trajectories, work dir %s)"
+          % (len(specs + model_specs), work))
 
 
 if __name__ == "__main__":

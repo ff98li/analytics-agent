@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Trajectory table and pipeline checks for the chain releases
-(RELEASE-SPEC-chain1; the reply counts and the request pairing are chain2's).
+(RELEASE-SPEC-chain1; the reply counts and the request pairing are chain2's;
+the attempts, the rewrite table and the rewrite counts are chain3's).
 
 Reads the evidence directory chain-run.sh leaves (logs/chain) and nothing
 else. Everything here is a count or a comparison of recorded values; no
@@ -25,14 +26,20 @@ vLLM request log.
                           the run script stopped before or during it
     unknown               the records do not fit any of the above
 
-Model calls and vLLM request lines are paired one to one, in order: the
-adapter serves one planner call at a time, so the k-th call that reached vLLM
-wrote the k-th "Received request" line. Both stamps come from the node's
-clock, cut to whole seconds; one second of slack is allowed. A line is taken
-by a call when it is not older than the moment the adapter received that
-planner call (received_at) and either lies within the recorded duration of
+A step is answered by one or more attempts, one model call each: the first
+reply and up to two rewrites (chain3). They are read from step.attempts; a
+record written before chain3 has no such list, and its step is one attempt
+described by the step's own keys, started when the planner call was received.
+
+Model calls (attempts) and vLLM request lines are paired one to one, in
+order: the adapter serves one planner call at a time and makes its attempts
+one after another, so the k-th model call that reached vLLM wrote the k-th
+"Received request" line. Both stamps come from the node's clock, cut to whole
+seconds; one second of slack is allowed. A line is taken by a call when it is
+not older than the moment the call was started (requested_at; received_at for
+a record without attempts) and either lies within the recorded duration of
 the model call after that moment, or comes before the next model call was
-received (the time between received_at and the request is not recorded, so a
+started (the time between that moment and the request is not recorded, so a
 late line still belongs to this call as long as the next call cannot have
 written it). A line in the next call's own window is left to that call. A
 call whose reply or failure phase shows that vLLM took the request must have
@@ -41,9 +48,13 @@ a call that ended on the whole-call deadline, may have one. A line without a
 call is reported for the run, and so is a missing request log when model
 calls were recorded.
 
+Trajectories that did not run (not_started, interrupted) are listed by name
+and left out of every count below and of the rewrite counts.
+
 Three counts over the model trajectories only (the scripted one is left out),
-read from the reply text the adapter recorded (step.model.raw_text), whether
-or not the reply was valid. A reply is one model call that returned a text.
+read from the reply text the adapter recorded for the first attempt of each
+step, so that they stay comparable with the runs before rewrites, whether or
+not the reply was valid. A reply is one model call that returned a text.
 
     A step plan is recognised as a JSON object that carries at least one of
     the keys disposition, continuation and nodes.
@@ -60,6 +71,21 @@ or not the reply was valid. A reply is one model call that returned a text.
     final         model trajectories whose outcome is final
     Replies that are not a JSON object, or hold no step plan at all, are
     counted on their own and belong to neither of the first two.
+
+After everything above (and after the scripted check's verdict) come the
+rewrite table and counts of RELEASE-SPEC-chain3, over the model trajectories
+that ran: one line per attempt; how many trajectories reach final with at
+most 0, 1 and 2 rewrites, cut from this run's own records (a trajectory
+reaches final under limit L when it did here and no step needed more than L
+rewrites; a limit above the run's own max_rewrites is n/a); and the fate of
+every rewrite, the first that fits of
+    identical       its reply text equals the text of the attempt before it
+    passed          it was accepted and the step was emitted
+    refused again, same first code / other first code
+                    it was refused for one of the reasons that is sent back,
+                    and its first reason code equals / differs from the one
+                    of the attempt before it
+    other           anything else, listed by what it ended as
 
 --check-scripted exits 1 unless the scripted trajectory meets criteria 3 and 5
 of the spec, and 4 when --reference holds, for every relation the trajectory
@@ -94,6 +120,18 @@ MODEL_MODE = "local_http"
 PAIR_SLACK = datetime.timedelta(seconds=1)
 STEP_PLAN_KEYS = ("disposition", "continuation", "nodes")
 WRAPPER_DEPTH = 4
+NOT_RUN = ("not_started", "interrupted")
+# A first reply and at most two rewrites (RELEASE-SPEC-chain3).
+MAX_ATTEMPTS = 3
+REWRITE_LIMITS = (0, 1, 2)
+FATES = ("identical", "passed", "refused_same_first_code", "refused_other_first_code", "other")
+FATE_TEXT = {
+    "identical": "identical",
+    "passed": "passed",
+    "refused_same_first_code": "refused again, same first code",
+    "refused_other_first_code": "refused again, other first code",
+    "other": "other",
+}
 
 
 def load(path):
@@ -248,6 +286,137 @@ def scans_chain_table(plan):
     return False
 
 
+def whole_number(value):
+    """A recorded count such as max_rewrites; anything else counts as 0."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def attempt_view(entry, number, in_flight, requested_at, derived):
+    """One model call of a step, from an attempt entry or (derived) the step."""
+    model = entry.get("model") if isinstance(entry.get("model"), dict) else {}
+    if not model and in_flight:
+        model = {"mode": "in_flight"}
+    raw_text = model.get("raw_text")
+    shape, outer_key, plan = (
+        reply_shape(raw_text) if isinstance(raw_text, str) else (None, None, None))
+    issue_codes = entry.get("issue_codes")
+    return {
+        "attempt": number,
+        "derived_from_step": derived,
+        "requested_at": requested_at,
+        "mode": model.get("mode"),
+        "reply_ok": model.get("ok"),
+        "error_code": model.get("error_code"),
+        "phase": model.get("phase"),
+        "prompt_tokens": count_or_none(model.get("prompt_tokens")),
+        "completion_tokens": count_or_none(model.get("completion_tokens")),
+        "latency_ms": count_or_none(model.get("latency_ms")),
+        "finish_reason": model.get("finish_reason"),
+        "prompt_bytes": entry.get("prompt_bytes"),
+        "kind": entry.get("kind"),
+        "issue_codes": issue_codes if isinstance(issue_codes, list) else [],
+        "verdict": None if derived else entry.get("verdict"),
+        "refusal_code": None if derived else entry.get("refusal_code"),
+        "rewrite_request": None if derived else entry.get("rewrite_request"),
+        "reply_shape": shape,
+        "outer_key": outer_key,
+        "scans_chain_table": None if shape is None else scans_chain_table(plan),
+    }, raw_text, model
+
+
+def rewrite_fate(attempt, text, before, before_text, step_outcome):
+    """(fate, what an "other" rewrite ended as); see the module text."""
+    if isinstance(text, str) and isinstance(before_text, str) and text == before_text:
+        return "identical", None
+    if attempt["verdict"] == "accepted" and step_outcome == "emitted":
+        return "passed", None
+    code = attempt["refusal_code"]
+    if isinstance(code, str) and code:
+        if code == before["refusal_code"]:
+            return "refused_same_first_code", None
+        return "refused_other_first_code", None
+    if attempt["mode"] == "in_flight":
+        return "other", "in_flight"
+    if not (isinstance(text, str) and text):
+        return "other", "no usable reply text"
+    return "other", str(attempt["ends_as"] or "?")
+
+
+def step_attempts(call, step, max_rewrites, scripted):
+    """(attempt entries, problems) of one step; problems only for recorded attempts."""
+    in_flight = call.get("state") == "reply_requested"
+    problems = []
+    if "attempts" not in step:
+        # Before chain3: the step is its one attempt, started on receipt.
+        attempt, text, _model = attempt_view(step, 1, in_flight, call.get("received_at"), True)
+        attempts, texts = [attempt], [text]
+    else:
+        recorded = step.get("attempts")
+        recorded = [entry for entry in recorded if isinstance(entry, dict)] \
+            if isinstance(recorded, list) else []
+        attempts, texts, models = [], [], []
+        for number, entry in enumerate(recorded, start=1):
+            attempt, text, model = attempt_view(
+                entry, number, in_flight, entry.get("requested_at"), False)
+            attempts.append(attempt)
+            texts.append(text)
+            models.append(entry.get("model"))
+        # Criterion 8 of chain3: 0 to 3 attempts, the outcome follows the last.
+        index = step.get("step_index")
+        outcome = step.get("outcome")
+        allowed = min(MAX_ATTEMPTS, max_rewrites + 1)
+        if len(attempts) > allowed:
+            problems.append("step %s has %s attempts, more than %s"
+                            % (index, len(attempts), allowed))
+        if not attempts and outcome != "prompt_budget_exceeded":
+            problems.append("step %s has no attempt but ended %s" % (index, outcome))
+        if scripted and len(attempts) != 1:
+            problems.append("scripted step %s has %s attempts, not one" % (index, len(attempts)))
+        if attempts:
+            last = attempts[-1]["verdict"]
+            follows = (outcome in ("emitted", "compile_refused") if last == "accepted"
+                       else outcome == last)
+            if not follows and not in_flight:
+                problems.append("step %s ended %s, its last attempt %s" % (index, outcome, last))
+            if step.get("model") != models[-1]:
+                problems.append("step %s: its model record is not its last attempt's" % (index,))
+            if recorded[0].get("prompt_sha256") != step.get("prompt_sha256"):
+                problems.append("step %s: the first attempt's prompt is not the step's" % (index,))
+    outcome = step.get("outcome")
+    for position, attempt in enumerate(attempts):
+        last = position == len(attempts) - 1
+        if last:
+            attempt["ends_as"] = outcome if outcome is not None else (
+                "in_flight" if attempt["mode"] == "in_flight" else None)
+        else:
+            attempt["ends_as"] = attempt["verdict"]
+        attempt["rewrite_stop"] = step.get("rewrite_stop") if last else None
+        if position == 0:
+            continue
+        first, before = attempts[0], attempts[position - 1]
+        attempt["fate"], attempt["other_as"] = rewrite_fate(
+            attempt, texts[position], before, texts[position - 1], outcome)
+        attempt["prompt_token_delta"] = (
+            None if attempt["prompt_tokens"] is None or first["prompt_tokens"] is None
+            else attempt["prompt_tokens"] - first["prompt_tokens"])
+        attempt["replaced_completion_tokens"] = before["completion_tokens"]
+    return attempts, problems
+
+
+def rewrites_needed(steps):
+    """The most rewrites any step needed for the reply it went on with."""
+    needed = 0
+    for step in steps:
+        attempts = step["attempts"]
+        accepted = [position for position, attempt in enumerate(attempts)
+                    if attempt["verdict"] == "accepted"]
+        used = accepted[0] if accepted else len(attempts) - 1
+        needed = max(needed, used)
+    return needed
+
+
 def adapter_view(directory):
     summary = load(os.path.join(directory, "trajectory.json"))
     calls = []
@@ -277,11 +446,17 @@ def trajectory_view(root, spec, runner):
     # from the adapter's running summary, not from the step's own call file.
     observed = {entry.get("step_index"): entry
                 for entry in (summary or {}).get("steps") or [] if isinstance(entry, dict)}
+    # Absent before chain3, when no step was rewritten.
+    max_rewrites = None if summary is None else whole_number(summary.get("max_rewrites", 0))
     steps = []
+    record_problems = []
     for call in calls:
         step = call.get("step")
         if not isinstance(step, dict):
             continue
+        attempts, found = step_attempts(call, step, max_rewrites or 0,
+                                        spec.get("mode") == "scripted")
+        record_problems.extend(found)
         model = step.get("model") or {}
         if not model and call.get("state") == "reply_requested":
             model = {"mode": "in_flight"}
@@ -309,6 +484,8 @@ def trajectory_view(root, spec, runner):
             "scans_chain_table": None if shape is None else scans_chain_table(plan),
             "observed": (observed.get(step.get("step_index")) or {}).get("observed"),
             "observed_rows": (observed.get(step.get("step_index")) or {}).get("observed_rows"),
+            "rewrite_stop": step.get("rewrite_stop"),
+            "attempts": attempts,
         })
     emitted = [step for step in steps if step["outcome"] == "emitted"]
     adapter_reason = (summary or {}).get("adapter_stop_reason")
@@ -412,6 +589,7 @@ def trajectory_view(root, spec, runner):
                     if (None if values is None else len(values)) != (
                             None if stored.get(op_id) is None else len(stored[op_id])):
                         problems.append("parent and child disagree on the rows of %s" % op_id)
+    problems.extend(record_problems)
     failed_child = None
     if outcome == "execution_failure" and children:
         last = children[-1]
@@ -438,6 +616,9 @@ def trajectory_view(root, spec, runner):
         "emitted_ops": [op for step in emitted for op in step["op_ids"]],
         "runner": runner.get(trajectory_id),
         "problems": problems,
+        "ran": outcome not in NOT_RUN,
+        "max_rewrites": max_rewrites,
+        "rewrites_needed": rewrites_needed(steps),
     }
 
 
@@ -573,17 +754,22 @@ def check_scripted(root, view, reference_dir):
 
 
 def reply_counts(views):
-    """The three counts of RELEASE-SPEC-chain2, over model trajectories only."""
-    model = [view for view in views if view["mode"] == "model"]
-    calls = [step for view in model for step in view["steps"]
-             if step["mode"] in (MODEL_MODE, "in_flight")]
-    replies = [step for step in calls if step["reply_shape"] is not None]
-    later = [step for step in replies if isinstance(step["step_index"], int)
-             and step["step_index"] >= 2]
+    """The three counts of RELEASE-SPEC-chain2, over model trajectories only.
+
+    Only the first attempt of each step counts, and only trajectories that ran.
+    """
+    model = [view for view in views if view["mode"] == "model" and view["ran"]]
+    calls = [(step["step_index"], step["attempts"][0]) for view in model
+             for step in view["steps"] if step["attempts"]
+             and step["attempts"][0]["mode"] in (MODEL_MODE, "in_flight")]
+    replies = [(index, first) for index, first in calls if first["reply_shape"] is not None]
+    later = [first for index, first in replies if isinstance(index, int)
+             and not isinstance(index, bool) and index >= 2]
+    replies = [first for _index, first in replies]
     keys = {}
-    for step in replies:
-        if step["reply_shape"] == "wrapped":
-            keys[step["outer_key"]] = keys.get(step["outer_key"], 0) + 1
+    for first in replies:
+        if first["reply_shape"] == "wrapped":
+            keys[first["outer_key"]] = keys.get(first["outer_key"], 0) + 1
     return {
         "model_trajectories": len(model),
         "model_final": sum(1 for view in model if view["outcome"] == "final"),
@@ -591,10 +777,10 @@ def reply_counts(views):
         "model_replies": len(replies),
         "wrapped": sum(keys.values()),
         "wrapped_keys": keys,
-        "unreadable": sum(1 for step in replies if step["reply_shape"] == "unreadable"),
-        "no_plan": sum(1 for step in replies if step["reply_shape"] == "no_plan"),
+        "unreadable": sum(1 for first in replies if first["reply_shape"] == "unreadable"),
+        "no_plan": sum(1 for first in replies if first["reply_shape"] == "no_plan"),
         "later_step_replies": len(later),
-        "later_step_chain_scan": sum(1 for step in later if step["scans_chain_table"]),
+        "later_step_chain_scan": sum(1 for first in later if first["scans_chain_table"]),
     }
 
 
@@ -617,7 +803,8 @@ def line_moment(stamp, year):
 def pair_vllm_requests(views, stamps):
     """Pair model calls with request-log lines in order; see the module text.
 
-    Marks each paired step with the line's stamp, adds a problem to the
+    A model call is one attempt. Marks each paired attempt with the line's
+    stamp, and the step with its first attempt's; adds a problem to the
     trajectory of a call that must have a line and has none, and returns the
     run's totals with the stamps of the lines no call accounts for.
     """
@@ -627,26 +814,29 @@ def pair_vllm_requests(views, stamps):
             continue
         view["vllm_requests"] = {"calls": 0, "paired": 0}
         for step in view["steps"]:
-            if step["mode"] == "in_flight":
-                need = "possible"
-            elif step["mode"] != MODEL_MODE or step["phase"] == "pre_send":
-                continue  # nothing was sent
-            elif step["reply_ok"] or (step["phase"] in ANSWERED_PHASES
-                                      and step["error_code"] != DEADLINE_CODE):
-                need = "sure"
-            else:
-                need = "possible"
-            calls.append((view, step, need, call_moment(step["received_at"])))
+            for attempt in step["attempts"]:
+                if attempt["mode"] == "in_flight":
+                    need = "possible"
+                elif attempt["mode"] != MODEL_MODE or attempt["phase"] == "pre_send":
+                    continue  # nothing was sent
+                elif attempt["reply_ok"] or (attempt["phase"] in ANSWERED_PHASES
+                                             and attempt["error_code"] != DEADLINE_CODE):
+                    need = "sure"
+                else:
+                    need = "possible"
+                calls.append((view, step, attempt, need,
+                               call_moment(attempt["requested_at"])))
     position = 0
     unpaired = []
     missing = 0
-    for index, (view, step, need, start) in enumerate(calls):
+    for index, (view, step, attempt, need, start) in enumerate(calls):
         counts = view["vllm_requests"]
         counts["calls"] += 1
         paired = False
         if start is not None:
             low = start - PAIR_SLACK
-            following = [later for _v, _s, _n, later in calls[index + 1:] if later is not None]
+            following = [later for _v, _s, _a, _n, later in calls[index + 1:]
+                         if later is not None]
             while position < len(stamps):
                 moment = line_moment(stamps[position], start.year)
                 if moment is not None and moment >= low:
@@ -655,19 +845,26 @@ def pair_vllm_requests(views, stamps):
                 position += 1
             if position < len(stamps):
                 moment = line_moment(stamps[position], start.year)
-                within_call = step["latency_ms"] is not None and moment <= (
-                    start + datetime.timedelta(milliseconds=step["latency_ms"]) + PAIR_SLACK)
+                within_call = attempt["latency_ms"] is not None and moment <= (
+                    start + datetime.timedelta(milliseconds=attempt["latency_ms"]) + PAIR_SLACK)
                 before_next = not following or moment < following[0] - PAIR_SLACK
                 if within_call or before_next:
-                    step["vllm_request_at"] = stamps[position]
+                    attempt["vllm_request_at"] = stamps[position]
+                    if attempt is step["attempts"][0]:
+                        step["vllm_request_at"] = stamps[position]
                     counts["paired"] += 1
                     position += 1
                     paired = True
         if not paired and need == "sure":
             missing += 1
-            view["problems"].append(
-                "no vLLM request line for the model call of step %s (received %s)"
-                % (step["step_index"], step["received_at"]))
+            if attempt["derived_from_step"]:
+                view["problems"].append(
+                    "no vLLM request line for the model call of step %s (received %s)"
+                    % (step["step_index"], step["received_at"]))
+            else:
+                view["problems"].append(
+                    "no vLLM request line for model call %s of step %s (requested %s)"
+                    % (attempt["attempt"], step["step_index"], attempt["requested_at"]))
     unpaired.extend(stamps[position:])
     return {
         "request_lines": len(stamps),
@@ -690,15 +887,108 @@ def render(views, extra):
                 label += "[%s]" % step["error_code"]
             steps.append(label)
         rows = ",".join("%s=%s" % (op, count) for op, count in sorted(view["rows"].items()))
-        prompt = sum(step["prompt_tokens"] or 0 for step in view["steps"])
-        completion = sum(step["completion_tokens"] or 0 for step in view["steps"])
-        seconds = sum(step["latency_ms"] or 0 for step in view["steps"]) / 1000.0
+        # Every model call counts, rewrites included.
+        attempts = [attempt for step in view["steps"] for attempt in step["attempts"]]
+        prompt = sum(attempt["prompt_tokens"] or 0 for attempt in attempts)
+        completion = sum(attempt["completion_tokens"] or 0 for attempt in attempts)
+        seconds = sum(attempt["latency_ms"] or 0 for attempt in attempts) / 1000.0
         lines.append("%-12s %-28s seed %s  %-20s steps %s  rows %s  tokens %d+%d  model %.1fs%s" % (
             view["trajectory_id"], view["case_id"], view["seed"], view["outcome"],
             " | ".join(steps) or "-", rows or "-", prompt, completion, seconds,
             ("  PROBLEMS: " + "; ".join(view["problems"])) if view["problems"] else ""))
     for key, value in extra.items():
         lines.append("%s: %s" % (key, value))
+    return "\n".join(lines)
+
+
+def rewrite_summary(views):
+    """The table, the three numbers and the rewrite fates of RELEASE-SPEC-chain3."""
+    ran = [view for view in views if view["mode"] == "model" and view["ran"]]
+    # The scripted trajectory runs without rewrites, so only model ones set it.
+    limits = [view["max_rewrites"] for view in ran if view["max_rewrites"] is not None]
+    run_max = min(limits) if limits else 0
+    final_within = []
+    for limit in REWRITE_LIMITS:
+        if limit > run_max:
+            final_within.append(None)  # not in this run's records
+        else:
+            final_within.append(sum(1 for view in ran if view["outcome"] == "final"
+                                    and view["rewrites_needed"] <= limit))
+    fates = dict((fate, 0) for fate in FATES)
+    other = {}
+    rewrites = []
+    for view in ran:
+        for step in view["steps"]:
+            for attempt in step["attempts"][1:]:
+                fates[attempt["fate"]] += 1
+                if attempt["fate"] == "other":
+                    other[attempt["other_as"]] = other.get(attempt["other_as"], 0) + 1
+                rewrites.append({
+                    "trajectory_id": view["trajectory_id"],
+                    "step_index": step["step_index"],
+                    "attempt": attempt["attempt"],
+                    "fate": attempt["fate"],
+                    "other_as": attempt["other_as"],
+                    "prompt_token_delta": attempt["prompt_token_delta"],
+                    "replaced_completion_tokens": attempt["replaced_completion_tokens"],
+                })
+    return {
+        "max_rewrites": run_max,
+        "model_trajectories_ran": len(ran),
+        "final_within": final_within,
+        "fates": fates,
+        "other": other,
+        "rewrites": rewrites,
+        "not_run": [{"trajectory_id": view["trajectory_id"], "mode": view["mode"],
+                     "state": view["outcome"]} for view in views if not view["ran"]],
+    }
+
+
+def render_rewrites(views, rewrites):
+    def shown(value):
+        return "?" if value is None else str(value)
+
+    lines = ["rewrite table: trajectory, step, attempt: what it ended as"]
+    for view in views:
+        if view["mode"] != "model" or not view["ran"]:
+            continue
+        for step in view["steps"]:
+            if not step["attempts"]:
+                lines.append("  %s step %s attempt -: %s" % (
+                    view["trajectory_id"], shown(step["step_index"]), shown(step["outcome"])))
+            for attempt in step["attempts"]:
+                line = "  %s step %s attempt %s: %s" % (
+                    view["trajectory_id"], shown(step["step_index"]), attempt["attempt"],
+                    shown(attempt["ends_as"]))
+                codes = [str(code) for code in attempt["issue_codes"]] or [
+                    str(code) for code in (attempt["refusal_code"], attempt["error_code"])
+                    if code][:1]
+                if codes:
+                    line += " [%s]" % ",".join(codes)
+                if attempt["attempt"] > 1:
+                    line += "  fate %s%s" % (FATE_TEXT[attempt["fate"]], (
+                        " (%s)" % attempt["other_as"]) if attempt["fate"] == "other" else "")
+                    delta = attempt["prompt_token_delta"]
+                    line += "  prompt tokens %s vs replaced completion %s" % (
+                        "?" if delta is None else "%+d" % delta,
+                        shown(attempt["replaced_completion_tokens"]))
+                if attempt["rewrite_stop"] is not None:
+                    line += "  rewrite stopped: %s" % attempt["rewrite_stop"]
+                lines.append(line)
+    lines.append("model trajectories that reach final with at most 0 / 1 / 2 rewrites: "
+                 "%s of %d (max_rewrites %d)" % (
+                     " / ".join("n/a" if count is None else str(count)
+                                for count in rewrites["final_within"]),
+                     rewrites["model_trajectories_ran"], rewrites["max_rewrites"]))
+    fates = rewrites["fates"]
+    lines.append("rewrite fates: %d rewrites; %s%s" % (
+        sum(fates.values()),
+        ", ".join("%s %d" % (FATE_TEXT[fate], fates[fate]) for fate in FATES),
+        "" if not rewrites["other"] else " (%s)" % ", ".join(
+            "%s x%d" % item for item in sorted(rewrites["other"].items()))))
+    lines.append("trajectories that did not run: %s" % (", ".join(
+        "%s (%s)" % (entry["trajectory_id"], entry["state"]) for entry in rewrites["not_run"])
+        or "none"))
     return "\n".join(lines)
 
 
@@ -743,7 +1033,8 @@ def main():
                 ", ".join(stamp or "?" for stamp in pairing["unpaired_lines"]) or "none",
                 pairing["calls_missing_a_line"]))
     counts = reply_counts(views)
-    if counts["model_trajectories"]:
+    # Printed whenever the plan has model trajectories, also before any ran.
+    if any(view["mode"] == "model" for view in views):
         extra["replies wrapped in an outer key"] = "%d of %d%s" % (
             counts["wrapped"], counts["model_replies"],
             "" if not counts["wrapped_keys"] else " (%s)" % ", ".join(
@@ -756,8 +1047,9 @@ def main():
             counts["unreadable"], counts["no_plan"], counts["model_replies"])
         extra["model calls without a reply text"] = "%d of %d" % (
             counts["model_calls"] - counts["model_replies"], counts["model_calls"])
+    rewrites = rewrite_summary(views)
     summary = {"trajectories": views, "extra": extra, "counts": counts,
-               "vllm_pairing": pairing}
+               "vllm_pairing": pairing, "rewrites": rewrites}
 
     status = 0
     if args.check_scripted:
@@ -780,6 +1072,8 @@ def main():
             handle.write("\n")
     if args.check_scripted:
         print("CHAIN_SCRIPTED_OK" if status == 0 else "CHAIN_SCRIPTED_FAILED")
+    # Last, so that every line printed before chain3 keeps its place.
+    print(render_rewrites(views, rewrites))
     return status
 
 

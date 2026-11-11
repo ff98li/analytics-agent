@@ -6,7 +6,9 @@
 #   2. run the scripted trajectory through the real adapter and compiler and
 #      check it (criteria 3 and 5) -- before vLLM is started;
 #   3. start vLLM with A1's command line, then run the four cases with seeds 0
-#      and 1, one dynamic job each, within the model budget.
+#      and 1, one dynamic job each, within the model budget. Only here the
+#      adapter may send a refused step back to the model, at most twice inside
+#      one planner call (release chain3).
 #
 # The exit code is decided by 1 and 2 and by whether this script's own two
 # services stopped and its secrets could be redacted. vLLM not starting, the
@@ -40,6 +42,11 @@ vllm_ready_seconds="${STACK_CHAIN_VLLM_READY_SECONDS:-600}"
 # nvcc on the node's PATH, which differs between nodes.
 vllm_cuda_home="${STACK_CHAIN_CUDA_HOME:-/usr/local/cuda}"
 call_deadline_seconds=300
+# Release chain3: the model phase's adapter starts no rewrite later than this
+# into one planner call. With the deadline of one model call above, the call
+# ends below the planner timeout of chain-trajectory.yaml; test-stack-scripts.sh
+# checks the sum.
+rewrite_start_limit_seconds=540
 job_started_at="${STACK_JOB_STARTED_AT:-$(date +%s)}"
 # The model phase ends 43 minutes after the job started at the latest; the rest
 # of the hour is for collecting records, the checkpoints and the teardown.
@@ -592,7 +599,8 @@ if start_vllm; then
     adapter_env="$SERVICE_ENV_FILE"
     if start_adapter "$chain_dir/plan-model.json" \
         --local-http-config "$chain_dir/vllm/local-http.json" \
-        --serving-manifest "$chain_dir/vllm/serving-manifest.json"; then
+        --serving-manifest "$chain_dir/vllm/serving-manifest.json" \
+        --max-rewrites 2 --rewrite-start-limit "$rewrite_start_limit_seconds"; then
         for id in $model_ids; do
             if [ "$(date +%s)" -ge "$model_deadline" ]; then
                 log "model budget used up; $id and the rest stay not_started"

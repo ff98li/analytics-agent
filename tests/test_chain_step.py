@@ -7,9 +7,11 @@ import json
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from analytics_agent.chain.step import (
     STEP_BUDGET,
+    ChainStep,
     chain_table_name,
     project_to_plan,
     step_context,
@@ -270,3 +272,121 @@ def test_a_final_step_may_be_the_first_step() -> None:
 def test_chain_table_names() -> None:
     assert chain_table_name(2, "peers") == "chain.s2_peers"
     assert binary("add", col("a"), lit("integer", 1))["operands"][1]["value"] == 1
+
+
+# -- release chain3: where a reply breaks the step contract ---------------------
+
+SENTINEL = "sentinel-value-7f3a"
+
+
+def _pydantic_errors(candidate: dict) -> list[dict]:
+    """What pydantic itself reports for the step contract, loc joined by dots."""
+
+    with pytest.raises(ValidationError) as caught:
+        ChainStep.model_validate(candidate)
+    return [{"loc": ".".join(str(part) for part in error["loc"]),
+             "type": str(error["type"]), "msg": str(error["msg"])}
+            for error in caught.value.errors()]
+
+
+def test_a_contract_failure_carries_each_error_without_the_input() -> None:
+    pack = require_pack()
+    case = operator_case(pack)
+    step = continue_step(feb_bars(), "feb")
+    step["private_scope"] = SENTINEL
+    step["surprise"] = SENTINEL
+    step["nodes"][1]["params"]["predicates"][0]["value"] = {"nested": SENTINEL}
+    result = validate_step(step, case, pack.context, step_index=1)
+    assert not result.valid and result.layer == "contract"
+    expected = _pydantic_errors(step)
+    assert len(expected) >= 3
+    assert result.contract_errors == expected
+    assert result.contract_error_count == len(expected)
+    for entry in result.contract_errors:
+        assert set(entry) == {"loc", "type", "msg"}
+        assert all(isinstance(value, str) for value in entry.values())
+        assert SENTINEL not in entry["msg"] and SENTINEL not in entry["type"]
+    assert "surprise" in [e["loc"] for e in result.contract_errors]
+    assert "private_scope" in [e["loc"] for e in result.contract_errors]
+    assert SENTINEL not in json.dumps(result.contract_errors)
+
+
+def test_the_position_is_the_dotted_pydantic_loc() -> None:
+    pack = require_pack()
+    case = pack.cases["dev-v02-f3-income-news-lite"]
+    aggregate = node("agg", "aggregate", ["feb"], group_by=[], measures=[{
+        "name": "latest", "func": "max", "column": "timestamp",
+        "declared_type": "timestamp",
+        "order_by": [{"column": "timestamp", "direction": "desc"}],
+    }])
+    result = validate_step(continue_step(feb_bars() + [aggregate], "agg"), case,
+                           pack.context, step_index=1)
+    assert result.contract_errors == [{
+        "loc": "nodes.2.params.aggregate.measures.0", "type": "value_error",
+        "msg": "Value error, only first/last may carry order_by"}]
+    assert result.contract_error_count == 1
+    # The existing issue and its message are unchanged.
+    assert [(i.code, i.path, i.message) for i in result.issues] == [
+        ("SCHEMA_INVALID", "$",
+         "step failed contract validation: 1 errors; types: value_error")]
+
+
+def test_the_schema_invalid_message_is_unchanged() -> None:
+    pack = require_pack()
+    case = operator_case(pack)
+    step = continue_step(feb_bars(), "feb")
+    step["private_scope"] = "public"
+    step["surprise"] = 1
+    result = validate_step(step, case, pack.context, step_index=1)
+    assert result.issue_codes() == ["SCHEMA_INVALID"]
+    assert result.issues[0].path == "$"
+    assert result.issues[0].message == (
+        "step failed contract validation: 2 errors; types: extra_forbidden, literal_error")
+    shape = validate_step({"disposition": "generate", "continuation": "continue",
+                           "nodes": "x"}, case, pack.context, step_index=1)
+    assert shape.issues[0].message == \
+        "step failed contract validation: 1 errors; types: list_type"
+    assert shape.contract_errors == [
+        {"loc": "nodes", "type": "list_type", "msg": "Input should be a valid list"}]
+
+
+def test_the_count_is_exact_for_many_errors() -> None:
+    pack = require_pack()
+    case = operator_case(pack)
+    nodes = [{**node(f"n{i}", "scan", [], table=OHLC), "x1": 1, "x2": 2, "x3": 3}
+             for i in range(30)]
+    result = validate_step(continue_step(nodes, "n0"), case, pack.context, step_index=1)
+    assert result.contract_error_count == 90
+    assert result.issues[0].message == \
+        "step failed contract validation: 90 errors; types: extra_forbidden"
+
+
+def test_every_contract_error_is_carried_also_beyond_64() -> None:
+    # The spec puts every error's position, type and message in the new field.
+    pack = require_pack()
+    case = operator_case(pack)
+    nodes = [{**node(f"n{i}", "scan", [], table=OHLC), "x1": 1, "x2": 2, "x3": 3}
+             for i in range(30)]
+    step = continue_step(nodes, "n0")
+    result = validate_step(step, case, pack.context, step_index=1)
+    assert result.contract_errors == _pydantic_errors(step)
+    assert len(result.contract_errors) == 90
+
+
+def test_a_valid_step_and_a_graph_failure_carry_no_contract_error() -> None:
+    pack = require_pack()
+    case = operator_case(pack)
+    valid = validate_step(continue_step(feb_bars(), "feb"), case, pack.context, step_index=1)
+    assert valid.valid and valid.contract_errors == [] and valid.contract_error_count == 0
+    literal = continue_step(feb_bars(), "feb")
+    literal["nodes"][1]["params"]["predicates"][0]["value"] = "MSFT"
+    graph = validate_step(literal, case, pack.context, step_index=1)
+    assert graph.layer == "validation" and graph.issue_codes() == ["LITERAL_DOMAIN_UNKNOWN"]
+    assert graph.contract_errors == [] and graph.contract_error_count == 0
+    # A contract failure found after pydantic accepted the shape has none either.
+    decision = validate_step({"disposition": "clarify"}, case, pack.context, step_index=1)
+    assert decision.layer == "contract" and decision.issue_codes() == ["REASON_MISSING"]
+    assert decision.contract_errors == [] and decision.contract_error_count == 0
+    clarify = validate_step({"disposition": "clarify", "reason": "which?"}, case,
+                            pack.context, step_index=1)
+    assert clarify.valid and clarify.contract_errors == []

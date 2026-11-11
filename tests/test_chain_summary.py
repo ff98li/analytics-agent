@@ -1,4 +1,5 @@
-"""chain-summary.py: the reply counts and the request pairing (release chain2).
+"""chain-summary.py: the reply counts and the request pairing (release chain2),
+the attempts and the rewrite counts (release chain3).
 
 The offline check runs scripted trajectories only, so the counts over model
 replies and the pairing with the vLLM request log are exercised here, on a
@@ -68,7 +69,8 @@ class Evidence:
                           "request chatcmpl-x: params: SamplingParams(n=1)" % clock)
 
     def trajectory(self, name: str, calls: list[dict[str, Any]], stop: str | None, *,
-                   mode: str = "model", runner: str = "finished") -> None:
+                   mode: str = "model", runner: str = "finished",
+                   max_rewrites: int | None = None) -> None:
         self.plan.append({"id": name, "case_id": "case", "seed": 0, "mode": mode})
         self.state[name] = {"state": runner}
         replies = []
@@ -89,9 +91,31 @@ class Evidence:
                                      "latency_ms": 2000, "prompt_tokens": 1,
                                      "completion_tokens": 1, "finish_reason": "stop",
                                      **call["model"]}
+                if "attempts" in call:
+                    # The chain3 layout: the step's reply keys repeat the last attempt.
+                    attempts = [{"attempt": n, "prompt_sha256": "p%d" % n, **entry}
+                                for n, entry in enumerate(call["attempts"], start=1)]
+                    for entry in attempts:
+                        if "model" in entry:
+                            entry["model"] = {
+                                "mode": "scripted" if mode == "scripted" else "local_http",
+                                "ok": True, "phase": None, "error_code": None,
+                                "latency_ms": 2000, "prompt_tokens": 1,
+                                "completion_tokens": 1, "finish_reason": "stop",
+                                **entry["model"]}
+                    step["attempts"] = attempts
+                    step["prompt_sha256"] = "p1"
+                    step["rewrite_stop"] = call.get("rewrite_stop")
+                    if attempts and "model" in attempts[-1]:
+                        step["model"] = attempts[-1]["model"]
+                    if attempts:
+                        step["issue_codes"] = attempts[-1].get("issue_codes", [])
+                    step.update(call.get("step_keys", {}))
                 record["step"] = step
                 steps.append({"step_index": call["step"], "observed": bool(op_ids),
                               "observed_rows": 1 if op_ids else None})
+                if "attempts" in call:
+                    steps[-1]["attempts"] = len(call["attempts"])  # a count, as the adapter writes
             if record["state"] == "answered":
                 ops = [{"id": op} for op in call.get("ops", [])]
                 record["reply"] = {"next": "subgraph", "ops": ops} if ops else {"next": "STOP"}
@@ -111,8 +135,11 @@ class Evidence:
                     results.append({"retrieval_round_%d_%s_7" % (position, op["id"]):
                                     [{"df": FRAME}] for op in ops})
             self.write("adapter/%s/call-%03d.json" % (name, number), record)
-        self.write("adapter/%s/trajectory.json" % name, {
-            "planner_calls": len(calls), "adapter_stop_reason": stop, "steps": steps})
+        summary: dict[str, Any] = {
+            "planner_calls": len(calls), "adapter_stop_reason": stop, "steps": steps}
+        if max_rewrites is not None:
+            summary["max_rewrites"] = max_rewrites
+        self.write("adapter/%s/trajectory.json" % name, summary)
         if runner == "finished":
             self.write("trajectories/%s/parent-record.json" % name, {
                 "ok": True, "data": {"job_id": "p-" + name, "status": "completed",
@@ -280,7 +307,8 @@ def test_an_interrupted_call_may_or_may_not_have_a_line(tmp_path: Path) -> None:
         assert cut["steps"][0]["mode"] == "in_flight"
         assert cut["vllm_requests"] == {"calls": 1, "paired": 1 if with_line else 0}
         assert summary["vllm_pairing"]["unpaired_lines"] == []
-        assert summary["counts"]["model_calls"] == 12
+        # A trajectory that did not run is left out of the counts (chain3).
+        assert summary["counts"]["model_calls"] == 11
         assert summary["counts"]["model_replies"] == 10
 
 
@@ -398,3 +426,328 @@ def test_plan_recognition() -> None:
     assert not scans({"op": "scan", "params": {"op": "scan", "table": None}})
     assert not module.scans_chain_table({"nodes": "chain.s1_x"})
 
+
+
+# -- release chain3: attempts and rewrites ---------------------------------
+
+CLARIFY = json.dumps({"disposition": "clarify", "reason": "which year?"})
+
+
+def tried(at: str, verdict: str, text: str | None, code: str | None = None, *,
+          prompt: int = 100, completion: int = 50, **model: Any) -> dict[str, Any]:
+    """One attempt entry as the adapter writes it."""
+    entry: dict[str, Any] = {"requested_at": DAY + at + ZONE, "verdict": verdict,
+                             "model": {"raw_text": text, "prompt_tokens": prompt,
+                                       "completion_tokens": completion, **model}}
+    if code is not None:
+        entry["refusal_code"] = code
+        entry["issue_codes"] = [code]
+    return entry
+
+
+def stepped(step: int, at: str, outcome: str | None, attempts: list[dict[str, Any]], *,
+            kind: str | None = None, ops: tuple[str, ...] = (), stop: str | None = None,
+            **extra: Any) -> dict[str, Any]:
+    return {"at": at, "step": step, "kind": kind, "outcome": outcome, "ops": list(ops),
+            "attempts": attempts, "rewrite_stop": stop, **extra}
+
+
+def lines_for(evidence: Evidence, *clocks: str) -> None:
+    for clock in clocks:
+        evidence.request_line(clock)
+
+
+def accepted_after(refusals: int, step: int, start: int, op: str) -> dict[str, Any]:
+    """A step whose reply is accepted after ``refusals`` refused ones."""
+    attempts = [tried("10:%02d:%02d" % (start, 5 * n), "step_invalid", "bad %d" % n,
+                      "REF_MISSING") for n in range(refusals)]
+    attempts.append(tried("10:%02d:%02d" % (start, 5 * refusals), "accepted", FIRST))
+    return stepped(step, "10:%02d:00" % start, "emitted", attempts, kind="final", ops=(op,))
+
+
+def test_each_rewrite_fate(tmp_path: Path) -> None:
+    evidence = Evidence(tmp_path)
+    evidence.trajectory("ident", [stepped(1, "10:00:00", "step_invalid", [
+        tried("10:00:00", "step_invalid", "A", "NODE_UNREACHABLE"),
+        tried("10:00:05", "step_invalid", "A", "NODE_UNREACHABLE")], stop="identical")],
+        "step_invalid", max_rewrites=2)
+    lines_for(evidence, "10:00:00", "10:00:05")
+    evidence.trajectory("passes", [stepped(1, "10:01:00", "emitted", [
+        tried("10:01:00", "step_parse_failure", WRAPPED, "SCHEMA_INVALID"),
+        tried("10:01:05", "accepted", FIRST)], kind="final", ops=("s1_r1",)),
+        {"at": "10:01:30"}], "final", max_rewrites=2)
+    lines_for(evidence, "10:01:00", "10:01:05")
+    evidence.trajectory("again", [stepped(1, "10:02:00", "step_invalid", [
+        tried("10:02:00", "step_invalid", "A", "REF_MISSING"),
+        tried("10:02:05", "step_invalid", "B", "REF_MISSING", prompt=460, completion=60),
+        tried("10:02:10", "step_invalid", "C", "NODE_UNREACHABLE", prompt=470)],
+        stop="limit")], "step_invalid", max_rewrites=2)
+    lines_for(evidence, "10:02:00", "10:02:05", "10:02:10")
+    evidence.trajectory("clarify", [stepped(1, "10:03:00", "model_clarify", [
+        tried("10:03:00", "step_parse_failure", "Sure.", "CONTENT_PARSE_FAILURE", ok=False,
+              phase="content_parse", error_code="CONTENT_PARSE_FAILURE"),
+        tried("10:03:05", "model_clarify", CLARIFY)], kind="clarify")],
+        "model_clarify", max_rewrites=2)
+    lines_for(evidence, "10:03:00", "10:03:05")
+    evidence.trajectory("notext", [stepped(1, "10:04:00", "generation_failure", [
+        tried("10:04:00", "step_invalid", "A", "REF_MISSING"),
+        tried("10:04:05", "generation_failure", None, ok=False, phase="body_read",
+              error_code="SOCKET_TIMEOUT")], stop="not_rewritable")],
+        "generation_failure", max_rewrites=2)
+    lines_for(evidence, "10:04:00", "10:04:05")
+    evidence.trajectory("compiled", [stepped(1, "10:05:00", "compile_refused", [
+        tried("10:05:00", "step_invalid", "A", "REF_MISSING"),
+        tried("10:05:05", "accepted", FIRST)], kind="continue")],
+        "compile_refused", max_rewrites=2)
+    lines_for(evidence, "10:05:00", "10:05:05")
+    summary, text = evidence.summarize()
+    assert all(view["problems"] == [] for view in summary["trajectories"]), text
+    rewrites = summary["rewrites"]
+    assert rewrites["fates"] == {"identical": 1, "passed": 1, "refused_same_first_code": 1,
+                                 "refused_other_first_code": 1, "other": 3}
+    assert rewrites["other"] == {"model_clarify": 1, "no usable reply text": 1,
+                                 "compile_refused": 1}
+    fates = {(entry["trajectory_id"], entry["attempt"]): entry["fate"]
+             for entry in rewrites["rewrites"]}
+    assert fates == {("ident", 2): "identical", ("passes", 2): "passed",
+                     ("again", 2): "refused_same_first_code",
+                     ("again", 3): "refused_other_first_code", ("clarify", 2): "other",
+                     ("notext", 2): "other", ("compiled", 2): "other"}
+    again = [entry for entry in rewrites["rewrites"] if entry["trajectory_id"] == "again"]
+    assert [(entry["prompt_token_delta"], entry["replaced_completion_tokens"])
+            for entry in again] == [(360, 50), (370, 60)]
+    assert ("rewrite fates: 7 rewrites; identical 1, passed 1, refused again, same first "
+            "code 1, refused again, other first code 1, other 3 (compile_refused x1, "
+            "model_clarify x1, no usable reply text x1)") in text
+    table = text.split("rewrite table: trajectory, step, attempt: what it ended as\n", 1)[1]
+    assert "  ident step 1 attempt 1: step_invalid [NODE_UNREACHABLE]\n" in table
+    assert ("  ident step 1 attempt 2: step_invalid [NODE_UNREACHABLE]  fate identical"
+            "  prompt tokens +0 vs replaced completion 50  rewrite stopped: identical\n") in table
+    assert ("  passes step 1 attempt 2: emitted  fate passed  prompt tokens +0 vs replaced "
+            "completion 50\n") in table
+    assert ("  again step 1 attempt 3: step_invalid [NODE_UNREACHABLE]  fate refused again, "
+            "other first code  prompt tokens +370 vs replaced completion 60  rewrite stopped: "
+            "limit\n") in table
+    assert "  clarify step 1 attempt 1: step_parse_failure [CONTENT_PARSE_FAILURE]\n" in table
+    assert ("  clarify step 1 attempt 2: model_clarify  fate other (model_clarify)") in table
+    assert ("  notext step 1 attempt 2: generation_failure [SOCKET_TIMEOUT]  fate other "
+            "(no usable reply text)") in table
+    assert "  compiled step 1 attempt 2: compile_refused  fate other (compile_refused)" in table
+
+
+def test_final_within_zero_one_two_rewrites(tmp_path: Path) -> None:
+    expected = {0: [1, 1, 1], 1: [0, 1, 1], 2: [0, 0, 1]}
+    for refusals, within in expected.items():
+        evidence = Evidence(tmp_path / str(refusals))
+        if refusals < 2:
+            evidence.trajectory("t", [accepted_after(refusals, 1, 0, "s1_r1"),
+                                      {"at": "10:01:00"}], "final", max_rewrites=2)
+        else:
+            # The second step is the one that needs both rewrites.
+            first = accepted_after(0, 1, 0, "s1_x")
+            first["kind"] = "continue"
+            evidence.trajectory("t", [first, accepted_after(2, 2, 1, "s2_r1"),
+                                      {"at": "10:02:00"}], "final", max_rewrites=2)
+        summary, text = evidence.summarize()
+        assert summary["rewrites"]["final_within"] == within
+        assert summary["rewrites"]["max_rewrites"] == 2
+        assert summary["trajectories"][0]["rewrites_needed"] == refusals
+        assert ("model trajectories that reach final with at most 0 / 1 / 2 rewrites: "
+                "%d / %d / %d of 1 (max_rewrites 2)" % tuple(within)) in text
+        # Under the run's own limit the number is the real count.
+        assert "model trajectories that reached final: 1 of 1" in text
+    # A run without rewrites cannot say what one or two would have done.
+    evidence = Evidence(tmp_path / "none")
+    evidence.trajectory("t", [accepted_after(0, 1, 0, "s1_r1"), {"at": "10:01:00"}], "final",
+                        max_rewrites=0)
+    summary, text = evidence.summarize()
+    assert summary["rewrites"]["final_within"] == [1, None, None]
+    assert ("model trajectories that reach final with at most 0 / 1 / 2 rewrites: "
+            "1 / n/a / n/a of 1 (max_rewrites 0)") in text
+
+
+def test_trajectories_that_did_not_run_are_listed_and_not_counted(tmp_path: Path) -> None:
+    evidence = Evidence(tmp_path)
+    evidence.trajectory("ran", [accepted_after(1, 1, 0, "s1_r1"), {"at": "10:01:00"}], "final",
+                        max_rewrites=2)
+    lines_for(evidence, "10:00:00", "10:00:05")
+    # Cut during its first rewrite; its refused first reply must not count.
+    evidence.trajectory("cut", [stepped(1, "10:02:00", None, [
+        tried("10:02:00", "step_invalid", WRAPPED, "REF_MISSING"),
+        {"requested_at": DAY + "10:02:05" + ZONE}], state="reply_requested")],
+        None, runner="interrupted", max_rewrites=2)
+    lines_for(evidence, "10:02:00", "10:02:05")
+    evidence.trajectory("later", [], None, runner="not_started")
+    summary, text = evidence.summarize()
+    assert all(view["problems"] == [] for view in summary["trajectories"]), text
+    counts = summary["counts"]
+    assert counts["model_trajectories"] == 1 and counts["model_final"] == 1
+    assert counts["model_calls"] == 1 and counts["wrapped"] == 0
+    rewrites = summary["rewrites"]
+    assert rewrites["model_trajectories_ran"] == 1
+    assert rewrites["final_within"] == [0, 1, 1]
+    assert sum(rewrites["fates"].values()) == 1  # the one rewrite of "ran"
+    assert rewrites["not_run"] == [
+        {"trajectory_id": "cut", "mode": "model", "state": "interrupted"},
+        {"trajectory_id": "later", "mode": "model", "state": "not_started"}]
+    cut = summary["trajectories"][1]
+    assert cut["ran"] is False and cut["steps"][0]["attempts"][1]["mode"] == "in_flight"
+    # Its calls still pair with their request lines.
+    assert cut["vllm_requests"] == {"calls": 2, "paired": 2}
+    assert summary["vllm_pairing"]["unpaired_lines"] == []
+    assert "model trajectories that reached final: 1 of 1" in text
+    assert "replies wrapped in an outer key: 0 of 1" in text
+    assert "  cut step" not in text and "  ran step 1 attempt 2: emitted" in text
+    assert "1 / 1 of 1 (max_rewrites 2)" in text
+    assert text.rstrip("\n").endswith(
+        "trajectories that did not run: cut (interrupted), later (not_started)")
+    # Before any model trajectory ran (the scripted check's moment) the count
+    # lines still print, over nothing.
+    early = Evidence(tmp_path / "early")
+    early.trajectory("scripted", [
+        emitted(1, "10:00:00", FIRST, "s1_x"), emitted(2, "10:00:01", READS, "s2_r1", "final"),
+        {"at": "10:00:02"}], "final", mode="scripted")
+    early.trajectory("later", [], None, runner="not_started")
+    summary, text = early.summarize(log_file=False)
+    assert "model trajectories that reached final: 0 of 0" in text
+    assert "model trajectories that reach final with at most 0 / 1 / 2 rewrites: " \
+        "0 / n/a / n/a of 0 (max_rewrites 0)" in text
+    assert text.rstrip("\n").endswith("trajectories that did not run: later (not_started)")
+
+
+def test_every_attempt_pairs_with_its_own_request_line(tmp_path: Path) -> None:
+    for missing in (None, "10:00:05"):
+        evidence = Evidence(tmp_path / str(missing))
+        evidence.trajectory("t", [accepted_after(2, 1, 0, "s1_r1"), {"at": "10:01:00"}],
+                            "final", max_rewrites=2)
+        lines_for(evidence, *[clock for clock in ("10:00:00", "10:00:05", "10:00:10")
+                              if clock != missing])
+        summary, text = evidence.summarize()
+        view = summary["trajectories"][0]
+        step = view["steps"][0]
+        stamps = [attempt.get("vllm_request_at") for attempt in step["attempts"]]
+        assert summary["vllm_pairing"]["model_calls"] == 3
+        assert step["vllm_request_at"] == "11-11 10:00:00"  # the first attempt's
+        if missing is None:
+            assert stamps == ["11-11 10:00:00", "11-11 10:00:05", "11-11 10:00:10"]
+            assert view["vllm_requests"] == {"calls": 3, "paired": 3}
+            assert view["problems"] == []
+            assert "vllm request lines / paired with an adapter call: 3 / 3\n" in text
+        else:
+            assert stamps == ["11-11 10:00:00", None, "11-11 10:00:10"]
+            assert view["vllm_requests"] == {"calls": 3, "paired": 2}
+            assert view["problems"] == ["no vLLM request line for model call 2 of step 1 "
+                                        "(requested 2026-11-11T10:00:05+0800)"]
+            assert summary["vllm_pairing"]["calls_missing_a_line"] == 1
+            assert "MISMATCH (lines without a call: none; calls without a line: 1)" in text
+
+
+def test_reply_counts_take_first_attempts_and_tokens_take_all(tmp_path: Path) -> None:
+    evidence = Evidence(tmp_path)
+    evidence.trajectory("t", [
+        stepped(1, "10:00:00", "emitted", [
+            tried("10:00:00", "step_parse_failure", WRAPPED, "SCHEMA_INVALID",
+                  prompt=100, completion=50, latency_ms=3000),
+            tried("10:00:05", "accepted", FIRST, prompt=300, completion=60)],
+            kind="continue", ops=("s1_x",)),
+        stepped(2, "10:00:20", "emitted", [
+            tried("10:00:20", "step_invalid", REFS, "REF_MISSING", prompt=200, completion=40),
+            tried("10:00:25", "accepted", READS, prompt=400, completion=30)],
+            kind="final", ops=("s2_r1",)),
+        {"at": "10:00:40"}], "final", max_rewrites=2)
+    lines_for(evidence, "10:00:00", "10:00:05", "10:00:20", "10:00:25")
+    summary, text = evidence.summarize()
+    assert summary["counts"] == {
+        "model_trajectories": 1, "model_final": 1, "model_calls": 2, "model_replies": 2,
+        "wrapped": 1, "wrapped_keys": {"output_contract": 1}, "unreadable": 0, "no_plan": 0,
+        "later_step_replies": 1, "later_step_chain_scan": 0}
+    assert "replies wrapped in an outer key: 1 of 2 (output_contract x1)" in text
+    assert "later-step replies that scan a chain table: 0 of 1" in text
+    assert "model calls without a reply text: 0 of 2" in text
+    assert "vllm request lines / paired with an adapter call: 4 / 4\n" in text
+    assert "tokens 1000+180  model 9.0s" in text
+    assert summary["trajectories"][0]["problems"] == []
+
+
+def test_record_problems_of_criterion_8(tmp_path: Path) -> None:
+    evidence = Evidence(tmp_path)
+    clocks = iter("10:%02d:%02d" % (minute, second) for minute in range(30)
+                  for second in (0, 10, 20, 30, 40, 50))
+
+    def refused(count: int, code: str = "REF_MISSING") -> list[dict[str, Any]]:
+        attempts = []
+        for n in range(count):
+            clock = next(clocks)
+            evidence.request_line(clock)
+            attempts.append(tried(clock, "step_invalid", "text %d" % n, code))
+        return attempts
+
+    def refusal(name: str, attempts: list[dict[str, Any]], outcome: str = "step_invalid",
+                max_rewrites: int = 2, **extra: Any) -> None:
+        evidence.trajectory(name, [stepped(1, attempts[0]["requested_at"][11:19] if attempts
+                                           else "11:00:00", outcome, attempts, **extra)],
+                            outcome, max_rewrites=max_rewrites)
+
+    refusal("four", refused(4))
+    refusal("overlimit", refused(2), max_rewrites=0)
+    refusal("none", [])
+    refusal("budget", [], outcome="prompt_budget_exceeded")
+    refusal("follows", refused(1), outcome="step_parse_failure")
+    accepted = tried(next(clocks), "accepted", FIRST)
+    evidence.request_line(accepted["requested_at"][11:19])
+    refusal("accepted", [accepted])
+    refusal("model", refused(1), step_keys={"model": {"mode": "local_http", "raw_text": "x"}})
+    refusal("prompt", refused(1), step_keys={"prompt_sha256": "another"})
+    # Scripted trajectories run with max_rewrites 0 and one attempt per step.
+    evidence.trajectory("scripted-two", [stepped(1, "11:00:00", "step_invalid", [
+        tried("11:00:00", "step_invalid", "A", "REF_MISSING"),
+        tried("11:00:01", "step_invalid", "B", "REF_MISSING")])],
+        "step_invalid", mode="scripted", max_rewrites=0)
+    scripted_ok = [accepted_after(0, 1, 50, "s1_x"), accepted_after(0, 2, 51, "s2_r1"),
+                   {"at": "10:52:00"}]
+    scripted_ok[0]["kind"] = "continue"
+    evidence.trajectory("scripted", scripted_ok, "final", mode="scripted", max_rewrites=0)
+    summary, text = evidence.summarize()
+    problems = {view["trajectory_id"]: view["problems"] for view in summary["trajectories"]}
+    assert problems == {
+        "four": ["step 1 has 4 attempts, more than 3"],
+        "overlimit": ["step 1 has 2 attempts, more than 1"],
+        "none": ["step 1 has no attempt but ended step_invalid"],
+        "budget": [],
+        "follows": ["step 1 ended step_parse_failure, its last attempt step_invalid"],
+        "accepted": ["step 1 ended step_invalid, its last attempt accepted"],
+        "model": ["step 1: its model record is not its last attempt's"],
+        "prompt": ["step 1: the first attempt's prompt is not the step's"],
+        "scripted-two": ["step 1 has 2 attempts, more than 1",
+                         "scripted step 1 has 2 attempts, not one"],
+        "scripted": [],
+    }, text
+    assert summary["vllm_pairing"]["calls_missing_a_line"] == 0
+    assert "  budget step 1 attempt -: prompt_budget_exceeded" in text
+
+
+def test_a_record_without_attempts_is_one_attempt(tmp_path: Path) -> None:
+    summary, text = base(tmp_path).summarize()
+    steps = {(view["trajectory_id"], step["step_index"]): step
+             for view in summary["trajectories"] for step in view["steps"]}
+    for step in steps.values():
+        assert len(step["attempts"]) == 1
+        attempt = step["attempts"][0]
+        assert attempt["derived_from_step"] is True
+        assert attempt["requested_at"] == step["received_at"]
+        assert attempt["ends_as"] == step["outcome"]
+        assert attempt.get("vllm_request_at") == step.get("vllm_request_at")
+        for key in ("mode", "reply_ok", "error_code", "phase", "prompt_tokens",
+                    "completion_tokens", "latency_ms", "reply_shape", "outer_key"):
+            assert attempt[key] == step[key]
+    lines = text.splitlines()
+    # Today's lines, then the chain3 block after all of them.
+    assert lines[1] == ("wrap         case                         seed 0  step_parse_failure"
+                        "   steps ?:step_parse_failure  rows -  tokens 1+1  model 3.0s")
+    assert lines.index("model calls without a reply text: 1 of 11") \
+        < lines.index("rewrite table: trajectory, step, attempt: what it ended as")
+    assert "  reads step 2 attempt 1: emitted" in lines
+    assert "  dupkey step 1 attempt 1: step_parse_failure [CONTENT_PARSE_FAILURE]" in lines
+    assert ("model trajectories that reach final with at most 0 / 1 / 2 rewrites: "
+            "1 / n/a / n/a of 8 (max_rewrites 0)") in lines
+    assert lines[-1] == "trajectories that did not run: none"

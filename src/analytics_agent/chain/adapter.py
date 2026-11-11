@@ -6,7 +6,18 @@ trajectory by one step: build the step prompt, obtain one reply (one model
 call through the product's local-http transport, or the next scripted
 reply), validate it, compile it and answer with a subgraph of inline
 DataRetrievalOps.  Every refusal on the way answers ``{"next": "STOP"}`` and
-records why; nothing is repaired or retried.
+records why.
+
+A reply is never changed.  With ``--max-rewrites`` above 0 (release chain3) a
+reply that is not a strict JSON object, or that fails the step contract or the
+graph validation, is sent back inside the same planner call: the step's two
+messages unchanged, the refused reply as the assistant's message and one
+repair message with what the validator reported.  Only the latest refused
+reply travels.  No rewrite is asked when the reply source gave no usable text,
+when the model chose clarify or reject in a valid step, when the compiler
+refuses, when the rewrite equals the reply it replaces, when the request would
+pass the prompt limits, or later than ``--rewrite-start-limit`` seconds into
+the planner call.  Lumilake still gets one answer per call.
 
 Lumilake fails the parent job on a failed round or a rejected subgraph and
 then never calls again, so the adapter's records alone cannot tell how a
@@ -24,6 +35,7 @@ import hashlib
 import hmac
 import http.server
 import json
+import math
 import os
 import re
 import signal
@@ -35,13 +47,18 @@ from typing import Any, Protocol
 
 from analytics_agent.catalog.canonical import CanonicalizationError, loads_strict
 from analytics_agent.dynamic.models import ContextPackage, GenerationInput
-from analytics_agent.inference.base import InferenceRequest
+from analytics_agent.inference.base import InferenceMessage, InferenceRequest
 
 from analytics_agent.chain.prompt import (
     PROMPT_VERSION,
+    REPAIR_VERSION,
     build_chain_prompt,
+    build_repair_message,
+    build_rewrite_prompt,
     chain_state,
     messages_sha256,
+    repair_issue_lines,
+    repair_parse_line,
 )
 from analytics_agent.chain.sqlcompile import (
     COMPILER_VERSION,
@@ -63,6 +80,19 @@ MAX_BODY_BYTES = 1 << 20
 MAX_ROOTS = 16
 # 16384 tokens of context minus 8192 for the reply, at about four bytes a token.
 MAX_PROMPT_BYTES = 30 * 1024
+# A rewrite request is also held to an estimate in tokens: the same 16384 minus
+# 8192, less a margin of 64.
+MAX_REWRITE_PROMPT_TOKENS = 16384 - 8192 - 64
+MAX_REWRITES = 2
+# No rewrite starts later than this into one planner call. With the 300 s
+# deadline of one model call the call ends within 840 s, below the 900 s
+# Lumilake waits (chain-trajectory.yaml); test-stack-scripts.sh pins the sum.
+REWRITE_START_LIMIT_SECONDS = 540.0
+STAMP_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
+PARSE_PHASES = ("body_parse", "content_parse")
+# Replies with a text that is not a strict JSON object; only these two failures
+# of the reply source can be sent back.
+REWRITABLE_PARSE_CODES = ("CONTENT_PARSE_FAILURE", "CONTENT_NOT_OBJECT")
 NODES_HEADER = "AVAILABLE NODES (existing, immutable, reference by id):"
 OBSERVATION_LEAD = "Here is the observation from the last round."
 _ROWS_RE = re.compile(r"^rows=(\d+)$", re.M)
@@ -239,6 +269,37 @@ def last_observation(body: dict[str, Any]) -> str | None:
     return None
 
 
+def _message_bytes(messages: list[InferenceMessage]) -> int:
+    return sum(len(m.content.encode("utf-8")) for m in messages)
+
+
+def _strict_parse_reason(text: str) -> str | None:
+    """The strict parser's own reason for refusing ``text``; it quotes nothing.
+
+    The transport keeps the error code only, so the reply is parsed once more
+    here to learn the reason. The reply itself is never changed.
+    """
+
+    try:
+        loads_strict(text)
+    except CanonicalizationError as exc:
+        return exc.reason
+    return None
+
+
+def _rewrite_token_estimate(
+    first_model: dict[str, Any], reply: ModelReply, repair: str
+) -> int | None:
+    """Prompt tokens of a rewrite: the step's first request as vLLM counted it,
+    the refused reply as vLLM counted it, and the repair message at three
+    bytes a token. None when a count is missing; the byte limit still holds."""
+
+    prompt_tokens = first_model.get("prompt_tokens")
+    if type(prompt_tokens) is not int or type(reply.completion_tokens) is not int:
+        return None
+    return prompt_tokens + reply.completion_tokens + math.ceil(len(repair.encode("utf-8")) / 3)
+
+
 class Engine:
     """Trajectory logic without HTTP; one planner call in, one plan text out."""
 
@@ -250,12 +311,21 @@ class Engine:
         *,
         step_budget: int = STEP_BUDGET,
         clock: Any = time.strftime,
+        max_rewrites: int = 0,
+        rewrite_start_limit: float = REWRITE_START_LIMIT_SECONDS,
+        monotonic: Any = time.monotonic,
     ) -> None:
+        if not 0 <= max_rewrites <= MAX_REWRITES:
+            raise ValueError(f"max_rewrites must be 0..{MAX_REWRITES}")
         self.pack = pack
         self.trajectories = trajectories
         self.record_dir = record_dir
         self.step_budget = step_budget
+        self.max_rewrites = max_rewrites
+        self.rewrite_start_limit = rewrite_start_limit
         self._clock = clock
+        self._monotonic = monotonic
+        self._call_started = monotonic()
 
     # -- records ---------------------------------------------------------
     def _write(self, trajectory: Trajectory, name: str, payload: dict[str, Any]) -> None:
@@ -278,11 +348,17 @@ class Engine:
             "prompt_version": PROMPT_VERSION,
             "compiler_version": COMPILER_VERSION,
             "step_budget": self.step_budget,
+            "max_rewrites": self.max_rewrites,
+            "rewrite_start_limit_seconds": self.rewrite_start_limit,
+            "repair_version": REPAIR_VERSION,
             "planner_calls": trajectory.calls,
             "steps": [
-                {key: step.get(key) for key in (
-                    "step_index", "kind", "outcome", "issue_codes", "op_ids",
-                    "observed", "observed_rows")}
+                {
+                    **{key: step.get(key) for key in (
+                        "step_index", "kind", "outcome", "issue_codes", "op_ids",
+                        "observed", "observed_rows", "rewrite_stop")},
+                    "attempts": len(step.get("attempts") or []),
+                }
                 for step in trajectory.steps
             ],
             "adapter_stop_reason": trajectory.stop_reason,
@@ -291,6 +367,7 @@ class Engine:
 
     # -- protocol --------------------------------------------------------
     def handle(self, trajectory_id: str, body: dict[str, Any], raw_body: bytes) -> str:
+        self._call_started = self._monotonic()
         trajectory = self.trajectories[trajectory_id]
         digest = hashlib.sha256(raw_body).hexdigest()
         if digest in trajectory.replies:
@@ -300,7 +377,7 @@ class Engine:
         trajectory.calls += 1
         call: dict[str, Any] = {
             "call": trajectory.calls,
-            "received_at": self._clock("%Y-%m-%dT%H:%M:%S%z"),
+            "received_at": self._clock(STAMP_FORMAT),
             "trajectory_id": trajectory_id,
             "case_id": trajectory.case.case_id,
             "seed": trajectory.seed,
@@ -383,42 +460,122 @@ class Engine:
 
         context = step_context(self.pack.context, trajectory.materialized)
         state = chain_state(step_index, trajectory.prior, self.step_budget)
-        messages = build_chain_prompt(trajectory.case, context, state)
-        record["prompt"] = [{"role": m.role, "content": m.content} for m in messages]
-        record["prompt_sha256"] = messages_sha256(messages)
-        record["prompt_bytes"] = sum(len(m.content.encode("utf-8")) for m in messages)
+        first = build_chain_prompt(trajectory.case, context, state)
+        # The step's prompt keys describe the first request; a rewrite adds two
+        # messages to it, which its own attempt entry records.
+        record["prompt"] = [{"role": m.role, "content": m.content} for m in first]
+        record["prompt_sha256"] = messages_sha256(first)
+        record["prompt_bytes"] = _message_bytes(first)
+        record["attempts"] = []
+        record["rewrite_stop"] = None
         if record["prompt_bytes"] > MAX_PROMPT_BYTES:
             return refuse("prompt_budget_exceeded", f"{record['prompt_bytes']} bytes")
 
-        call["state"] = "reply_requested"
-        self._write_call(trajectory, call)
-        self._write(trajectory, "trajectory.json", self._summary(trajectory))
-        reply = trajectory.source.reply(step_index, messages, trajectory.seed)
-        record["model"] = reply.record()
-        if not reply.ok or reply.content is None:
-            parse_phases = {"body_parse", "content_parse"}
-            reason = "step_parse_failure" if reply.phase in parse_phases else "generation_failure"
-            return refuse(reason, reply.error_code)
-        record["candidate"] = reply.content
+        messages = first
+        added: list[InferenceMessage] = []
+        replaced_text: str | None = None
+        while True:
+            attempt: dict[str, Any] = {
+                "attempt": len(record["attempts"]) + 1,
+                "requested_at": self._clock(STAMP_FORMAT),
+                "prompt_sha256": messages_sha256(messages),
+                "prompt_bytes": _message_bytes(messages),
+                "added_messages": [{"role": m.role, "content": m.content} for m in added],
+            }
+            record["attempts"].append(attempt)
+            # The step's reply keys describe the last attempt only, so nothing
+            # of an earlier one may stay while this one is under way.
+            for key in ("model", "candidate", "validation", "reason"):
+                record.pop(key, None)
+            record["kind"] = None
+            record["issue_codes"] = []
+            call["state"] = "reply_requested"
+            self._write_call(trajectory, call)
+            self._write(trajectory, "trajectory.json", self._summary(trajectory))
+            reply = trajectory.source.reply(step_index, messages, trajectory.seed)
+            record["model"] = attempt["model"] = reply.record()
 
-        validation = validate_step(
-            reply.content, trajectory.case, context,
-            step_index=step_index, step_budget=self.step_budget,
-        )
-        record["kind"] = validation.kind
-        record["issue_codes"] = validation.issue_codes()
-        record["validation"] = {
-            "valid": validation.valid,
-            "layer": validation.layer,
-            "issues": [i.model_dump(mode="python") for i in validation.issues],
-        }
-        if not validation.valid:
-            reason = "step_parse_failure" if validation.layer == "contract" else "step_invalid"
-            return refuse(reason, ",".join(record["issue_codes"][:8]))
-        if validation.kind in ("clarify", "reject"):
-            record["reason"] = validation.step.reason
-            return refuse(f"model_{validation.kind}")
+            validation = None
+            report: list[str] | None = None  # what a rewrite would be told
+            detail: str | None = None
+            if not reply.ok or reply.content is None:
+                verdict = ("step_parse_failure" if reply.phase in PARSE_PHASES
+                           else "generation_failure")
+                detail = reply.error_code
+                if reply.raw_text and reply.error_code in REWRITABLE_PARSE_CODES:
+                    report = [repair_parse_line(
+                        reply.error_code, _strict_parse_reason(reply.raw_text))]
+                    attempt["refusal_code"] = reply.error_code
+            else:
+                record["candidate"] = attempt["candidate"] = reply.content
+                validation = validate_step(
+                    reply.content, trajectory.case, context,
+                    step_index=step_index, step_budget=self.step_budget,
+                )
+                record["kind"] = attempt["kind"] = validation.kind
+                record["issue_codes"] = validation.issue_codes()
+                attempt["issue_codes"] = list(record["issue_codes"])
+                record["validation"] = attempt["validation"] = {
+                    "valid": validation.valid,
+                    "layer": validation.layer,
+                    "issues": [i.model_dump(mode="python") for i in validation.issues],
+                    "contract_errors": [dict(e) for e in validation.contract_errors],
+                    "contract_error_count": validation.contract_error_count,
+                }
+                if not validation.valid:
+                    verdict = ("step_parse_failure" if validation.layer == "contract"
+                               else "step_invalid")
+                    detail = ",".join(record["issue_codes"][:8])
+                    report = repair_issue_lines(
+                        validation.issues, validation.contract_errors,
+                        validation.contract_error_count)
+                    attempt["refusal_code"] = (record["issue_codes"] or [None])[0]
+                elif validation.kind in ("clarify", "reject"):
+                    verdict = f"model_{validation.kind}"
+                    record["reason"] = validation.step.reason
+                else:
+                    verdict = "accepted"
+            if not reply.raw_text:
+                report = None  # nothing to send back as the assistant's message
+            attempt["verdict"] = verdict
+            attempt["report"] = report
+            if verdict == "accepted":
+                break
 
+            # Refused. Ask again only for the three kinds that carry a report,
+            # and only within the limits; otherwise this attempt decides the step.
+            rewrite: list[InferenceMessage] | None = None
+            if report is None:
+                stop = "not_rewritable"
+            elif len(record["attempts"]) > self.max_rewrites:
+                stop = "limit"
+            elif replaced_text is not None and reply.raw_text == replaced_text:
+                stop = "identical"  # the next request would equal this one
+            else:
+                repair = build_repair_message(report)
+                rewrite = build_rewrite_prompt(first, reply.raw_text, repair)
+                estimate = _rewrite_token_estimate(
+                    record["attempts"][0]["model"], reply, repair)
+                attempt["rewrite_request"] = {
+                    "prompt_bytes": _message_bytes(rewrite),
+                    "prompt_tokens_estimate": estimate,
+                }
+                if attempt["rewrite_request"]["prompt_bytes"] > MAX_PROMPT_BYTES:
+                    stop = "prompt_bytes"
+                elif estimate is not None and estimate > MAX_REWRITE_PROMPT_TOKENS:
+                    stop = "prompt_tokens"
+                elif self._monotonic() - self._call_started > self.rewrite_start_limit:
+                    stop = "time"
+                else:
+                    stop = None
+            if stop is not None or rewrite is None:
+                record["rewrite_stop"] = stop
+                return refuse(verdict, detail)
+            replaced_text = reply.raw_text
+            added = rewrite[2:]
+            messages = rewrite
+
+        assert validation is not None and validation.step is not None
         step = validation.step
         if validation.kind == "continue":
             relation = validation.materialized
@@ -601,7 +758,7 @@ def build_trajectories(
     return trajectories
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="driver.api planner endpoint for chain trajectories")
     parser.add_argument("--pack-dir", required=True, type=Path)
     parser.add_argument("--trajectories", required=True, type=Path,
@@ -613,8 +770,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--serving-manifest", type=Path)
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--max-tokens", type=int, default=8192)
+    parser.add_argument("--max-rewrites", type=int, default=0,
+                        help=f"rewrites of a refused step within one planner call, 0..{MAX_REWRITES}")
+    parser.add_argument("--rewrite-start-limit", type=float,
+                        default=REWRITE_START_LIMIT_SECONDS, metavar="SECONDS",
+                        help="no rewrite starts later than this into a planner call")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
 
+    if not 0 <= args.max_rewrites <= MAX_REWRITES:
+        parser.error(f"--max-rewrites must be 0..{MAX_REWRITES}")
+    if not args.rewrite_start_limit >= 0:
+        parser.error("--rewrite-start-limit must not be negative")
     token = args.token_file.read_text(encoding="utf-8").strip()
     if len(token) < 32:
         parser.error("the token file must hold a bearer of at least 32 characters")
@@ -628,14 +799,15 @@ def main(argv: list[str] | None = None) -> int:
     specs = loads_strict(args.trajectories.read_text(encoding="utf-8"))["trajectories"]
     trajectories = build_trajectories(pack, specs, args.trajectories.parent, model_source)
     args.record_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    engine = Engine(pack, trajectories, args.record_dir)
+    engine = Engine(pack, trajectories, args.record_dir, max_rewrites=args.max_rewrites,
+                    rewrite_start_limit=args.rewrite_start_limit)
     server = _Server(engine, token)
     port = server.server_address[1]
     temporary = args.port_file.with_name(args.port_file.name + ".tmp")
     temporary.write_text(f"{port}\n", encoding="utf-8")
     os.replace(temporary, args.port_file)
     print(f"chain-adapter listening on 127.0.0.1:{port} for {len(trajectories)} "
-          f"trajectories", flush=True)
+          f"trajectories, max rewrites {args.max_rewrites}", flush=True)
 
     def stop(signum: int, frame: Any) -> None:
         raise SystemExit(0)

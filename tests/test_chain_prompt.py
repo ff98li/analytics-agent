@@ -12,13 +12,26 @@ from analytics_agent.chain.prompt import (
     OUTPUT_CONTRACT_HINT,
     PROMPT_VERSION,
     build_chain_prompt,
+    build_repair_message,
+    build_rewrite_prompt,
     chain_state,
     messages_sha256,
+    repair_issue_lines,
+    repair_parse_line,
 )
 from analytics_agent.chain.adapter import MAX_PROMPT_BYTES
 from analytics_agent.chain.step import STEP_BUDGET, Materialized, step_context, validate_step
+from analytics_agent.dynamic.models import ValidationIssue
 
-from chain_support import PACK_DIR, V04_DIR, continue_step, require_pack, scripted_steps
+from chain_support import (
+    PACK_DIR,
+    V04_DIR,
+    continue_step,
+    feb_bars,
+    node,
+    require_pack,
+    scripted_steps,
+)
 
 # The two passages release chain2 added to the system text, word for word.
 PASSAGE_REPLY = (
@@ -172,3 +185,182 @@ def test_chain_state_and_chain_tables_reach_the_prompt() -> None:
     later = validate_step(continue_step([scan], "m", "copy"), case,
                           step_context(pack.context, [one.materialized]), step_index=2)
     assert later.valid and later.materialized.table == "chain.s2_copy"
+
+
+# -- release chain3: the first prompt and the repair message --------------------
+
+# messages_sha256 of the first request of step 1, as the chain2-r2 records hold
+# them (step.prompt_sha256 of call-001.json, job 1117878). The rewrite loop must
+# not change the first prompt.
+CHAIN2_R2_FIRST_PROMPT_SHA256 = {
+    "dev-v02-f1-news-lite":
+        "3600f3eefb303f102b657f4327a871d152db5001bcbd3ff8e187d2ff7cdc0933",
+    "dev-v02-f2-pair-aapl-nvda":
+        "3c400f24a5998a50e0fbe2b6c4810e0b0abf195cf9fb110050fbb72f0d03aeaf",
+    "dev-v02-f2-single-aapl":
+        "ada1439493b6345c1c3a7c742b86c6644414d3e73d0bba289e92f4b37d80a50c",
+    "dev-v02-f3-income-news-lite":
+        "1ba34cf7dd5ce56ab0951163882f2d27e2b29b8bd23e598224b3a7139c0b2ee0",
+    "chain-scripted-aapl-feb":
+        "7c11e36408ebf00406cd652313d12a0ac85ced2b29316e5c8072f8a1d3def9ab",
+}
+
+# The repair message as RELEASE-SPEC-chain3 states it, copied from its fenced
+# block. The first two report lines are the spec's templates; the expected
+# message of a test replaces them with the lines that test expects.
+SPEC_REPAIR_BLOCK = """\
+Your reply above was refused, so nothing from it was run. The validator reported:
+- <code> at <path>: <message>
+  - at <position>: <message> [<type>]
+
+The validator stops at the first layer that fails, so other issues may be reported after these are fixed.
+In a path, $ is the whole reply, nodes[...] holds a node_id and outputs[...] an output name; every other number is a list position counted from 0.
+In a position, a word that repeats an op or kind value, as in params.derive, names the variant that was checked and is not a key in your JSON.
+In a continue step the root that every node must lead to is the node named by materialize[0].from, and a continue step binds no outputs.
+
+Write the step plan again as one complete JSON object that fixes every issue listed and still follows the contract and the request above.
+Output JSON only, no prose, no code fences."""
+
+# The spec's example: the two lines the refused f3-income-news-lite seed-0
+# reply of chain2-r2 gets.
+SPEC_EXAMPLE_LINES = [
+    "- SCHEMA_INVALID at $: step failed contract validation: 1 errors; types: value_error",
+    "  - at nodes.2.params.aggregate.measures.0: Value error, only first/last may carry "
+    "order_by [value_error]",
+]
+
+
+def spec_repair_message(lines: list[str]) -> str:
+    """The spec's repair message with ``lines`` in place of the two templates."""
+
+    block = SPEC_REPAIR_BLOCK.split("\n")
+    assert block[1] == "- <code> at <path>: <message>"
+    assert block[2] == "  - at <position>: <message> [<type>]"
+    return "\n".join([block[0], *lines, *block[3:]])
+
+
+def f3_like_reply() -> dict:
+    """A continue step whose third node carries the f3 reply's contract error:
+    a max measure with an order_by."""
+
+    aggregate = node("agg", "aggregate", ["feb"], group_by=[], measures=[{
+        "name": "latest", "func": "max", "column": "timestamp",
+        "declared_type": "timestamp",
+        "order_by": [{"column": "timestamp", "direction": "desc"}],
+    }])
+    return continue_step(feb_bars() + [aggregate], "agg")
+
+
+def test_the_first_prompt_did_not_change() -> None:
+    pack = require_pack()
+    context = step_context(pack.context, [])
+    assert set(pack.cases) == set(CHAIN2_R2_FIRST_PROMPT_SHA256)
+    for case_id, expected in CHAIN2_R2_FIRST_PROMPT_SHA256.items():
+        messages = build_chain_prompt(pack.cases[case_id], context, chain_state(1, [], 3))
+        assert [m.role for m in messages] == ["system", "user"]
+        assert messages_sha256(messages) == expected, case_id
+
+
+def test_the_repair_message_is_the_spec_text_byte_for_byte() -> None:
+    expected = spec_repair_message(SPEC_EXAMPLE_LINES)
+    assert build_repair_message(SPEC_EXAMPLE_LINES) == expected
+    assert build_repair_message(SPEC_EXAMPLE_LINES).encode("utf-8") == expected.encode("utf-8")
+
+
+def test_the_spec_example_comes_out_of_the_validator() -> None:
+    pack = require_pack()
+    case = pack.cases["dev-v02-f3-income-news-lite"]
+    result = validate_step(f3_like_reply(), case, pack.context, step_index=1)
+    assert not result.valid and result.layer == "contract"
+    lines = repair_issue_lines(result.issues, result.contract_errors,
+                               result.contract_error_count)
+    assert lines == SPEC_EXAMPLE_LINES
+    assert build_repair_message(lines) == spec_repair_message(SPEC_EXAMPLE_LINES)
+
+
+def _issue(code: str, path: str = "$", message: str = "m") -> ValidationIssue:
+    return ValidationIssue(code=code, path=path, message=message)
+
+
+def test_an_issue_line_and_its_contract_error_lines() -> None:
+    issue = _issue("LITERAL_DOMAIN_UNKNOWN", "nodes[feb].params.predicates[0]",
+                   "literal is not allowed")
+    assert repair_issue_lines([issue]) == [
+        "- LITERAL_DOMAIN_UNKNOWN at nodes[feb].params.predicates[0]: literal is not allowed"]
+    errors = [{"loc": "surprise", "type": "extra_forbidden",
+               "msg": "Extra inputs are not permitted"}]
+    # Contract-error lines go under SCHEMA_INVALID only.
+    assert repair_issue_lines([issue], errors, 1) == [
+        "- LITERAL_DOMAIN_UNKNOWN at nodes[feb].params.predicates[0]: literal is not allowed"]
+    schema = _issue("SCHEMA_INVALID", "$", "step failed contract validation: 1 errors; "
+                    "types: extra_forbidden")
+    assert repair_issue_lines([schema], errors, 1) == [
+        "- SCHEMA_INVALID at $: step failed contract validation: 1 errors; types: extra_forbidden",
+        "  - at surprise: Extra inputs are not permitted [extra_forbidden]",
+    ]
+
+
+def test_an_empty_position_is_written_as_dollar() -> None:
+    errors = [{"loc": "", "type": "value_error", "msg": "Value error, x"}]
+    assert repair_issue_lines([_issue("SCHEMA_INVALID")], errors, 1)[1] == \
+        "  - at $: Value error, x [value_error]"
+
+
+def test_a_contract_error_message_is_cut_at_300_characters() -> None:
+    message = "a" * 299 + "b" + "c" * 100
+    errors = [{"loc": "nodes.0", "type": "value_error", "msg": message}]
+    line = repair_issue_lines([_issue("SCHEMA_INVALID")], errors, 1)[1]
+    assert line == "  - at nodes.0: " + "a" * 299 + "b" + " [value_error]"
+    short = [{"loc": "nodes.0", "type": "value_error", "msg": "a" * 300}]
+    assert repair_issue_lines([_issue("SCHEMA_INVALID")], short, 1)[1] == \
+        "  - at nodes.0: " + "a" * 300 + " [value_error]"
+
+
+def _more_line(line: str) -> str:
+    # The spec quotes the line as "(N more not shown)" without saying whether it
+    # carries the list's dash, so only the words and N are pinned here.
+    return line.strip().lstrip("-").strip()
+
+
+def test_more_than_eight_lines_of_either_kind_are_cut() -> None:
+    issues = [_issue(f"CODE_{n}", f"nodes[n{n}]", f"message {n}") for n in range(11)]
+    lines = repair_issue_lines(issues)
+    assert lines[:8] == [f"- CODE_{n} at nodes[n{n}]: message {n}" for n in range(8)]
+    assert len(lines) == 9 and _more_line(lines[8]) == "(3 more not shown)"
+    assert not lines[8].startswith(" ")
+
+    errors = [{"loc": f"nodes.{n}.x", "type": "extra_forbidden", "msg": "Extra inputs are "
+               "not permitted"} for n in range(64)]
+    lines = repair_issue_lines([_issue("SCHEMA_INVALID")], errors, 90)
+    assert lines[1:9] == [f"  - at nodes.{n}.x: Extra inputs are not permitted "
+                          "[extra_forbidden]" for n in range(8)]
+    # N counts every contract error, also those the record does not list.
+    assert len(lines) == 10 and _more_line(lines[9]) == "(82 more not shown)"
+    assert lines[9].startswith("  ")
+
+    exactly = repair_issue_lines([_issue("SCHEMA_INVALID")], errors[:8], 8)
+    assert len(exactly) == 9 and not any("more not shown" in line for line in exactly)
+    assert len(repair_issue_lines(issues[:8])) == 8
+
+
+def test_the_two_parse_lines() -> None:
+    assert repair_parse_line("CONTENT_PARSE_FAILURE", "duplicate JSON key") == \
+        "- CONTENT_PARSE_FAILURE at $: duplicate JSON key"
+    assert repair_parse_line("CONTENT_PARSE_FAILURE", "malformed JSON") == \
+        "- CONTENT_PARSE_FAILURE at $: malformed JSON"
+    # A strict parse that, against expectation, raises nothing.
+    assert repair_parse_line("CONTENT_PARSE_FAILURE", None) == \
+        "- CONTENT_PARSE_FAILURE at $: not strict JSON"
+    assert repair_parse_line("CONTENT_NOT_OBJECT") == \
+        "- CONTENT_NOT_OBJECT at $: the reply is JSON but not an object"
+
+
+def test_the_rewrite_prompt_is_four_messages() -> None:
+    pack = require_pack()
+    case = pack.cases["chain-scripted-aapl-feb"]
+    first = build_chain_prompt(case, pack.context, chain_state(1, []))
+    repair = spec_repair_message(SPEC_EXAMPLE_LINES)
+    rewrite = build_rewrite_prompt(first, '{"refused": true}', repair)
+    assert [(m.role, m.content) for m in rewrite] == [
+        (first[0].role, first[0].content), (first[1].role, first[1].content),
+        ("assistant", '{"refused": true}'), ("user", repair)]

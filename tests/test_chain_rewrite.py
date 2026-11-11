@@ -1,0 +1,886 @@
+"""The adapter's rewrite loop (release chain3, RELEASE-SPEC-chain3 items 1, 3, 5).
+
+Every expectation comes from the spec: a refused reply of the three kinds that
+can be sent back is asked again inside the same planner call, at most twice,
+with the step's two messages unchanged, the refused reply and one repair
+message; every other refusal decides the step as before. The expected repair
+text is built from the spec's own block (tests/test_chain_prompt.py), never
+from the code under test.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import re
+import shlex
+from pathlib import Path
+
+import pytest
+
+from analytics_agent.chain.adapter import (
+    Engine,
+    ModelReply,
+    ScriptedReplies,
+    Trajectory,
+    build_parser,
+    main,
+)
+from analytics_agent.chain.prompt import build_chain_prompt, chain_state, messages_sha256
+from analytics_agent.chain.step import STEP_BUDGET, step_context, validate_step
+
+from chain_support import (
+    continue_step,
+    feb_bars,
+    node,
+    require_pack,
+    scripted_steps,
+)
+from test_chain_prompt import spec_repair_message
+
+SCRIPTED = "chain-scripted-aapl-feb"
+SEED = 5
+SPEC_MAX_PROMPT_BYTES = 30 * 1024
+SPEC_MAX_PROMPT_TOKENS = 16384 - 8192 - 64
+SPEC_START_LIMIT = 540.0
+STAMP_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4}$")
+MODEL_KEYS = {"mode", "ok", "error_code", "phase", "latency_ms", "prompt_tokens",
+              "completion_tokens", "finish_reason", "raw_text"}
+VALIDATION_KEYS = {"valid", "layer", "issues", "contract_errors", "contract_error_count"}
+OBSERVATION_1 = ('rows=1\nfirst_open: n=1 sum=232.8 min=232.8 max=232.8 avg=232.8\n'
+                 'preview=[{"symbol": "AAPL", "first_open": 232.79}]')
+STACK = Path(__file__).resolve().parents[1] / "deploy" / "soc" / "stack"
+
+
+# -- fakes and helpers ---------------------------------------------------------
+
+class Clock:
+    """A monotonic clock the test moves by hand."""
+
+    def __init__(self, now: float = 0.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class Replies:
+    """Prepared replies in order. Records what each call was asked with, moves
+    the clock by the call's duration and raises a prepared exception in place
+    of a reply."""
+
+    def __init__(self, replies: list, clock: Clock, seconds: float = 1.0,
+                 on_call=None) -> None:
+        self.replies = list(replies)
+        self.clock = clock
+        self.seconds = seconds
+        self.on_call = on_call
+        self.asked: list[tuple[int, list, int]] = []
+
+    def reply(self, step_index, messages, seed):
+        self.asked.append((step_index, list(messages), seed))
+        if self.on_call is not None:
+            self.on_call(len(self.asked))
+        self.clock.now += self.seconds
+        item = self.replies.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return copy.deepcopy(item)
+
+    @property
+    def calls(self) -> int:
+        return len(self.asked)
+
+
+def parsed(content, text: str | None = None, *, prompt_tokens: int | None = 4400,
+           completion_tokens: int | None = 700) -> ModelReply:
+    """A reply whose text parsed as a JSON object."""
+
+    return ModelReply("local_http", True, content=copy.deepcopy(content),
+                      raw_text=json.dumps(content, indent=2) if text is None else text,
+                      latency_ms=900, prompt_tokens=prompt_tokens,
+                      completion_tokens=completion_tokens, finish_reason="stop")
+
+
+def failed(code: str, phase: str, text: str | None = None, *,
+           prompt_tokens: int | None = 4400, completion_tokens: int | None = 50,
+           finish_reason: str | None = "stop") -> ModelReply:
+    return ModelReply("local_http", False, raw_text=text, error_code=code, phase=phase,
+                      latency_ms=800, prompt_tokens=prompt_tokens,
+                      completion_tokens=completion_tokens, finish_reason=finish_reason)
+
+
+def valid_first() -> dict:
+    return copy.deepcopy(scripted_steps()[0])
+
+
+def literal_refused() -> dict:
+    """A graph-validation failure: a symbol outside the allowed literals."""
+
+    step = valid_first()
+    step["nodes"][1]["params"]["predicates"][0]["value"] = "MSFT"
+    return step
+
+
+def schema_refused() -> dict:
+    """A step-contract failure pydantic reports: an unknown top-level key."""
+
+    step = valid_first()
+    step["surprise"] = 1
+    return step
+
+
+def outputs_refused() -> dict:
+    """A step-contract failure of the chain's own rules: a continue step with outputs."""
+
+    step = valid_first()
+    step["outputs"] = [{"name": "snapshot", "from": "ret", "field": "symbol",
+                        "nullable": False}]
+    return step
+
+
+def final_first_step() -> dict:
+    """A valid final first step of the scripted case."""
+
+    step = valid_first()
+    step["continuation"] = "final"
+    step["materialize"] = []
+    step["nodes"].append(node("say", "summarize", ["ret"], instruction="x", output_fields=[
+        {"name": "snapshot", "type": "text"}, {"name": "sources", "type": "json"}]))
+    step["outputs"] = [
+        {"name": "return_percent", "from": "ret", "field": "return_percent", "nullable": True},
+        {"name": "snapshot", "from": "say", "field": "snapshot", "nullable": False},
+        {"name": "sources", "from": "say", "field": "sources", "nullable": False},
+    ]
+    return step
+
+
+def request(nodes: list[str], observation: str | None = None, tag: str = "") -> dict:
+    """A planner request in the shape Lumilake v0.1.10 sends to driver.api."""
+
+    system = ["You are the planner for a dynamic analysis workflow.", "", f"GOAL: g{tag}",
+              "", "AVAILABLE NODES (existing, immutable, reference by id):",
+              ", ".join(["Symbols", *nodes]), "Symbols is the run's input node."]
+    user = ("Emit the first subgraph that starts to advance the goal." if observation is None
+            else "Here is the observation from the last round. Based on it, emit the next "
+                 "subgraph, or STOP.\n\n" + observation)
+    return {"model": "chain-adapter", "max_tokens": 8192, "temperature": 0.7,
+            "messages": [{"role": "system", "content": "\n".join(system)},
+                         {"role": "user", "content": user}]}
+
+
+def make(tmp_path: Path, replies: list, *, max_rewrites: int = 2, case: str = SCRIPTED,
+         step_budget: int = STEP_BUDGET, clock: Clock | None = None, seconds: float = 1.0,
+         on_call=None) -> tuple[Engine, Replies]:
+    pack = require_pack()
+    clock = clock or Clock(100.0)
+    source = Replies(replies, clock, seconds, on_call)
+    trajectory = Trajectory("t1", pack.cases[case], SEED, "model", source)
+    engine = Engine(pack, {"t1": trajectory}, tmp_path, step_budget=step_budget,
+                    max_rewrites=max_rewrites, monotonic=clock)
+    return engine, source
+
+
+def ask(engine: Engine, body: dict, trajectory: str = "t1") -> dict:
+    text = engine.handle(trajectory, body, json.dumps(body).encode("utf-8"))
+    return json.loads(text)
+
+
+def calls(tmp_path: Path, trajectory: str = "t1") -> list[dict]:
+    return [json.loads(path.read_text("utf-8"))
+            for path in sorted((tmp_path / trajectory).glob("call-*.json"))]
+
+
+def summary(tmp_path: Path, trajectory: str = "t1") -> dict:
+    return json.loads((tmp_path / trajectory / "trajectory.json").read_text("utf-8"))
+
+
+def first_messages(case: str = SCRIPTED, step_budget: int = STEP_BUDGET) -> list:
+    pack = require_pack()
+    return build_chain_prompt(pack.cases[case], step_context(pack.context, []),
+                              chain_state(1, [], step_budget))
+
+
+def pairs(messages: list) -> list[tuple[str, str]]:
+    return [(m.role, m.content) for m in messages]
+
+
+def nbytes(messages: list) -> int:
+    return sum(len(m.content.encode("utf-8")) for m in messages)
+
+
+def spec_lines(candidate, *, case: str = SCRIPTED, step_index: int = 1,
+               step_budget: int = STEP_BUDGET) -> list[str]:
+    """The report lines the spec prescribes for a refused step, built from the
+    validator's own issues: code, path and message; under SCHEMA_INVALID one
+    indented line per pydantic error. Only for short reports (no line cut)."""
+
+    pack = require_pack()
+    result = validate_step(candidate, pack.cases[case], pack.context,
+                           step_index=step_index, step_budget=step_budget)
+    assert not result.valid and len(result.issues) <= 8
+    lines = []
+    for issue in result.issues:
+        lines.append(f"- {issue.code} at {issue.path}: {issue.message}")
+        if issue.code == "SCHEMA_INVALID":
+            assert result.contract_error_count <= 8
+            lines += [f"  - at {e['loc'] or '$'}: {e['msg']} [{e['type']}]"
+                      for e in result.contract_errors]
+    return lines
+
+
+def parse_failure(text: str) -> ModelReply:
+    return failed("CONTENT_PARSE_FAILURE", "content_parse", text)
+
+
+# -- C1, C2: fixed on the first rewrite; three refusals ------------------------
+
+def test_fixed_on_the_first_rewrite(tmp_path: Path) -> None:
+    engine, source = make(tmp_path, [parsed(literal_refused()), parsed(valid_first())])
+    text = engine.handle("t1", request([]), json.dumps(request([])).encode("utf-8"))
+    answer = json.loads(text)  # one JSON object: Lumilake gets a single plan
+    assert answer["next"] == "subgraph"
+    assert [op["id"] for op in answer["ops"]] == ["s1_feb_ohlc"]
+    assert source.calls == 2
+    (call,) = calls(tmp_path)
+    step = call["step"]
+    assert call["state"] == "answered" and call["reply"] == answer
+    assert step["outcome"] == "emitted" and step["rewrite_stop"] is None
+    assert [a["verdict"] for a in step["attempts"]] == ["step_invalid", "accepted"]
+    assert summary(tmp_path)["steps"][0]["attempts"] == 2
+    assert summary(tmp_path)["adapter_stop_reason"] is None
+
+
+def test_three_refusals_stop_at_the_limit(tmp_path: Path) -> None:
+    replies = [parsed(literal_refused()), parsed(schema_refused()),
+               parsed(outputs_refused()), parsed(valid_first())]
+    engine, source = make(tmp_path, replies)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 3
+    step = calls(tmp_path)[0]["step"]
+    # The step's outcome is the last reply's, not the first one's.
+    assert [a["verdict"] for a in step["attempts"]] == [
+        "step_invalid", "step_parse_failure", "step_parse_failure"]
+    assert step["outcome"] == "step_parse_failure"
+    assert step["issue_codes"] == ["OUTPUTS_ON_CONTINUE"]
+    assert step["rewrite_stop"] == "limit"
+    assert summary(tmp_path)["adapter_stop_reason"] == "step_parse_failure"
+    # The trajectory stays stopped; no further model call.
+    assert ask(engine, request([], "rows=1", tag="2")) == {"next": "STOP"}
+    assert source.calls == 3
+
+
+# -- C3: what a rewrite request carries ------------------------------------------
+
+def test_what_a_rewrite_request_carries(tmp_path: Path) -> None:
+    text_a = json.dumps(literal_refused(), indent=2)
+    text_b = json.dumps(schema_refused(), indent=1)
+    replies = [parsed(literal_refused(), text_a), parsed(schema_refused(), text_b),
+               parsed(valid_first())]
+    engine, source = make(tmp_path, replies)
+    ask(engine, request([]))
+    assert source.calls == 3
+    first = pairs(first_messages())
+    (s1, m1, seed1), (s2, m2, seed2), (s3, m3, seed3) = source.asked
+    assert (s1, s2, s3) == (1, 1, 1)
+    assert seed1 == seed2 == seed3 == SEED
+    assert pairs(m1) == first
+    lines_a = spec_lines(literal_refused())
+    lines_b = spec_lines(schema_refused())
+    assert lines_a[0].startswith("- LITERAL_DOMAIN_UNKNOWN at ")
+    assert lines_b[0].startswith("- SCHEMA_INVALID at $: ")
+    assert pairs(m2) == first + [("assistant", text_a),
+                                 ("user", spec_repair_message(lines_a))]
+    # The second rewrite carries only the latest refused reply and its report.
+    assert pairs(m3) == first + [("assistant", text_b),
+                                 ("user", spec_repair_message(lines_b))]
+    later = "\n".join(content for _, content in pairs(m3)[2:])
+    assert text_a not in later and lines_a[0] not in later
+
+
+# -- C4: the three kinds that are rewritten --------------------------------------
+
+def _rewritten_kinds() -> list:
+    not_object = failed("CONTENT_NOT_OBJECT", "content_parse", '["generate", "continue"]')
+    clarify = {"disposition": "clarify"}
+    reject = {"disposition": "reject", "reason": "no", "continuation": "final"}
+    return [
+        ("duplicate key",
+         parse_failure('{"disposition": "generate", "disposition": "clarify"}'),
+         ["- CONTENT_PARSE_FAILURE at $: duplicate JSON key"], "step_parse_failure",
+         "CONTENT_PARSE_FAILURE", STEP_BUDGET),
+        ("malformed",
+         parse_failure('Here is the plan: {"disposition": "generate"}'),
+         ["- CONTENT_PARSE_FAILURE at $: malformed JSON"], "step_parse_failure",
+         "CONTENT_PARSE_FAILURE", STEP_BUDGET),
+        ("not an object", not_object,
+         ["- CONTENT_NOT_OBJECT at $: the reply is JSON but not an object"],
+         "step_parse_failure", "CONTENT_NOT_OBJECT", STEP_BUDGET),
+        ("contract, pydantic", parsed(schema_refused()), spec_lines(schema_refused()),
+         "step_parse_failure", "SCHEMA_INVALID", STEP_BUDGET),
+        ("contract, chain rule", parsed(outputs_refused()), spec_lines(outputs_refused()),
+         "step_parse_failure", "OUTPUTS_ON_CONTINUE", STEP_BUDGET),
+        ("graph validation", parsed(literal_refused()), spec_lines(literal_refused()),
+         "step_invalid", "LITERAL_DOMAIN_UNKNOWN", STEP_BUDGET),
+        ("continue at the last step", parsed(valid_first()),
+         spec_lines(valid_first(), step_budget=1), "step_invalid",
+         "STEP_BUDGET_EXCEEDED", 1),
+        ("clarify breaking the contract", parsed(clarify), spec_lines(clarify),
+         "step_parse_failure", "REASON_MISSING", STEP_BUDGET),
+        ("reject breaking the contract", parsed(reject), spec_lines(reject),
+         "step_parse_failure", "CONTINUATION_ON_DECISION", STEP_BUDGET),
+    ]
+
+
+REWRITTEN_LABELS = [
+    "duplicate key", "malformed", "not an object", "contract, pydantic",
+    "contract, chain rule", "graph validation", "continue at the last step",
+    "clarify breaking the contract", "reject breaking the contract"]
+
+
+@pytest.mark.parametrize("label", REWRITTEN_LABELS)
+def test_the_kinds_that_are_rewritten(tmp_path: Path, label: str) -> None:
+    # Built inside the test: the expected lines need the pack.
+    kinds = {kind[0]: kind[1:] for kind in _rewritten_kinds()}
+    assert list(kinds) == REWRITTEN_LABELS
+    refused, lines, verdict, code, budget = kinds[label]
+    fixed = final_first_step() if budget == 1 else valid_first()
+    engine, source = make(tmp_path, [refused, parsed(fixed)], step_budget=budget)
+    answer = ask(engine, request([]))
+    assert answer["next"] == "subgraph"
+    assert source.calls == 2
+    step = calls(tmp_path)[0]["step"]
+    one, two = step["attempts"]
+    assert one["verdict"] == verdict and one["refusal_code"] == code
+    assert one["report"] == lines
+    assert two["verdict"] == "accepted"
+    assert step["outcome"] == "emitted" and step["rewrite_stop"] is None
+    sent = pairs(source.asked[1][1])
+    assert sent[2] == ("assistant", refused.raw_text)
+    assert sent[3] == ("user", spec_repair_message(lines))
+
+
+def test_the_transport_fields_of_a_parse_failure(tmp_path: Path) -> None:
+    text = '{"disposition": "generate", "disposition": "clarify"}'
+    engine, source = make(tmp_path, [parse_failure(text), parsed(valid_first())])
+    ask(engine, request([]))
+    model = calls(tmp_path)[0]["step"]["attempts"][0]["model"]
+    assert model["error_code"] == "CONTENT_PARSE_FAILURE"
+    assert model["phase"] == "content_parse" and model["raw_text"] == text
+    assert "candidate" not in calls(tmp_path)[0]["step"]["attempts"][0]
+
+
+# -- C5: the cases that are not rewritten ---------------------------------------
+
+NOT_REWRITTEN = {
+    "body parse, no text": (failed("BODY_PARSE_FAILURE", "body_parse"), "step_parse_failure"),
+    "body not an object, no text": (failed("BODY_NOT_OBJECT", "body_parse"),
+                                    "step_parse_failure"),
+    "connection failed": (failed("CONNECTION_FAILED", "connect", prompt_tokens=None,
+                                 completion_tokens=None), "generation_failure"),
+    "connect timeout": (failed("SOCKET_TIMEOUT", "connect", prompt_tokens=None,
+                               completion_tokens=None), "generation_failure"),
+    "deadline in body read": (failed("DEADLINE_EXCEEDED", "body_read", prompt_tokens=None,
+                                     completion_tokens=None), "generation_failure"),
+    "not stopped, with text": (failed("COMPLETION_NOT_STOPPED", "completion",
+                                      '{"disposition": "generate", "nodes": [',
+                                      finish_reason="length"), "generation_failure"),
+    "result invalid, with text": (failed("RESULT_INVALID", "result_validation",
+                                         '{"disposition": "clarify", "reason": "x"}'),
+                                  "generation_failure"),
+    "content not a string": (failed("CONTENT_NOT_STRING", "content_parse"),
+                             "step_parse_failure"),
+    "valid clarify": (parsed({"disposition": "clarify", "reason": "which symbol?"}),
+                      "model_clarify"),
+    "valid reject": (parsed({"disposition": "reject", "reason": "out of policy"}),
+                     "model_reject"),
+}
+
+
+@pytest.mark.parametrize("label", list(NOT_REWRITTEN))
+def test_the_cases_that_are_not_rewritten(tmp_path: Path, label: str) -> None:
+    reply, outcome = NOT_REWRITTEN[label]
+    engine, source = make(tmp_path, [reply, parsed(valid_first())])
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 1
+    step = calls(tmp_path)[0]["step"]
+    assert step["outcome"] == outcome
+    assert summary(tmp_path)["adapter_stop_reason"] == outcome
+    assert step["rewrite_stop"] == "not_rewritable"
+    (attempt,) = step["attempts"]
+    assert attempt["verdict"] == outcome
+    assert attempt["report"] is None
+    assert "refusal_code" not in attempt and "rewrite_request" not in attempt
+
+
+def test_an_accepted_step_the_compiler_refuses_is_not_rewritten(tmp_path: Path) -> None:
+    long_name = continue_step(feb_bars() + [node(
+        "p", "project", ["feb"], columns=["symbol"], rename={"symbol": "s" * 64})], "p")
+    engine, source = make(tmp_path, [parsed(long_name), parsed(valid_first())])
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 1
+    step = calls(tmp_path)[0]["step"]
+    assert step["outcome"] == "compile_refused"
+    assert summary(tmp_path)["adapter_stop_detail"] == "IDENTIFIER_UNSUPPORTED"
+    assert [a["verdict"] for a in step["attempts"]] == ["accepted"]
+    assert step["rewrite_stop"] is None
+
+
+def test_a_first_prompt_over_the_limit_calls_no_model(tmp_path: Path) -> None:
+    engine, source = make(tmp_path, [parsed(valid_first()), parsed(valid_first())])
+    ask(engine, request([]))
+    huge = "rows=1\n" + "".join(f"c{i}: n=1 sum=1 min=1 max=1 avg=1\n" for i in range(400))
+    assert ask(engine, request(["s1_feb_ohlc"], huge)) == {"next": "STOP"}
+    assert source.calls == 1
+    step = calls(tmp_path)[1]["step"]
+    assert step["outcome"] == "prompt_budget_exceeded"
+    assert step["prompt_bytes"] > SPEC_MAX_PROMPT_BYTES
+    assert step["attempts"] == []
+    assert summary(tmp_path)["steps"][1]["attempts"] == 0
+
+
+# -- C6: the limits ---------------------------------------------------------------
+
+def test_an_identical_rewrite_stops_the_loop(tmp_path: Path) -> None:
+    text = json.dumps(literal_refused(), indent=2)
+    replies = [parsed(literal_refused(), text), parsed(literal_refused(), text),
+               parsed(valid_first())]
+    engine, source = make(tmp_path, replies)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 2
+    step = calls(tmp_path)[0]["step"]
+    assert step["rewrite_stop"] == "identical" and step["outcome"] == "step_invalid"
+
+
+def test_a_rewrite_that_differs_by_one_byte_is_not_identical(tmp_path: Path) -> None:
+    text = json.dumps(literal_refused(), indent=2)
+    replies = [parsed(literal_refused(), text), parsed(literal_refused(), text + "\n"),
+               parsed(valid_first())]
+    engine, source = make(tmp_path, replies)
+    assert ask(engine, request([]))["next"] == "subgraph"
+    assert source.calls == 3
+
+
+def _padded_parse_failure(total: int) -> tuple[ModelReply, int]:
+    """A reply that is not strict JSON, sized so that its rewrite request is
+    exactly ``total`` bytes; no token counts, so only the byte limit applies."""
+
+    line = ["- CONTENT_PARSE_FAILURE at $: malformed JSON"]
+    fixed = nbytes(first_messages()) + len(spec_repair_message(line).encode("utf-8"))
+    head = '{"disposition": "generate",'
+    text = head + " " * (total - fixed - len(head))
+    assert nbytes(first_messages()) + len(text) + len(
+        spec_repair_message(line).encode("utf-8")) == total
+    return failed("CONTENT_PARSE_FAILURE", "content_parse", text, prompt_tokens=None,
+                  completion_tokens=None), total
+
+
+def test_a_rewrite_at_30_kib_is_sent(tmp_path: Path) -> None:
+    reply, total = _padded_parse_failure(SPEC_MAX_PROMPT_BYTES)
+    engine, source = make(tmp_path, [reply, parsed(valid_first())])
+    assert ask(engine, request([]))["next"] == "subgraph"
+    assert source.calls == 2
+    assert nbytes(source.asked[1][1]) == total
+    step = calls(tmp_path)[0]["step"]
+    assert step["attempts"][0]["rewrite_request"]["prompt_bytes"] == total
+    assert step["attempts"][1]["prompt_bytes"] == total
+
+
+def test_a_rewrite_above_30_kib_is_not_sent(tmp_path: Path) -> None:
+    reply, total = _padded_parse_failure(SPEC_MAX_PROMPT_BYTES + 1)
+    engine, source = make(tmp_path, [reply, parsed(valid_first())])
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 1
+    step = calls(tmp_path)[0]["step"]
+    assert step["rewrite_stop"] == "prompt_bytes"
+    assert step["outcome"] == "step_parse_failure"
+    assert step["attempts"][0]["rewrite_request"]["prompt_bytes"] == total
+
+
+def _estimate(prompt_tokens: int, completion_tokens: int, lines: list[str]) -> int:
+    return prompt_tokens + completion_tokens + math.ceil(
+        len(spec_repair_message(lines).encode("utf-8")) / 3)
+
+
+def test_a_rewrite_at_the_token_estimate_limit_is_sent(tmp_path: Path) -> None:
+    lines = spec_lines(literal_refused())
+    completion = SPEC_MAX_PROMPT_TOKENS - _estimate(4400, 0, lines)
+    replies = [parsed(literal_refused(), prompt_tokens=4400, completion_tokens=completion),
+               parsed(valid_first())]
+    engine, source = make(tmp_path, replies)
+    assert ask(engine, request([]))["next"] == "subgraph"
+    assert source.calls == 2
+    request_size = calls(tmp_path)[0]["step"]["attempts"][0]["rewrite_request"]
+    assert request_size["prompt_tokens_estimate"] == SPEC_MAX_PROMPT_TOKENS
+
+
+def test_a_rewrite_above_the_token_estimate_is_not_sent(tmp_path: Path) -> None:
+    lines = spec_lines(literal_refused())
+    completion = SPEC_MAX_PROMPT_TOKENS + 1 - _estimate(4400, 0, lines)
+    replies = [parsed(literal_refused(), prompt_tokens=4400, completion_tokens=completion),
+               parsed(valid_first())]
+    engine, source = make(tmp_path, replies)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 1
+    step = calls(tmp_path)[0]["step"]
+    assert step["rewrite_stop"] == "prompt_tokens" and step["outcome"] == "step_invalid"
+    assert step["attempts"][0]["rewrite_request"]["prompt_tokens_estimate"] == \
+        SPEC_MAX_PROMPT_TOKENS + 1
+
+
+def test_the_estimate_uses_the_first_request_s_prompt_tokens(tmp_path: Path) -> None:
+    # The second rewrite is estimated from the step's first request as vLLM
+    # counted it, not from the rewrite request just answered.
+    lines_b = spec_lines(schema_refused())
+    completion = SPEC_MAX_PROMPT_TOKENS + 1 - _estimate(4000, 0, lines_b)
+    replies = [parsed(literal_refused(), prompt_tokens=4000, completion_tokens=100),
+               parsed(schema_refused(), prompt_tokens=4200, completion_tokens=completion),
+               parsed(valid_first())]
+    engine, source = make(tmp_path, replies)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 2
+    step = calls(tmp_path)[0]["step"]
+    assert step["rewrite_stop"] == "prompt_tokens"
+    assert step["attempts"][1]["rewrite_request"]["prompt_tokens_estimate"] == \
+        SPEC_MAX_PROMPT_TOKENS + 1
+
+
+@pytest.mark.parametrize("counts", [(None, 100_000), (100_000, None), (None, None)])
+def test_missing_token_counts_leave_only_the_byte_limit(tmp_path: Path, counts) -> None:
+    prompt_tokens, completion_tokens = counts
+    replies = [parsed(literal_refused(), prompt_tokens=prompt_tokens,
+                      completion_tokens=completion_tokens), parsed(valid_first())]
+    engine, source = make(tmp_path, replies)
+    assert ask(engine, request([]))["next"] == "subgraph"
+    assert source.calls == 2
+    request_size = calls(tmp_path)[0]["step"]["attempts"][0]["rewrite_request"]
+    assert request_size["prompt_tokens_estimate"] is None
+
+
+def test_a_rewrite_starts_before_the_time_limit(tmp_path: Path) -> None:
+    # The engine is made long before the planner call; the limit counts from
+    # the receipt of the call.
+    clock = Clock(0.0)
+    engine, source = make(tmp_path, [parsed(literal_refused()), parsed(valid_first())],
+                          clock=clock, seconds=539.0)
+    clock.now = 10_000.0
+    assert ask(engine, request([]))["next"] == "subgraph"
+    assert source.calls == 2
+
+
+def test_no_rewrite_starts_after_the_time_limit(tmp_path: Path) -> None:
+    clock = Clock(0.0)
+    engine, source = make(tmp_path, [parsed(literal_refused()), parsed(valid_first())],
+                          clock=clock, seconds=541.0)
+    clock.now = 10_000.0
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 1
+    step = calls(tmp_path)[0]["step"]
+    assert step["rewrite_stop"] == "time" and step["outcome"] == "step_invalid"
+
+
+def test_the_time_limit_counts_the_whole_planner_call(tmp_path: Path) -> None:
+    replies = [parsed(literal_refused()), parsed(schema_refused()), parsed(valid_first())]
+    engine, source = make(tmp_path, replies, seconds=300.0)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 2  # 300 s in: rewrite; 600 s in: no further rewrite
+    step = calls(tmp_path)[0]["step"]
+    assert step["rewrite_stop"] == "time" and step["outcome"] == "step_parse_failure"
+
+
+def test_the_time_limit_restarts_with_each_planner_call(tmp_path: Path) -> None:
+    replies = [parsed(literal_refused()), parsed(valid_first()),
+               parsed(schema_refused()), parsed(final_second())]
+    engine, source = make(tmp_path, replies, seconds=400.0)
+    assert ask(engine, request([]))["next"] == "subgraph"
+    second = ask(engine, request(["s1_feb_ohlc"], OBSERVATION_1))
+    assert second["next"] == "subgraph"
+    assert source.calls == 4
+
+
+def final_second() -> dict:
+    return copy.deepcopy(scripted_steps()[1])
+
+
+def test_max_rewrites_zero_never_rewrites(tmp_path: Path) -> None:
+    engine, source = make(tmp_path, [parsed(literal_refused()), parsed(valid_first())],
+                          max_rewrites=0)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 1
+    step = calls(tmp_path)[0]["step"]
+    assert step["outcome"] == "step_invalid" and len(step["attempts"]) == 1
+
+
+def test_max_rewrites_one_rewrites_once(tmp_path: Path) -> None:
+    replies = [parsed(literal_refused()), parsed(schema_refused()), parsed(valid_first())]
+    engine, source = make(tmp_path, replies, max_rewrites=1)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 2
+    assert calls(tmp_path)[0]["step"]["rewrite_stop"] == "limit"
+
+
+@pytest.mark.parametrize("value", [-1, 3])
+def test_max_rewrites_outside_zero_to_two_is_refused(tmp_path: Path, value: int) -> None:
+    pack = require_pack()
+    trajectory = Trajectory("t1", pack.cases[SCRIPTED], SEED, "model",
+                            Replies([], Clock()))
+    with pytest.raises(ValueError):
+        Engine(pack, {"t1": trajectory}, tmp_path, max_rewrites=value)
+    with pytest.raises(SystemExit) as caught:
+        main(["--pack-dir", str(tmp_path), "--trajectories", str(tmp_path / "t.json"),
+              "--record-dir", str(tmp_path / "r"), "--token-file", str(tmp_path / "k"),
+              "--port-file", str(tmp_path / "p"), "--max-rewrites", str(value)])
+    assert caught.value.code == 2
+    assert not (tmp_path / "r").exists()
+
+
+# -- C7: records ----------------------------------------------------------------
+
+def test_the_records_of_a_step_with_three_attempts(tmp_path: Path) -> None:
+    bad_text = '{"disposition": "generate",'
+    replies = [failed("CONTENT_PARSE_FAILURE", "content_parse", bad_text,
+                      prompt_tokens=4400, completion_tokens=12),
+               parsed(literal_refused(), prompt_tokens=5000, completion_tokens=800),
+               parsed(valid_first(), prompt_tokens=5900, completion_tokens=750)]
+    engine, source = make(tmp_path, replies)
+    ask(engine, request([]))
+    (call,) = calls(tmp_path)
+    step = call["step"]
+    first = first_messages()
+    # The step's prompt keys are the first request's.
+    assert step["prompt"] == [{"role": r, "content": c} for r, c in pairs(first)]
+    assert step["prompt_sha256"] == messages_sha256(first)
+    assert step["prompt_bytes"] == nbytes(first)
+    attempts = step["attempts"]
+    assert [a["attempt"] for a in attempts] == [1, 2, 3]
+    # The reply keys are the last attempt's.
+    for key in ("model", "candidate", "kind", "issue_codes", "validation"):
+        assert step[key] == attempts[2][key], key
+    assert step["candidate"] == valid_first() and step["issue_codes"] == []
+
+    lines_1 = ["- CONTENT_PARSE_FAILURE at $: malformed JSON"]
+    lines_2 = spec_lines(literal_refused())
+    for index, attempt in enumerate(attempts):
+        sent = source.asked[index][1]
+        assert STAMP_RE.match(attempt["requested_at"]), attempt["requested_at"]
+        assert attempt["prompt_sha256"] == messages_sha256(sent)
+        assert attempt["prompt_bytes"] == nbytes(sent)
+        assert attempt["added_messages"] == [
+            {"role": m.role, "content": m.content} for m in sent[2:]]
+        assert set(attempt["model"]) == MODEL_KEYS
+        assert attempt["model"]["raw_text"] == replies[index].raw_text
+        assert attempt["model"]["prompt_tokens"] == replies[index].prompt_tokens
+        assert attempt["model"]["completion_tokens"] == replies[index].completion_tokens
+        assert attempt["model"]["latency_ms"] == replies[index].latency_ms
+
+    one, two, three = attempts
+    assert one["added_messages"] == []
+    assert two["added_messages"] == [
+        {"role": "assistant", "content": bad_text},
+        {"role": "user", "content": spec_repair_message(lines_1)}]
+    assert three["added_messages"] == [
+        {"role": "assistant", "content": replies[1].raw_text},
+        {"role": "user", "content": spec_repair_message(lines_2)}]
+
+    assert one["verdict"] == "step_parse_failure"
+    assert one["refusal_code"] == "CONTENT_PARSE_FAILURE" and one["report"] == lines_1
+    for key in ("candidate", "kind", "issue_codes", "validation"):
+        assert key not in one
+    assert one["rewrite_request"]["prompt_bytes"] == nbytes(source.asked[1][1])
+    assert one["rewrite_request"]["prompt_tokens_estimate"] == _estimate(4400, 12, lines_1)
+
+    assert two["verdict"] == "step_invalid"
+    assert two["refusal_code"] == "LITERAL_DOMAIN_UNKNOWN" and two["report"] == lines_2
+    assert two["candidate"] == literal_refused() and two["kind"] == "continue"
+    assert two["issue_codes"][0] == "LITERAL_DOMAIN_UNKNOWN"
+    assert [line.split(" ")[1] for line in lines_2] == two["issue_codes"]
+    assert set(two["validation"]) == VALIDATION_KEYS
+    assert two["validation"]["valid"] is False and two["validation"]["layer"] == "validation"
+    assert two["validation"]["contract_errors"] == []
+    assert two["validation"]["contract_error_count"] == 0
+    assert two["rewrite_request"]["prompt_bytes"] == nbytes(source.asked[2][1])
+    # Estimated from the first request's prompt tokens, not the second's.
+    assert two["rewrite_request"]["prompt_tokens_estimate"] == _estimate(4400, 800, lines_2)
+
+    assert three["verdict"] == "accepted" and three["report"] is None
+    assert "refusal_code" not in three and "rewrite_request" not in three
+    assert set(three["validation"]) == VALIDATION_KEYS and three["validation"]["valid"]
+
+    assert step["outcome"] == "emitted" and step["rewrite_stop"] is None
+    trajectory = summary(tmp_path)
+    assert trajectory["max_rewrites"] == 2
+    assert trajectory["rewrite_start_limit_seconds"] == SPEC_START_LIMIT
+    assert isinstance(trajectory["repair_version"], str) and trajectory["repair_version"]
+    assert trajectory["steps"][0]["attempts"] == 3
+    assert trajectory["steps"][0]["rewrite_stop"] is None
+
+
+def test_a_schema_failure_records_its_contract_errors(tmp_path: Path) -> None:
+    engine, _source = make(tmp_path, [parsed(schema_refused()), parsed(valid_first())])
+    ask(engine, request([]))
+    one = calls(tmp_path)[0]["step"]["attempts"][0]
+    assert one["validation"]["contract_errors"] == [
+        {"loc": "surprise", "type": "extra_forbidden", "msg": "Extra inputs are not permitted"}]
+    assert one["validation"]["contract_error_count"] == 1
+
+
+def test_each_model_call_finds_the_earlier_attempts_on_disk(tmp_path: Path) -> None:
+    seen: list[dict] = []
+
+    def snapshot(number: int) -> None:
+        seen.append(json.loads((tmp_path / "t1" / "call-001.json").read_text("utf-8")))
+
+    replies = [parsed(literal_refused()), parsed(schema_refused()), parsed(valid_first())]
+    engine, _source = make(tmp_path, replies, on_call=snapshot)
+    ask(engine, request([]))
+    assert len(seen) == 3
+    for number, call in enumerate(seen, start=1):
+        attempts = call["step"]["attempts"]
+        assert call["state"] == "reply_requested"
+        assert len(attempts) == number
+        assert "model" not in attempts[-1]
+        assert all("model" in a and "verdict" in a for a in attempts[:-1])
+
+
+def test_an_interrupted_rewrite_leaves_the_earlier_attempts_on_disk(tmp_path: Path) -> None:
+    replies = [parsed(literal_refused()), SystemExit(0)]  # what SIGTERM does
+    engine, source = make(tmp_path, replies)
+    with pytest.raises(SystemExit):
+        ask(engine, request([]))
+    assert source.calls == 2
+    (call,) = calls(tmp_path)
+    assert call["state"] == "reply_requested" and "reply" not in call
+    one, two = call["step"]["attempts"]
+    assert one["verdict"] == "step_invalid" and one["model"]["raw_text"] == \
+        replies[0].raw_text
+    assert one["report"] == spec_lines(literal_refused())
+    assert "rewrite_request" in one and "validation" in one
+    assert two["attempt"] == 2 and "model" not in two and "verdict" not in two
+    assert two["added_messages"][0] == {"role": "assistant", "content": replies[0].raw_text}
+    trajectory = summary(tmp_path)
+    assert trajectory["steps"][0]["attempts"] == 2
+    assert trajectory["adapter_stop_reason"] is None
+
+
+# -- C8: with max_rewrites 0, today's records plus added keys only ----------------
+
+OLD_CALL_KEYS = {"adapter_stop_detail", "adapter_stop_reason", "available_nodes", "call",
+                 "case_id", "observation", "received_at", "reply", "request",
+                 "request_sha256", "seed", "state", "step", "trajectory_id"}
+OLD_EMITTED_STEP_KEYS = {"candidate", "compiled", "execution", "issue_codes", "kind",
+                         "model", "observed", "observed_rows", "op_ids", "outcome", "prompt",
+                         "prompt_bytes", "prompt_sha256", "step_index", "validation"}
+OLD_VALIDATION_KEYS = {"issues", "layer", "valid"}
+OLD_TRAJECTORY_KEYS = {"adapter_stop_detail", "adapter_stop_reason", "case_id",
+                       "compiler_version", "mode", "planner_calls", "prompt_version", "seed",
+                       "step_budget", "steps", "trajectory_id"}
+OLD_TRAJECTORY_STEP_KEYS = {"issue_codes", "kind", "observed", "observed_rows", "op_ids",
+                            "outcome", "step_index"}
+ADDED_STEP_KEYS = {"attempts", "rewrite_stop"}
+ADDED_VALIDATION_KEYS = {"contract_errors", "contract_error_count"}
+ADDED_TRAJECTORY_KEYS = {"max_rewrites", "rewrite_start_limit_seconds", "repair_version"}
+
+
+def _scripted_bodies() -> list[dict]:
+    return [request([]), request(["s1_feb_ohlc"], OBSERVATION_1),
+            request(["s1_feb_ohlc", "s2_r1", "s2_r2"], "rows=4\npreview=[]", tag="3")]
+
+
+def _run_scripted(directory: Path, bodies: list[dict], trajectory_id: str) -> None:
+    pack = require_pack()
+    trajectory = Trajectory(trajectory_id, pack.cases[SCRIPTED], 0, "scripted",
+                            ScriptedReplies(scripted_steps()))
+    engine = Engine(pack, {trajectory_id: trajectory}, directory)
+    for body in bodies:
+        engine.handle(trajectory_id, body, json.dumps(body).encode("utf-8"))
+
+
+def test_with_no_rewrite_a_scripted_trajectory_only_gains_keys(tmp_path: Path) -> None:
+    _run_scripted(tmp_path, _scripted_bodies(), "scripted")
+    records = calls(tmp_path, "scripted")
+    assert len(records) == 3
+    for call in records:
+        assert set(call) == OLD_CALL_KEYS
+    for call in records[:2]:
+        step = call["step"]
+        assert set(step) == OLD_EMITTED_STEP_KEYS | ADDED_STEP_KEYS
+        assert set(step["validation"]) == OLD_VALIDATION_KEYS | ADDED_VALIDATION_KEYS
+        assert step["validation"]["contract_errors"] == []
+        assert step["validation"]["contract_error_count"] == 0
+        assert step["rewrite_stop"] is None
+        (attempt,) = step["attempts"]
+        assert attempt["verdict"] == "accepted" and attempt["added_messages"] == []
+        assert attempt["model"] == step["model"] and attempt["candidate"] == step["candidate"]
+        assert attempt["prompt_sha256"] == step["prompt_sha256"]
+    assert records[2]["step"] is None
+    trajectory = summary(tmp_path, "scripted")
+    assert set(trajectory) == OLD_TRAJECTORY_KEYS | ADDED_TRAJECTORY_KEYS
+    assert trajectory["max_rewrites"] == 0
+    for entry in trajectory["steps"]:
+        assert set(entry) == OLD_TRAJECTORY_STEP_KEYS | ADDED_STEP_KEYS
+        assert entry["attempts"] == 1 and entry["rewrite_stop"] is None
+
+
+# -- C11: the flags of the run script ---------------------------------------------
+
+def _joined(text: str) -> str:
+    return text.replace("\\\n", " ")
+
+
+def _script_flags() -> tuple[list[str], list[str], list[str], dict[str, str]]:
+    """The adapter flags chain-run.sh passes: the fixed ones of start_adapter,
+    the model phase's and the scripted phase's; and the script's variables."""
+
+    script = (STACK / "chain-run.sh").read_text("utf-8")
+    variables = dict(re.findall(r"^([a-z_]+)=([0-9]+)$", script, re.M))
+    body = re.search(r"^start_adapter\(\) \{\n(.*?)^\}", script, re.M | re.S).group(1)
+    command = re.search(r"-m analytics_agent\.chain\.adapter(.*?)\"\$@\"",
+                        _joined(body), re.S).group(1)
+    fixed = shlex.split(command)
+    model = re.search(r'start_adapter "\$chain_dir/plan-model\.json"(.*?); then',
+                      _joined(script), re.S).group(1)
+    scripted = re.search(r'start_adapter "\$chain_dir/plan-scripted\.json"(.*?); then',
+                         _joined(script), re.S).group(1)
+    return fixed, shlex.split(model), shlex.split(scripted), variables
+
+
+def _resolved(tokens: list[str], variables: dict[str, str]) -> list[str]:
+    out = []
+    for token in tokens:
+        if token == "$rewrite_start_limit_seconds":
+            out.append(variables["rewrite_start_limit_seconds"])
+        elif token.startswith("$"):
+            out.append("/placeholder/" + token.strip("$").replace("/", "_"))
+        else:
+            out.append(token)
+    return out
+
+
+def test_the_run_script_s_flags_are_accepted() -> None:
+    fixed, model, scripted, variables = _script_flags()
+    flags = [t for t in fixed + model if t.startswith("--")]
+    assert "--pack-dir" in flags and "--port-file" in flags
+    assert "--max-rewrites" in flags and "--rewrite-start-limit" in flags
+    assert "--local-http-config" in flags and "--serving-manifest" in flags
+    # The start limit is the script's variable, beside the 300 s of one call.
+    assert model[model.index("--rewrite-start-limit") + 1] == "$rewrite_start_limit_seconds"
+    assert variables["rewrite_start_limit_seconds"] == "540"
+    assert variables["call_deadline_seconds"] == "300"
+    args = build_parser().parse_args(_resolved(fixed + model, variables))
+    assert args.max_rewrites == 2
+    assert args.rewrite_start_limit == 540.0
+    # The scripted phase passes no rewrite flag and runs with the defaults.
+    assert scripted == []
+    plain = build_parser().parse_args(_resolved(fixed + scripted, variables))
+    assert plain.max_rewrites == 0 and plain.rewrite_start_limit == 540.0
+
+
+def test_the_start_limit_and_one_call_end_below_the_planner_timeout() -> None:
+    _fixed, _model, _scripted, variables = _script_flags()
+    yaml_text = (STACK / "chain-trajectory.yaml").read_text("utf-8")
+    api = re.search(r"^  api:\n((?:    .*\n)+)", yaml_text, re.M).group(1)
+    timeout = float(re.search(r"^    timeout_sec: ([0-9.]+)$", api, re.M).group(1))
+    assert timeout == 900.0
+    assert (float(variables["rewrite_start_limit_seconds"])
+            + float(variables["call_deadline_seconds"])) < timeout

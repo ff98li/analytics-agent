@@ -99,6 +99,11 @@ class StepValidation:
     projection: dict[str, Any] | None = None
     schemas: dict[str, list[DerivedColumn]] | None = None
     materialized: Materialized | None = None
+    # Where a reply breaks the step contract: one entry per pydantic error with
+    # its loc joined by dots, its type and its message. pydantic's copy of the
+    # input is not kept.
+    contract_errors: list[dict[str, str]] = field(default_factory=list)
+    contract_error_count: int = 0
 
     def issue_codes(self) -> list[str]:
         return [entry.code for entry in self.issues]
@@ -239,14 +244,24 @@ def validate_step(
     try:
         step = ChainStep.model_validate(candidate)
     except ValidationError as exc:
-        kinds = sorted({str(error["type"]) for error in exc.errors()})
+        errors = exc.errors()
+        kinds = sorted({str(error["type"]) for error in errors})
         return StepValidation(
             False, None, "contract",
             [_issue(
                 "SCHEMA_INVALID", "$",
-                f"step failed contract validation: {len(exc.errors())} errors; "
+                f"step failed contract validation: {len(errors)} errors; "
                 f"types: {', '.join(kinds[:8])}",
             )],
+            contract_errors=[
+                {
+                    "loc": ".".join(str(part) for part in error["loc"]),
+                    "type": str(error["type"]),
+                    "msg": str(error["msg"]),
+                }
+                for error in errors
+            ],
+            contract_error_count=len(errors),
         )
     kind = step.continuation if step.disposition == "generate" else step.disposition
     issues = _contract_issues(step)
