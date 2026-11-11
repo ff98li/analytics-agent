@@ -93,10 +93,12 @@ class Evidence:
                                      **call["model"]}
                 if "attempts" in call:
                     # The chain3 layout: the step's reply keys repeat the last attempt.
+                    # An entry that is not an object is written as it is.
                     attempts = [{"attempt": n, "prompt_sha256": "p%d" % n, **entry}
+                                if isinstance(entry, dict) else entry
                                 for n, entry in enumerate(call["attempts"], start=1)]
                     for entry in attempts:
-                        if "model" in entry:
+                        if isinstance(entry, dict) and "model" in entry:
                             entry["model"] = {
                                 "mode": "scripted" if mode == "scripted" else "local_http",
                                 "ok": True, "phase": None, "error_code": None,
@@ -106,9 +108,9 @@ class Evidence:
                     step["attempts"] = attempts
                     step["prompt_sha256"] = "p1"
                     step["rewrite_stop"] = call.get("rewrite_stop")
-                    if attempts and "model" in attempts[-1]:
+                    if attempts and isinstance(attempts[-1], dict) and "model" in attempts[-1]:
                         step["model"] = attempts[-1]["model"]
-                    if attempts:
+                    if attempts and isinstance(attempts[-1], dict):
                         step["issue_codes"] = attempts[-1].get("issue_codes", [])
                     step.update(call.get("step_keys", {}))
                 record["step"] = step
@@ -148,17 +150,33 @@ class Evidence:
                 "ok": True, "data": {"result": {"outputs": {"round": {
                     "plan": replies, "results": results}}}}})
 
-    def summarize(self, log_file: bool = True) -> tuple[dict[str, Any], str]:
+    def finish(self, log_file: bool = True) -> None:
         self.write("run-plan.json", {"trajectories": self.plan})
         self.write("run-state.json", self.state)
         if log_file:
             log = self.root / "vllm" / "vllm.log"
             log.parent.mkdir(parents=True, exist_ok=True)
             log.write_text("\n".join(self.lines) + "\n", "utf-8")
+
+    def summarize(self, log_file: bool = True) -> tuple[dict[str, Any], str]:
+        self.finish(log_file)
         out = self.root / "summary.json"
         done = subprocess.run([sys.executable, str(SCRIPT), str(self.root), "--json", str(out)],
                               capture_output=True, text=True, check=True)
         return json.loads(out.read_text("utf-8")), done.stdout
+
+    def change(self, relative: str, edit: Any) -> None:
+        """Rewrite one written record through ``edit``, after ``trajectory``."""
+        path = self.root / relative
+        payload = json.loads(path.read_text("utf-8"))
+        edit(payload)
+        path.write_text(json.dumps(payload), "utf-8")
+
+
+def check_run(root: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+    """The run chain-run.sh makes; its exit status decides the job's."""
+    return subprocess.run([sys.executable, str(SCRIPT), str(root), "--check-scripted", *extra],
+                          capture_output=True, text=True)
 
 
 def failed(step: int, at: str, text: str, **model: Any) -> dict[str, Any]:
@@ -751,3 +769,187 @@ def test_a_record_without_attempts_is_one_attempt(tmp_path: Path) -> None:
     assert ("model trajectories that reach final with at most 0 / 1 / 2 rewrites: "
             "1 / n/a / n/a of 8 (max_rewrites 0)") in lines
     assert lines[-1] == "trajectories that did not run: none"
+
+
+# -- after the review of chain3 ---------------------------------------------
+
+def test_an_attempt_that_is_not_a_record_keeps_its_place(tmp_path: Path) -> None:
+    evidence = Evidence(tmp_path)
+    evidence.trajectory("scripted", [
+        stepped(1, "10:00:00", "emitted", [None, tried("10:00:00", "accepted", FIRST)],
+                kind="continue", ops=("s1_x",)),
+        accepted_after(0, 2, 1, "s2_r1"), {"at": "10:02:00"}],
+        "final", mode="scripted", max_rewrites=0)
+    summary, text = evidence.summarize()
+    view = summary["trajectories"][0]
+    assert len(view["steps"][0]["attempts"]) == 2
+    assert view["problems"] == ["step 1: attempt 1 is not a record",
+                                "step 1 has 2 attempts, more than 1",
+                                "scripted step 1 has 2 attempts, not one"], text
+    done = check_run(tmp_path)
+    assert done.returncode == 1 and "Traceback" not in done.stderr
+    assert ("criterion 8 the three records agree: FAIL (step 1: attempt 1 is not a record; "
+            in done.stdout)
+    assert "CHAIN_SCRIPTED_FAILED" in done.stdout
+
+
+def test_an_attempt_count_unlike_trajectory_json_is_reported(tmp_path: Path) -> None:
+    evidence = Evidence(tmp_path)
+    evidence.trajectory("t", [accepted_after(1, 1, 0, "s1_r1"), {"at": "10:01:00"}], "final",
+                        max_rewrites=2)
+    lines_for(evidence, "10:00:00", "10:00:05")
+
+    def one_attempt(summary: dict[str, Any]) -> None:
+        summary["steps"][0]["attempts"] = 1
+
+    evidence.change("adapter/t/trajectory.json", one_attempt)
+    summary, text = evidence.summarize()
+    assert summary["trajectories"][0]["problems"] == [
+        "step 1 has 2 attempts, trajectory.json says 1"], text
+
+    # A call still under way may be one attempt ahead of trajectory.json: the
+    # adapter writes the two files one after the other.
+    def under_way(call: dict[str, Any]) -> None:
+        call["state"] = "reply_requested"
+
+    evidence.change("adapter/t/call-001.json", under_way)
+    summary, text = evidence.summarize()
+    assert not any("trajectory.json says" in problem
+                   for problem in summary["trajectories"][0]["problems"]), text
+
+
+def test_records_of_the_wrong_type_do_not_stop_the_summary(tmp_path: Path) -> None:
+    # A model record that is not an object reads as absent.
+    odd = Evidence(tmp_path / "model")
+    one_call(odd, "a", "10:00:00")
+
+    def listed_model(record: dict[str, Any]) -> None:
+        record["step"]["model"] = ["not", "an", "object"]
+
+    odd.change("adapter/a/call-001.json", listed_model)
+    summary, _text = odd.summarize()
+    assert summary["trajectories"][0]["steps"][0]["mode"] is None
+
+    # A run plan or run state that is not an object reads as empty.
+    for name in ("run-plan.json", "run-state.json"):
+        evidence = Evidence(tmp_path / name)
+        one_call(evidence, "a", "10:00:00")
+        evidence.request_line("10:00:00")
+        evidence.finish()
+        evidence.write(name, ["not", "an", "object"])
+        done = check_run(evidence.root, "a")
+        assert "Traceback" not in done.stderr and done.returncode == 1, done.stderr
+        if name == "run-plan.json":
+            assert "FAIL: no trajectory 'a' in the run plan" in done.stdout
+        else:
+            assert "criterion 8 the three records agree: PASS (ok)" in done.stdout
+
+    # The first relation stored but unreadable: criterion 5 fails, no traceback.
+    scripted = Evidence(tmp_path / "rows")
+    scripted.trajectory("scripted", [
+        emitted(1, "10:00:00", FIRST, "s1_x"), emitted(2, "10:00:01", READS, "s2_r1", "final"),
+        {"at": "10:00:02"}], "final", mode="scripted")
+
+    def compiled(sql: str, op: str, observation: str | None) -> Any:
+        def edit(record: dict[str, Any]) -> None:
+            record["step"]["compiled"] = [{"op_id": op, "sql": sql}]
+            if observation is not None:
+                record["observation"] = observation
+        return edit
+
+    scripted.change("adapter/scripted/call-001.json",
+                    compiled("WITH a AS (SELECT 1),\nSELECT * FROM a", "s1_x", None))
+    scripted.change("adapter/scripted/call-002.json",
+                    compiled("WITH a AS (SELECT 1),\nSELECT * FROM a", "s2_r1", "rows=1 x"))
+
+    def unreadable(result: dict[str, Any]) -> None:
+        leaves = result["data"]["result"]["outputs"]["round_1"]
+        for name in leaves:
+            leaves[name] = [json.dumps({"table": {"df": "not a frame"}})]
+
+    scripted.change("trajectories/scripted/child-1-result.json", unreadable)
+    scripted.finish()
+    done = check_run(scripted.root)
+    assert "Traceback" not in done.stderr and done.returncode == 1, done.stderr
+    assert ("criterion 5 round 2 recomputes the step-1 relation; request 2 carries round 1's "
+            "observation: FAIL (step-1 CTEs in a round-2 statement: True;") in done.stdout
+
+
+def test_a_step_without_an_accepted_attempt_counts_under_no_limit(tmp_path: Path) -> None:
+    evidence = Evidence(tmp_path)
+    # Final, but the emitted step's only attempt carries no accepted verdict.
+    evidence.trajectory("unverdicted", [
+        stepped(1, "10:00:00", "emitted", [{"requested_at": DAY + "10:00:00" + ZONE,
+                                            "model": {"raw_text": FIRST}}],
+                kind="final", ops=("s1_r1",)),
+        {"at": "10:00:30"}], "final", max_rewrites=2)
+    evidence.request_line("10:00:00")
+    # Final, with an emitted step that has no attempt at all.
+    evidence.trajectory("empty", [stepped(1, "10:01:00", "emitted", [], kind="final",
+                                          ops=("s1_r1",)), {"at": "10:01:30"}],
+                        "final", max_rewrites=2)
+    summary, text = evidence.summarize()
+    views = {view["trajectory_id"]: view for view in summary["trajectories"]}
+    assert views["unverdicted"]["problems"] == ["step 1 ended emitted, its last attempt None"]
+    assert views["empty"]["problems"] == ["step 1 has no attempt but ended emitted"]
+    assert views["unverdicted"]["rewrites_needed"] is None
+    assert views["empty"]["rewrites_needed"] is None
+    assert summary["rewrites"]["final_within"] == [0, 0, 0]
+    assert "0 / 0 / 0 of 2 (max_rewrites 2)" in text
+
+    # A record before chain3: the one attempt of an emitted step was accepted.
+    summary, text = base(tmp_path / "old").summarize()
+    needed = {view["trajectory_id"]: view["rewrites_needed"] for view in summary["trajectories"]}
+    assert needed["reads"] == 0 and needed["refs"] is None and needed["wrap"] is None
+    assert summary["rewrites"]["final_within"] == [1, None, None]
+
+
+def test_a_deadline_call_leaves_the_next_calls_line_to_it(tmp_path: Path) -> None:
+    for sent in (False, True):
+        evidence = Evidence(tmp_path / str(sent))
+        # Its recorded 300 s reach past the next call's start.
+        one_call(evidence, "a", "10:00:00", raw_text=None, ok=False, phase="body_read",
+                 error_code="DEADLINE_EXCEEDED", latency_ms=300000)
+        if sent:
+            evidence.request_line("10:00:01")
+        one_call(evidence, "b", "10:05:00")
+        evidence.request_line("10:05:00")
+        summary, _text = evidence.summarize()
+        requests = {view["trajectory_id"]: view["vllm_requests"]
+                    for view in summary["trajectories"]}
+        assert requests == {"a": {"calls": 1, "paired": 1 if sent else 0},
+                            "b": {"calls": 1, "paired": 1}}
+        assert all(view["problems"] == [] for view in summary["trajectories"])
+        assert summary["vllm_pairing"]["unpaired_lines"] == []
+        assert summary["vllm_pairing"]["calls_missing_a_line"] == 0
+
+
+def test_an_attempt_ends_as_its_own_outcome(tmp_path: Path) -> None:
+    evidence = Evidence(tmp_path)
+    # The compiler refused the accepted reply; the attempt says so itself.
+    evidence.trajectory("compiled", [stepped(1, "10:00:00", "compile_refused", [
+        dict(tried("10:00:00", "step_invalid", "A", "REF_MISSING"), outcome="step_invalid"),
+        dict(tried("10:00:05", "accepted", FIRST), outcome="compile_refused")],
+        kind="continue")], "compile_refused", max_rewrites=2)
+    lines_for(evidence, "10:00:00", "10:00:05")
+    # An attempt whose own outcome is not the step's.
+    evidence.trajectory("unlike", [stepped(1, "10:01:00", "compile_refused", [
+        dict(tried("10:01:00", "accepted", FIRST), outcome="emitted")], kind="continue")],
+        "compile_refused", max_rewrites=2)
+    lines_for(evidence, "10:01:00")
+    summary, text = evidence.summarize()
+    problems = {view["trajectory_id"]: view["problems"] for view in summary["trajectories"]}
+    assert problems == {"compiled": [],
+                        "unlike": ["step 1 ended compile_refused, its last attempt emitted"]}
+    # An attempt whose own outcome does not follow from its verdict.
+    evidence = Evidence(tmp_path / "second")
+    evidence.trajectory("odd", [stepped(1, "10:02:00", "emitted", [
+        dict(tried("10:02:00", "step_invalid", "A", "REF_MISSING"), outcome="emitted")],
+        kind="continue")], "final", max_rewrites=2)
+    lines_for(evidence, "10:02:00")
+    odd, _text = evidence.summarize()
+    assert ("step 1: attempt 1 ended emitted after the verdict step_invalid"
+            in odd["trajectories"][0]["problems"])
+    assert "  compiled step 1 attempt 1: step_invalid [REF_MISSING]\n" in text
+    assert "  compiled step 1 attempt 2: compile_refused  fate other (compile_refused)" in text
+    assert "  unlike step 1 attempt 1: emitted\n" in text

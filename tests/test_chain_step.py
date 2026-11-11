@@ -311,6 +311,46 @@ def test_a_contract_failure_carries_each_error_without_the_input() -> None:
     assert SENTINEL not in json.dumps(result.contract_errors)
 
 
+def _wrong_expression_kind(tag: str, other: str) -> dict:
+    """A derive whose expression has an unknown kind; ``other`` sits in a
+    sibling field of the same expression."""
+
+    derive = node("d", "derive", ["feb"], columns=[{
+        "name": "x", "declared_type": "number", "expr": {"kind": tag, "name": other}}])
+    return continue_step(feb_bars() + [derive], "d")
+
+
+def _wrong_params_op(tag: str, other: str) -> dict:
+    """A derive node whose params name an unknown op; ``other`` sits in a
+    sibling field of the same params."""
+
+    derive = node("d", "derive", ["feb"])
+    derive["params"] = {"op": tag, "columns": other}
+    return continue_step(feb_bars() + [derive], "d")
+
+
+@pytest.mark.parametrize("build", [_wrong_expression_kind, _wrong_params_op])
+def test_a_wrong_tag_is_the_one_reply_value_a_message_quotes(build) -> None:
+    # pydantic's copy of the input is dropped, but its own message for an
+    # unknown discriminator names that tag (F-002, F-010). This pins exactly
+    # that: the tag, and nothing else of the reply.
+    pack = require_pack()
+    case = operator_case(pack)
+    messages = []
+    for tag, other in (("tag-one-4b1e", SENTINEL), ("tag-two-9c2d", SENTINEL + "-b")):
+        result = validate_step(build(tag, other), case, pack.context, step_index=1)
+        assert not result.valid and result.layer == "contract"
+        (entry,) = result.contract_errors
+        assert set(entry) == {"loc", "type", "msg"}
+        assert entry["type"] == "union_tag_invalid"
+        assert f"'{tag}'" in entry["msg"]
+        assert SENTINEL not in json.dumps(result.contract_errors)
+        assert SENTINEL not in result.issues[0].message
+        messages.append(entry["msg"].replace(tag, "<tag>"))
+    # Apart from the tag the message does not depend on the reply.
+    assert messages[0] == messages[1]
+
+
 def test_the_position_is_the_dotted_pydantic_loc() -> None:
     pack = require_pack()
     case = pack.cases["dev-v02-f3-income-news-lite"]

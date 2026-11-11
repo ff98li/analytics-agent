@@ -30,6 +30,10 @@ A step is answered by one or more attempts, one model call each: the first
 reply and up to two rewrites (chain3). They are read from step.attempts; a
 record written before chain3 has no such list, and its step is one attempt
 described by the step's own keys, started when the planner call was received.
+An entry of the list that is not an object still counts as an attempt and is
+reported, and so is a list whose length differs from the step's count in
+trajectory.json. What an attempt ended as is its own outcome where the record
+has one, else its verdict, or for the last attempt the step's outcome.
 
 Model calls (attempts) and vLLM request lines are paired one to one, in
 order: the adapter serves one planner call at a time and makes its attempts
@@ -44,7 +48,8 @@ late line still belongs to this call as long as the next call cannot have
 written it). A line in the next call's own window is left to that call. A
 call whose reply or failure phase shows that vLLM took the request must have
 its line; a call that was never sent must have none; an interrupted call, and
-a call that ended on the whole-call deadline, may have one. A line without a
+a call that ended on the whole-call deadline, may have one, and takes a line
+only when it comes before the next call was started. A line without a
 call is reported for the run, and so is a missing request log when model
 calls were recorded.
 
@@ -76,8 +81,10 @@ After everything above (and after the scripted check's verdict) come the
 rewrite table and counts of RELEASE-SPEC-chain3, over the model trajectories
 that ran: one line per attempt; how many trajectories reach final with at
 most 0, 1 and 2 rewrites, cut from this run's own records (a trajectory
-reaches final under limit L when it did here and no step needed more than L
-rewrites; a limit above the run's own max_rewrites is n/a); and the fate of
+reaches final under limit L when it did here and every step has an accepted
+attempt among its first L+1; a step without one counts under no limit, and an
+attempt derived from a record before chain3 is accepted when its step was
+emitted; a limit above the run's own max_rewrites is n/a); and the fate of
 every rewrite, the first that fits of
     identical       its reply text equals the text of the attempt before it
     passed          it was accepted and the step was emitted
@@ -348,23 +355,37 @@ def step_attempts(call, step, max_rewrites, scripted):
     """(attempt entries, problems) of one step; problems only for recorded attempts."""
     in_flight = call.get("state") == "reply_requested"
     problems = []
+    # The attempt records that may carry their own outcome (written since the
+    # review of chain3); a step derived from a record before chain3 has none.
+    entries = [{}]
     if "attempts" not in step:
         # Before chain3: the step is its one attempt, started on receipt.
         attempt, text, _model = attempt_view(step, 1, in_flight, call.get("received_at"), True)
         attempts, texts = [attempt], [text]
     else:
+        index = step.get("step_index")
         recorded = step.get("attempts")
-        recorded = [entry for entry in recorded if isinstance(entry, dict)] \
-            if isinstance(recorded, list) else []
-        attempts, texts, models = [], [], []
+        recorded = recorded if isinstance(recorded, list) else []
+        attempts, texts, models, entries = [], [], [], []
         for number, entry in enumerate(recorded, start=1):
+            if not isinstance(entry, dict):
+                # Kept, so that the count stays the record's own.
+                problems.append("step %s: attempt %s is not a record" % (index, number))
+                entry = {}
             attempt, text, model = attempt_view(
                 entry, number, in_flight, entry.get("requested_at"), False)
             attempts.append(attempt)
             texts.append(text)
             models.append(entry.get("model"))
+            entries.append(entry)
+            if "outcome" in entry:
+                # What an attempt ended as must follow from the validator's word.
+                verdict, ended = entry.get("verdict"), entry["outcome"]
+                if not (ended in ("emitted", "compile_refused") if verdict == "accepted"
+                        else ended == verdict):
+                    problems.append("step %s: attempt %s ended %s after the verdict %s"
+                                    % (index, number, ended, verdict))
         # Criterion 8 of chain3: 0 to 3 attempts, the outcome follows the last.
-        index = step.get("step_index")
         outcome = step.get("outcome")
         allowed = min(MAX_ATTEMPTS, max_rewrites + 1)
         if len(attempts) > allowed:
@@ -375,19 +396,27 @@ def step_attempts(call, step, max_rewrites, scripted):
         if scripted and len(attempts) != 1:
             problems.append("scripted step %s has %s attempts, not one" % (index, len(attempts)))
         if attempts:
-            last = attempts[-1]["verdict"]
-            follows = (outcome in ("emitted", "compile_refused") if last == "accepted"
-                       else outcome == last)
+            if "outcome" in entries[-1]:
+                last = entries[-1]["outcome"]
+                follows = outcome == last
+            else:
+                last = attempts[-1]["verdict"]
+                follows = (outcome in ("emitted", "compile_refused") if last == "accepted"
+                           else outcome == last)
             if not follows and not in_flight:
                 problems.append("step %s ended %s, its last attempt %s" % (index, outcome, last))
             if step.get("model") != models[-1]:
                 problems.append("step %s: its model record is not its last attempt's" % (index,))
-            if recorded[0].get("prompt_sha256") != step.get("prompt_sha256"):
+            # A first entry that is not a record is reported above already.
+            if isinstance(recorded[0], dict) \
+                    and recorded[0].get("prompt_sha256") != step.get("prompt_sha256"):
                 problems.append("step %s: the first attempt's prompt is not the step's" % (index,))
     outcome = step.get("outcome")
     for position, attempt in enumerate(attempts):
         last = position == len(attempts) - 1
-        if last:
+        if "outcome" in entries[position]:
+            attempt["ends_as"] = entries[position]["outcome"]
+        elif last:
             attempt["ends_as"] = outcome if outcome is not None else (
                 "in_flight" if attempt["mode"] == "in_flight" else None)
         else:
@@ -406,14 +435,18 @@ def step_attempts(call, step, max_rewrites, scripted):
 
 
 def rewrites_needed(steps):
-    """The most rewrites any step needed for the reply it went on with."""
+    """The most rewrites any step needed for its first accepted reply; None
+    when a step has no accepted attempt, so that no limit is derivable."""
     needed = 0
     for step in steps:
-        attempts = step["attempts"]
-        accepted = [position for position, attempt in enumerate(attempts)
-                    if attempt["verdict"] == "accepted"]
-        used = accepted[0] if accepted else len(attempts) - 1
-        needed = max(needed, used)
+        # A record before chain3 has no verdict; its one attempt was accepted
+        # when the step was emitted.
+        accepted = [position for position, attempt in enumerate(step["attempts"])
+                    if (step["outcome"] == "emitted" if attempt["derived_from_step"]
+                        else attempt["verdict"] == "accepted")]
+        if not accepted:
+            return None
+        needed = max(needed, accepted[0])
     return needed
 
 
@@ -457,7 +490,15 @@ def trajectory_view(root, spec, runner):
         attempts, found = step_attempts(call, step, max_rewrites or 0,
                                         spec.get("mode") == "scripted")
         record_problems.extend(found)
-        model = step.get("model") or {}
+        # trajectory.json counts each step's attempts from chain3 on.
+        listed = (observed.get(step.get("step_index")) or {}).get("attempts")
+        # Only for an answered call: while one is under way the two files are
+        # written one after the other and may differ by the attempt just begun.
+        if "attempts" in step and isinstance(listed, int) and not isinstance(listed, bool) \
+                and call.get("state") == "answered" and listed != len(attempts):
+            record_problems.append("step %s has %s attempts, trajectory.json says %s"
+                                   % (step.get("step_index"), len(attempts), listed))
+        model = step.get("model") if isinstance(step.get("model"), dict) else {}
         if not model and call.get("state") == "reply_requested":
             model = {"mode": "in_flight"}
         raw_text = model.get("raw_text")
@@ -746,7 +787,8 @@ def check_scripted(root, view, reference_dir):
     rows_1 = [count for op, count in view["rows"].items() if op in (step_1.get("op_ids") or [])]
     add("5 round 2 recomputes the step-1 relation; request 2 carries round 1's observation",
         carried and observation.startswith("rows=") and call_1.get("observation") is None
-        and bool(rows_1) and ("rows=%d" % rows_1[0]) in observation,
+        and bool(rows_1) and rows_1[0] is not None  # an unreadable relation has no count
+        and ("rows=%d" % rows_1[0]) in observation,
         "step-1 CTEs in a round-2 statement: %s; request 2 observation starts %r"
         % (carried, observation[:60]))
     add("8 the three records agree", not view["problems"], "; ".join(view["problems"]) or "ok")
@@ -848,7 +890,10 @@ def pair_vllm_requests(views, stamps):
                 within_call = attempt["latency_ms"] is not None and moment <= (
                     start + datetime.timedelta(milliseconds=attempt["latency_ms"]) + PAIR_SLACK)
                 before_next = not following or moment < following[0] - PAIR_SLACK
-                if within_call or before_next:
+                # A call that may have no line (interrupted, or ended on the
+                # deadline) can last past the next call's start; its own
+                # window would then take that call's line.
+                if before_next or (within_call and need == "sure"):
                     attempt["vllm_request_at"] = stamps[position]
                     if attempt is step["attempts"][0]:
                         step["vllm_request_at"] = stamps[position]
@@ -913,6 +958,7 @@ def rewrite_summary(views):
             final_within.append(None)  # not in this run's records
         else:
             final_within.append(sum(1 for view in ran if view["outcome"] == "final"
+                                    and view["rewrites_needed"] is not None
                                     and view["rewrites_needed"] <= limit))
     fates = dict((fate, 0) for fate in FATES)
     other = {}
@@ -1002,9 +1048,12 @@ def main():
     parser.add_argument("--json", help="write the full summary here")
     args = parser.parse_args()
 
-    plan = load(os.path.join(args.root, "run-plan.json")) or {}
+    # A record that is not an object reads as an empty one.
+    plan = load(os.path.join(args.root, "run-plan.json"))
+    plan = plan if isinstance(plan, dict) else {}
     specs = plan.get("trajectories") or []
-    runner = load(os.path.join(args.root, "run-state.json")) or {}
+    runner = load(os.path.join(args.root, "run-state.json"))
+    runner = runner if isinstance(runner, dict) else {}
     views = [trajectory_view(args.root, spec, runner) for spec in specs]
 
     extra = {}

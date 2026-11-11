@@ -234,6 +234,13 @@ def parse_failure(text: str) -> ModelReply:
     return failed("CONTENT_PARSE_FAILURE", "content_parse", text)
 
 
+def assert_step_ends_as_its_last_attempt(step: dict) -> None:
+    # Spec item 3 and criterion 8: each reply records what it ended as, and
+    # the step's outcome is the last call's.
+    assert all("outcome" in a for a in step["attempts"])
+    assert step["outcome"] == step["attempts"][-1]["outcome"]
+
+
 # -- C1, C2: fixed on the first rewrite; three refusals ------------------------
 
 def test_fixed_on_the_first_rewrite(tmp_path: Path) -> None:
@@ -248,6 +255,8 @@ def test_fixed_on_the_first_rewrite(tmp_path: Path) -> None:
     assert call["state"] == "answered" and call["reply"] == answer
     assert step["outcome"] == "emitted" and step["rewrite_stop"] is None
     assert [a["verdict"] for a in step["attempts"]] == ["step_invalid", "accepted"]
+    assert [a["outcome"] for a in step["attempts"]] == ["step_invalid", "emitted"]
+    assert_step_ends_as_its_last_attempt(step)
     assert summary(tmp_path)["steps"][0]["attempts"] == 2
     assert summary(tmp_path)["adapter_stop_reason"] is None
 
@@ -263,6 +272,11 @@ def test_three_refusals_stop_at_the_limit(tmp_path: Path) -> None:
     assert [a["verdict"] for a in step["attempts"]] == [
         "step_invalid", "step_parse_failure", "step_parse_failure"]
     assert step["outcome"] == "step_parse_failure"
+    # A refused reply that was asked again ended as its verdict; the last one
+    # ended as the step.
+    assert [a["outcome"] for a in step["attempts"]] == [
+        "step_invalid", "step_parse_failure", "step_parse_failure"]
+    assert_step_ends_as_its_last_attempt(step)
     assert step["issue_codes"] == ["OUTPUTS_ON_CONTINUE"]
     assert step["rewrite_stop"] == "limit"
     assert summary(tmp_path)["adapter_stop_reason"] == "step_parse_failure"
@@ -281,6 +295,7 @@ def test_what_a_rewrite_request_carries(tmp_path: Path) -> None:
     engine, source = make(tmp_path, replies)
     ask(engine, request([]))
     assert source.calls == 3
+    assert_step_ends_as_its_last_attempt(calls(tmp_path)[0]["step"])
     first = pairs(first_messages())
     (s1, m1, seed1), (s2, m2, seed2), (s3, m3, seed3) = source.asked
     assert (s1, s2, s3) == (1, 1, 1)
@@ -317,6 +332,9 @@ def _rewritten_kinds() -> list:
         ("not an object", not_object,
          ["- CONTENT_NOT_OBJECT at $: the reply is JSON but not an object"],
          "step_parse_failure", "CONTENT_NOT_OBJECT", STEP_BUDGET),
+        ("a number, not an object", failed("CONTENT_NOT_OBJECT", "content_parse", "42"),
+         ["- CONTENT_NOT_OBJECT at $: the reply is JSON but not an object"],
+         "step_parse_failure", "CONTENT_NOT_OBJECT", STEP_BUDGET),
         ("contract, pydantic", parsed(schema_refused()), spec_lines(schema_refused()),
          "step_parse_failure", "SCHEMA_INVALID", STEP_BUDGET),
         ("contract, chain rule", parsed(outputs_refused()), spec_lines(outputs_refused()),
@@ -334,7 +352,8 @@ def _rewritten_kinds() -> list:
 
 
 REWRITTEN_LABELS = [
-    "duplicate key", "malformed", "not an object", "contract, pydantic",
+    "duplicate key", "malformed", "not an object", "a number, not an object",
+    "contract, pydantic",
     "contract, chain rule", "graph validation", "continue at the last step",
     "clarify breaking the contract", "reject breaking the contract"]
 
@@ -356,6 +375,8 @@ def test_the_kinds_that_are_rewritten(tmp_path: Path, label: str) -> None:
     assert one["report"] == lines
     assert two["verdict"] == "accepted"
     assert step["outcome"] == "emitted" and step["rewrite_stop"] is None
+    assert one["outcome"] == verdict and two["outcome"] == "emitted"
+    assert_step_ends_as_its_last_attempt(step)
     sent = pairs(source.asked[1][1])
     assert sent[2] == ("assistant", refused.raw_text)
     assert sent[3] == ("user", spec_repair_message(lines))
@@ -391,6 +412,20 @@ NOT_REWRITTEN = {
                                   "generation_failure"),
     "content not a string": (failed("CONTENT_NOT_STRING", "content_parse"),
                              "step_parse_failure"),
+    # The transport also reports a deadline that fires while it parses as a
+    # parse failure; a text that is in fact a strict JSON object was not
+    # refused for its content and is not sent back (F-001).
+    "parse failure, text is a JSON object": (
+        failed("CONTENT_PARSE_FAILURE", "content_parse",
+               json.dumps({"disposition": "clarify", "reason": "which symbol?"})),
+        "step_parse_failure"),
+    "not an object, text is a JSON object": (
+        failed("CONTENT_NOT_OBJECT", "content_parse",
+               json.dumps({"disposition": "clarify", "reason": "which symbol?"})),
+        "step_parse_failure"),
+    "not an object, text does not parse": (
+        failed("CONTENT_NOT_OBJECT", "content_parse", '{"disposition": "generate",'),
+        "step_parse_failure"),
     "valid clarify": (parsed({"disposition": "clarify", "reason": "which symbol?"}),
                       "model_clarify"),
     "valid reject": (parsed({"disposition": "reject", "reason": "out of policy"}),
@@ -407,24 +442,50 @@ def test_the_cases_that_are_not_rewritten(tmp_path: Path, label: str) -> None:
     step = calls(tmp_path)[0]["step"]
     assert step["outcome"] == outcome
     assert summary(tmp_path)["adapter_stop_reason"] == outcome
+    if reply.error_code is not None:
+        # Ends as today: the transport's code is the stop detail.
+        assert summary(tmp_path)["adapter_stop_detail"] == reply.error_code
     assert step["rewrite_stop"] == "not_rewritable"
     (attempt,) = step["attempts"]
-    assert attempt["verdict"] == outcome
+    assert attempt["verdict"] == outcome and attempt["outcome"] == outcome
+    assert_step_ends_as_its_last_attempt(step)
     assert attempt["report"] is None
     assert "refusal_code" not in attempt and "rewrite_request" not in attempt
 
 
-def test_an_accepted_step_the_compiler_refuses_is_not_rewritten(tmp_path: Path) -> None:
-    long_name = continue_step(feb_bars() + [node(
+def _compiler_refused() -> dict:
+    """A step the validator accepts and the compiler refuses: a 64-character name."""
+
+    return continue_step(feb_bars() + [node(
         "p", "project", ["feb"], columns=["symbol"], rename={"symbol": "s" * 64})], "p")
-    engine, source = make(tmp_path, [parsed(long_name), parsed(valid_first())])
+
+
+def test_an_accepted_step_the_compiler_refuses_is_not_rewritten(tmp_path: Path) -> None:
+    engine, source = make(tmp_path, [parsed(_compiler_refused()), parsed(valid_first())])
     assert ask(engine, request([])) == {"next": "STOP"}
     assert source.calls == 1
     step = calls(tmp_path)[0]["step"]
     assert step["outcome"] == "compile_refused"
     assert summary(tmp_path)["adapter_stop_detail"] == "IDENTIFIER_UNSUPPORTED"
-    assert [a["verdict"] for a in step["attempts"]] == ["accepted"]
+    # The validator's word stays "accepted"; what the reply ended as is the
+    # compiler's refusal (spec item 3: each reply records its own outcome).
+    (attempt,) = step["attempts"]
+    assert attempt["verdict"] == "accepted"
+    assert attempt["outcome"] == "compile_refused"
+    assert_step_ends_as_its_last_attempt(step)
     assert step["rewrite_stop"] is None
+
+
+def test_a_rewrite_the_compiler_refuses_ends_the_step(tmp_path: Path) -> None:
+    replies = [parsed(literal_refused()), parsed(_compiler_refused()), parsed(valid_first())]
+    engine, source = make(tmp_path, replies)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 2
+    step = calls(tmp_path)[0]["step"]
+    assert [a["verdict"] for a in step["attempts"]] == ["step_invalid", "accepted"]
+    assert [a["outcome"] for a in step["attempts"]] == ["step_invalid", "compile_refused"]
+    assert step["outcome"] == "compile_refused"
+    assert_step_ends_as_its_last_attempt(step)
 
 
 def test_a_first_prompt_over_the_limit_calls_no_model(tmp_path: Path) -> None:
@@ -440,6 +501,51 @@ def test_a_first_prompt_over_the_limit_calls_no_model(tmp_path: Path) -> None:
     assert summary(tmp_path)["steps"][1]["attempts"] == 0
 
 
+def test_rows_above_the_cap_stop_without_asking_again(tmp_path: Path) -> None:
+    # Known only after Lumilake ran the step: the adapter had already handed
+    # it over, so nothing is rewritten (spec item 1), with rewrites enabled.
+    replies = [parsed(literal_refused()), parsed(valid_first()), parsed(final_second())]
+    engine, source = make(tmp_path, replies)
+    assert ask(engine, request([]))["next"] == "subgraph"
+    assert source.calls == 2
+    emitted = engine.trajectories["t1"].steps[0]
+    attempts = copy.deepcopy(emitted["attempts"])
+    assert [a["outcome"] for a in attempts] == ["step_invalid", "emitted"]
+    observation = "rows=1001\npreview=[]"
+    assert ask(engine, request(["s1_feb_ohlc"], observation)) == {"next": "STOP"}
+    assert source.calls == 2  # the spare reply is never asked for
+    assert emitted["attempts"] == attempts
+    assert emitted["outcome"] == "emitted" and emitted["observed_rows"] == 1001
+    assert calls(tmp_path)[1]["step"] is None
+    trajectory = summary(tmp_path)
+    assert trajectory["adapter_stop_reason"] == "row_cap_exceeded"
+    assert len(trajectory["steps"]) == 1 and trajectory["steps"][0]["attempts"] == 2
+
+
+def test_the_call_after_an_executed_step_asks_only_for_the_next_step(
+        tmp_path: Path) -> None:
+    refused_text = json.dumps(literal_refused(), indent=2)
+    replies = [parsed(literal_refused(), refused_text), parsed(valid_first()),
+               parsed(final_second()), parsed(final_second())]
+    engine, source = make(tmp_path, replies)
+    assert ask(engine, request([]))["next"] == "subgraph"
+    emitted = copy.deepcopy(engine.trajectories["t1"].steps[0]["attempts"])
+    assert ask(engine, request(["s1_feb_ohlc"], OBSERVATION_1))["next"] == "subgraph"
+    assert source.calls == 3
+    step_index, messages, seed = source.asked[2]
+    assert step_index == 2 and seed == SEED
+    # The step's own first request: two messages, nothing of step 1's replies.
+    assert [m.role for m in messages] == ["system", "user"]
+    assert all(refused_text not in m.content for m in messages)
+    assert all("Your reply above was refused" not in m.content for m in messages)
+    second = calls(tmp_path)[1]["step"]
+    assert second["step_index"] == 2
+    assert second["prompt"] == [{"role": r, "content": c} for r, c in pairs(messages)]
+    (attempt,) = second["attempts"]
+    assert attempt["added_messages"] == [] and attempt["outcome"] == "emitted"
+    assert engine.trajectories["t1"].steps[0]["attempts"] == emitted
+
+
 # -- C6: the limits ---------------------------------------------------------------
 
 def test_an_identical_rewrite_stops_the_loop(tmp_path: Path) -> None:
@@ -451,6 +557,8 @@ def test_an_identical_rewrite_stops_the_loop(tmp_path: Path) -> None:
     assert source.calls == 2
     step = calls(tmp_path)[0]["step"]
     assert step["rewrite_stop"] == "identical" and step["outcome"] == "step_invalid"
+    assert [a["outcome"] for a in step["attempts"]] == ["step_invalid", "step_invalid"]
+    assert_step_ends_as_its_last_attempt(step)
 
 
 def test_a_rewrite_that_differs_by_one_byte_is_not_identical(tmp_path: Path) -> None:
@@ -460,6 +568,7 @@ def test_a_rewrite_that_differs_by_one_byte_is_not_identical(tmp_path: Path) -> 
     engine, source = make(tmp_path, replies)
     assert ask(engine, request([]))["next"] == "subgraph"
     assert source.calls == 3
+    assert_step_ends_as_its_last_attempt(calls(tmp_path)[0]["step"])
 
 
 def _padded_parse_failure(total: int) -> tuple[ModelReply, int]:
@@ -485,6 +594,7 @@ def test_a_rewrite_at_30_kib_is_sent(tmp_path: Path) -> None:
     step = calls(tmp_path)[0]["step"]
     assert step["attempts"][0]["rewrite_request"]["prompt_bytes"] == total
     assert step["attempts"][1]["prompt_bytes"] == total
+    assert_step_ends_as_its_last_attempt(step)
 
 
 def test_a_rewrite_above_30_kib_is_not_sent(tmp_path: Path) -> None:
@@ -544,6 +654,8 @@ def test_the_estimate_uses_the_first_request_s_prompt_tokens(tmp_path: Path) -> 
     assert step["rewrite_stop"] == "prompt_tokens"
     assert step["attempts"][1]["rewrite_request"]["prompt_tokens_estimate"] == \
         SPEC_MAX_PROMPT_TOKENS + 1
+    assert [a["outcome"] for a in step["attempts"]] == ["step_invalid", "step_parse_failure"]
+    assert_step_ends_as_its_last_attempt(step)
 
 
 @pytest.mark.parametrize("counts", [(None, 100_000), (100_000, None), (None, None)])
@@ -587,6 +699,7 @@ def test_the_time_limit_counts_the_whole_planner_call(tmp_path: Path) -> None:
     assert source.calls == 2  # 300 s in: rewrite; 600 s in: no further rewrite
     step = calls(tmp_path)[0]["step"]
     assert step["rewrite_stop"] == "time" and step["outcome"] == "step_parse_failure"
+    assert_step_ends_as_its_last_attempt(step)
 
 
 def test_the_time_limit_restarts_with_each_planner_call(tmp_path: Path) -> None:
@@ -618,6 +731,7 @@ def test_max_rewrites_one_rewrites_once(tmp_path: Path) -> None:
     assert ask(engine, request([])) == {"next": "STOP"}
     assert source.calls == 2
     assert calls(tmp_path)[0]["step"]["rewrite_stop"] == "limit"
+    assert_step_ends_as_its_last_attempt(calls(tmp_path)[0]["step"])
 
 
 @pytest.mark.parametrize("value", [-1, 3])
@@ -708,6 +822,9 @@ def test_the_records_of_a_step_with_three_attempts(tmp_path: Path) -> None:
     assert set(three["validation"]) == VALIDATION_KEYS and three["validation"]["valid"]
 
     assert step["outcome"] == "emitted" and step["rewrite_stop"] is None
+    assert [a["outcome"] for a in attempts] == [
+        "step_parse_failure", "step_invalid", "emitted"]
+    assert_step_ends_as_its_last_attempt(step)
     trajectory = summary(tmp_path)
     assert trajectory["max_rewrites"] == 2
     assert trajectory["rewrite_start_limit_seconds"] == SPEC_START_LIMIT
@@ -741,6 +858,9 @@ def test_each_model_call_finds_the_earlier_attempts_on_disk(tmp_path: Path) -> N
         assert len(attempts) == number
         assert "model" not in attempts[-1]
         assert all("model" in a and "verdict" in a for a in attempts[:-1])
+        # An earlier attempt was asked again, so its outcome is its verdict.
+        assert all(a["outcome"] == a["verdict"] for a in attempts[:-1])
+        assert "outcome" not in attempts[-1]
 
 
 def test_an_interrupted_rewrite_leaves_the_earlier_attempts_on_disk(tmp_path: Path) -> None:
@@ -756,7 +876,9 @@ def test_an_interrupted_rewrite_leaves_the_earlier_attempts_on_disk(tmp_path: Pa
         replies[0].raw_text
     assert one["report"] == spec_lines(literal_refused())
     assert "rewrite_request" in one and "validation" in one
+    assert one["outcome"] == "step_invalid"
     assert two["attempt"] == 2 and "model" not in two and "verdict" not in two
+    assert "outcome" not in two  # the call was never answered
     assert two["added_messages"][0] == {"role": "assistant", "content": replies[0].raw_text}
     trajectory = summary(tmp_path)
     assert trajectory["steps"][0]["attempts"] == 2
@@ -811,6 +933,7 @@ def test_with_no_rewrite_a_scripted_trajectory_only_gains_keys(tmp_path: Path) -
         assert step["rewrite_stop"] is None
         (attempt,) = step["attempts"]
         assert attempt["verdict"] == "accepted" and attempt["added_messages"] == []
+        assert attempt["outcome"] == step["outcome"] == "emitted"
         assert attempt["model"] == step["model"] and attempt["candidate"] == step["candidate"]
         assert attempt["prompt_sha256"] == step["prompt_sha256"]
     assert records[2]["step"] is None

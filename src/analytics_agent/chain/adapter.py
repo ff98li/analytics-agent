@@ -273,17 +273,25 @@ def _message_bytes(messages: list[InferenceMessage]) -> int:
     return sum(len(m.content.encode("utf-8")) for m in messages)
 
 
-def _strict_parse_reason(text: str) -> str | None:
-    """The strict parser's own reason for refusing ``text``; it quotes nothing.
+def _parse_refusal_line(error_code: str, text: str) -> str | None:
+    """The repair line for a reply the transport could not read as a JSON
+    object, or None when the recorded text does not bear the failure out.
 
-    The transport keeps the error code only, so the reply is parsed once more
-    here to learn the reason. The reply itself is never changed.
+    The transport keeps the error code only, so the text is parsed once more
+    here: for the strict parser's own reason (it quotes nothing), and because
+    the transport also reports a deadline that fires while it parses as a
+    parse failure. A text that parses after all was not refused for its
+    content and is not sent back. The reply itself is never changed.
     """
 
     try:
-        loads_strict(text)
+        value = loads_strict(text)
     except CanonicalizationError as exc:
-        return exc.reason
+        if error_code == "CONTENT_PARSE_FAILURE":
+            return repair_parse_line(error_code, exc.reason)
+        return None
+    if error_code == "CONTENT_NOT_OBJECT" and not isinstance(value, dict):
+        return repair_parse_line(error_code)
     return None
 
 
@@ -456,6 +464,9 @@ class Engine:
 
         def refuse(reason: str, detail: str | None = None) -> dict[str, Any]:
             record["outcome"] = reason
+            if record.get("attempts"):
+                # What the last attempt ended as is what the step ended as.
+                record["attempts"][-1]["outcome"] = reason
             return self._stop(trajectory, reason, detail)
 
         context = step_context(self.pack.context, trajectory.materialized)
@@ -492,6 +503,9 @@ class Engine:
             call["state"] = "reply_requested"
             self._write_call(trajectory, call)
             self._write(trajectory, "trajectory.json", self._summary(trajectory))
+            # Stamped again after the two writes: the summary pairs this moment
+            # with the model server's request log.
+            attempt["requested_at"] = self._clock(STAMP_FORMAT)
             reply = trajectory.source.reply(step_index, messages, trajectory.seed)
             record["model"] = attempt["model"] = reply.record()
 
@@ -503,9 +517,10 @@ class Engine:
                            else "generation_failure")
                 detail = reply.error_code
                 if reply.raw_text and reply.error_code in REWRITABLE_PARSE_CODES:
-                    report = [repair_parse_line(
-                        reply.error_code, _strict_parse_reason(reply.raw_text))]
-                    attempt["refusal_code"] = reply.error_code
+                    line = _parse_refusal_line(reply.error_code, reply.raw_text)
+                    if line is not None:
+                        report = [line]
+                        attempt["refusal_code"] = reply.error_code
             else:
                 record["candidate"] = attempt["candidate"] = reply.content
                 validation = validate_step(
@@ -571,6 +586,7 @@ class Engine:
             if stop is not None or rewrite is None:
                 record["rewrite_stop"] = stop
                 return refuse(verdict, detail)
+            attempt["outcome"] = verdict  # refused, and asked again
             replaced_text = reply.raw_text
             added = rewrite[2:]
             messages = rewrite
@@ -624,6 +640,7 @@ class Engine:
         record["compiled"] = compiled
         record["op_ids"] = [op_id for op_id, _ in roots]
         record["outcome"] = "emitted"
+        record["attempts"][-1]["outcome"] = "emitted"
         trajectory.op_ids.extend(record["op_ids"])
         if validation.kind == "continue":
             relation = validation.materialized
