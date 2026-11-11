@@ -7,6 +7,7 @@ small evidence directory written by hand in the layout chain-run.sh leaves.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -14,6 +15,13 @@ from pathlib import Path
 from typing import Any
 
 SCRIPT = Path(__file__).resolve().parents[1] / "deploy" / "soc" / "stack" / "chain-summary.py"
+
+
+def script_module() -> Any:
+    spec = importlib.util.spec_from_file_location("chain_summary_script", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 DAY = "2026-11-11T"
 ZONE = "+0800"
 FRAME = json.dumps({"a": {"0": 1}})
@@ -113,12 +121,13 @@ class Evidence:
                 "ok": True, "data": {"result": {"outputs": {"round": {
                     "plan": replies, "results": results}}}}})
 
-    def summarize(self) -> tuple[dict[str, Any], str]:
+    def summarize(self, log_file: bool = True) -> tuple[dict[str, Any], str]:
         self.write("run-plan.json", {"trajectories": self.plan})
         self.write("run-state.json", self.state)
-        log = self.root / "vllm" / "vllm.log"
-        log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_text("\n".join(self.lines) + "\n", "utf-8")
+        if log_file:
+            log = self.root / "vllm" / "vllm.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("\n".join(self.lines) + "\n", "utf-8")
         out = self.root / "summary.json"
         done = subprocess.run([sys.executable, str(SCRIPT), str(self.root), "--json", str(out)],
                               capture_output=True, text=True, check=True)
@@ -182,7 +191,7 @@ def base(root: Path, *, skip_line: str | None = None, extra_line: str | None = N
                                          phase="content_parse", latency_ms=100)],
                         "step_parse_failure")
     sent("10:01:30")
-    evidence.trajectory("noplan", [failed(1, "10:01:30", '{"nodes": []}', latency_ms=100)],
+    evidence.trajectory("noplan", [failed(1, "10:01:30", '{"answer": "none"}', latency_ms=100)],
                         "step_parse_failure")
     sent("10:01:30")
     # Refused before anything was sent: no reply text and no request line.
@@ -224,7 +233,7 @@ def test_every_sent_call_pairs_with_one_request_line(tmp_path: Path) -> None:
     summary, text = base(tmp_path).summarize()
     assert summary["vllm_pairing"] == {
         "request_lines": 10, "paired": 10, "unpaired_lines": [], "model_calls": 10,
-        "calls_missing_a_line": 0}
+        "calls_missing_a_line": 0, "log_present": True}
     assert all(view["problems"] == [] for view in summary["trajectories"]), text
     requests = {view["trajectory_id"]: view.get("vllm_requests")
                 for view in summary["trajectories"]}
@@ -253,7 +262,7 @@ def test_a_missing_or_an_extra_request_line_is_reported(tmp_path: Path) -> None:
     summary, text = base(tmp_path / "extra", extra_line="10:00:45").summarize()
     assert summary["vllm_pairing"] == {
         "request_lines": 11, "paired": 10, "unpaired_lines": ["11-11 10:00:45"],
-        "model_calls": 10, "calls_missing_a_line": 0}
+        "model_calls": 10, "calls_missing_a_line": 0, "log_present": True}
     assert all(view["problems"] == [] for view in summary["trajectories"])
     assert "MISMATCH (lines without a call: 11-11 10:00:45; calls without a line: 0)" in text
 
@@ -273,3 +282,119 @@ def test_an_interrupted_call_may_or_may_not_have_a_line(tmp_path: Path) -> None:
         assert summary["vllm_pairing"]["unpaired_lines"] == []
         assert summary["counts"]["model_calls"] == 12
         assert summary["counts"]["model_replies"] == 10
+
+
+def test_a_missing_request_log_is_reported_when_model_calls_exist(tmp_path: Path) -> None:
+    summary, text = base(tmp_path).summarize(log_file=False)
+    pairing = summary["vllm_pairing"]
+    assert pairing["log_present"] is False and pairing["request_lines"] == 0
+    assert pairing["model_calls"] == 10 and pairing["calls_missing_a_line"] == 10
+    lacking = {view["trajectory_id"]: len(view["problems"]) for view in summary["trajectories"]}
+    assert lacking == {"scripted": 0, "wrap": 1, "dupkey": 1, "reads": 2, "refs": 2,
+                       "wrapscan": 2, "prose": 1, "noplan": 1, "unsent": 0}
+    assert "0 / 0  (no vllm.log)  MISMATCH" in text
+    # Before any model call the absent log is not a finding and prints no line.
+    quiet = Evidence(tmp_path / "quiet")
+    quiet.trajectory("scripted", [
+        emitted(1, "10:00:00", FIRST, "s1_x"), emitted(2, "10:00:01", READS, "s2_r1", "final"),
+        {"at": "10:00:02"}], "final", mode="scripted")
+    quiet.trajectory("later", [], None, runner="not_started")
+    summary, text = quiet.summarize(log_file=False)
+    assert summary["vllm_pairing"]["model_calls"] == 0 and "vllm request lines" not in text
+    assert all(view["problems"] == [] for view in summary["trajectories"])
+
+
+def one_call(evidence: Evidence, name: str, at: str, **model: Any) -> None:
+    evidence.trajectory(name, [failed(1, at, WRAPPED, **model)], "step_parse_failure")
+
+
+def test_pairing_bounds(tmp_path: Path) -> None:
+    # A request logged five seconds after the planner call was received, by a
+    # model call that itself took 100 ms: still this call's line, because the
+    # next call came later.
+    slow = Evidence(tmp_path / "slow")
+    one_call(slow, "a", "10:00:00", latency_ms=100)
+    slow.request_line("10:00:05")
+    one_call(slow, "b", "10:00:20")
+    slow.request_line("10:00:20")
+    summary, _text = slow.summarize()
+    assert summary["vllm_pairing"]["paired"] == 2
+    assert all(view["problems"] == [] for view in summary["trajectories"])
+
+    # The whole-call deadline says body_read wherever it fires, so its call may
+    # have no line; a read timeout was certainly sent and must have one.
+    for code, expected in (("DEADLINE_EXCEEDED", 0), ("SOCKET_TIMEOUT", 1)):
+        late = Evidence(tmp_path / code)
+        one_call(late, "a", "10:00:00", raw_text=None, ok=False, phase="body_read",
+                 error_code=code, latency_ms=300000)
+        one_call(late, "b", "10:06:00")
+        late.request_line("10:06:00")
+        summary, _text = late.summarize()
+        problems = {view["trajectory_id"]: view["problems"] for view in summary["trajectories"]}
+        assert len(problems["a"]) == expected and problems["b"] == []
+        assert summary["vllm_pairing"]["paired"] == 1
+        assert summary["vllm_pairing"]["calls_missing_a_line"] == expected
+
+    # An interrupted call that is not the last one does not take a later call's line.
+    cut = Evidence(tmp_path / "cut")
+    cut.trajectory("a", [{"at": "10:00:00", "step": 1, "state": "reply_requested"}], None,
+                   runner="interrupted")
+    one_call(cut, "b", "10:00:30")
+    cut.request_line("10:00:30")
+    summary, _text = cut.summarize()
+    requests = {view["trajectory_id"]: view["vllm_requests"] for view in summary["trajectories"]}
+    assert requests == {"a": {"calls": 1, "paired": 0}, "b": {"calls": 1, "paired": 1}}
+    assert all(view["problems"] == [] for view in summary["trajectories"])
+
+
+def test_odd_recorded_numbers_do_not_stop_the_summary(tmp_path: Path) -> None:
+    odd = Evidence(tmp_path)
+    one_call(odd, "a", "10:00:00", latency_ms="2000", prompt_tokens="12", completion_tokens=None)
+    odd.request_line("10:00:00")
+    one_call(odd, "b", "10:00:10", latency_ms=-5)
+    odd.request_line("10:00:10")
+    one_call(odd, "c", "10:00:20", latency_ms=float("inf"), prompt_tokens=float("nan"))
+    odd.request_line("10:00:20")
+    summary, text = odd.summarize()
+    steps = {view["trajectory_id"]: view["steps"][0] for view in summary["trajectories"]}
+    assert steps["a"]["latency_ms"] is None and steps["a"]["prompt_tokens"] is None
+    assert steps["b"]["latency_ms"] is None
+    assert steps["c"]["latency_ms"] is None and steps["c"]["prompt_tokens"] is None
+    assert summary["vllm_pairing"]["paired"] == 3
+    assert all(view["problems"] == [] for view in summary["trajectories"])
+    assert "tokens 0+0" in text
+
+
+def test_plan_recognition() -> None:
+    module = script_module()
+    inner = {"continuation": "final", "nodes": [scan("m", "chain.s1_x")]}
+
+    def shape(value: Any) -> tuple[str, Any, Any]:
+        kind, key, found = module.reply_shape(json.dumps(value))
+        return kind, key, None if found is None else module.scans_chain_table(found)
+
+    assert shape(plan("final", [scan("m", "chain.s1_x")])) == ("plan", None, True)
+    assert shape(inner) == ("plan", None, True)  # a plan that lacks its disposition
+    assert shape({"output_contract": inner}) == ("wrapped", "output_contract", True)
+    assert shape({"result": {"plan": inner}}) == ("wrapped", "result", True)
+    assert shape({"steps": [inner]}) == ("wrapped", "steps", True)
+    assert shape({"note": "x", "data": {"rows": [1, 2]}}) == ("no_plan", None, None)
+    assert shape([inner]) == ("unreadable", None, None)
+    assert module.reply_shape("```json\n{}\n```")[0] == "unreadable"
+    assert module.reply_shape('{"disposition": "generate"} trailing')[0] == "unreadable"
+    deep = inner
+    for _ in range(6):
+        deep = {"w": deep}
+    assert shape(deep) == ("no_plan", None, None)  # deeper than the search goes
+
+    def scans(node: dict[str, Any]) -> bool:
+        return module.scans_chain_table({"nodes": [node]})
+
+    assert scans({"op": "scan", "params": {"table": "chain.s1_x"}})
+    assert scans({"params": {"op": "scan", "table": 'CHAIN."s1_x"'}})
+    assert scans({"op": "scan", "params": {"op": "scan", "table": '"chain"."s1_x"'}})
+    assert not scans({"op": "scan", "params": {"op": "scan", "table": "demo.t"}})
+    assert not scans({"op": "filter", "params": {"op": "filter", "table": "chain.s1_x"}})
+    assert not scans({"op": "scan", "params": {"op": "scan", "table": None}})
+    assert not module.scans_chain_table({"nodes": "chain.s1_x"})
+
