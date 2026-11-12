@@ -1,5 +1,5 @@
 """chain-summary.py: the reply counts and the request pairing (release chain2),
-the attempts and the rewrite counts (release chain3).
+the attempts and the rewrite counts (release chain3), the seeds (release chain4).
 
 The offline check runs scripted trajectories only, so the counts over model
 replies and the pairing with the vLLM request log are exercised here, on a
@@ -64,13 +64,14 @@ class Evidence:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload), "utf-8")
 
-    def request_line(self, clock: str) -> None:
+    def request_line(self, clock: str, seed: int | None = None) -> None:
+        params = "n=1" if seed is None else "n=1, top_p=0.8, seed=%d, stop=[]" % seed
         self.lines.append("(APIServer pid=1) INFO 11-11 %s [request_logger.py:63] Received "
-                          "request chatcmpl-x: params: SamplingParams(n=1)" % clock)
+                          "request chatcmpl-x: params: SamplingParams(%s)" % (clock, params))
 
     def trajectory(self, name: str, calls: list[dict[str, Any]], stop: str | None, *,
                    mode: str = "model", runner: str = "finished",
-                   max_rewrites: int | None = None) -> None:
+                   max_rewrites: int | None = None, rewrite_seed: int | None = None) -> None:
         self.plan.append({"id": name, "case_id": "case", "seed": 0, "mode": mode})
         self.state[name] = {"state": runner}
         replies = []
@@ -141,6 +142,8 @@ class Evidence:
             "planner_calls": len(calls), "adapter_stop_reason": stop, "steps": steps}
         if max_rewrites is not None:
             summary["max_rewrites"] = max_rewrites
+        if rewrite_seed is not None:
+            summary["rewrite_seed"] = rewrite_seed
         self.write("adapter/%s/trajectory.json" % name, summary)
         if runner == "finished":
             self.write("trajectories/%s/parent-record.json" % name, {
@@ -953,3 +956,106 @@ def test_an_attempt_ends_as_its_own_outcome(tmp_path: Path) -> None:
     assert "  compiled step 1 attempt 1: step_invalid [REF_MISSING]\n" in text
     assert "  compiled step 1 attempt 2: compile_refused  fate other (compile_refused)" in text
     assert "  unlike step 1 attempt 1: emitted\n" in text
+
+
+# -- release chain4: the rewrite seed ----------------------------------------
+
+def seeded(step: int, at: str, outcome: str, seeds: list[int | None], *,
+           ops: tuple[str, ...] = ()) -> dict[str, Any]:
+    """A step refused once and then answered, each attempt with its recorded seed."""
+    attempts = [tried(at, "step_invalid", "A", "REF_MISSING"),
+                tried(at[:-2] + "05", "accepted", FIRST)]
+    for attempt, seed in zip(attempts, seeds):
+        if seed is not None:
+            attempt["seed"] = seed
+    return stepped(step, at, outcome, attempts, kind="final", ops=ops)
+
+
+def seed_run(root: Path, seeds: list[int | None], line_seeds: list[int | None], *,
+             rewrite_seed: int | None = 67) -> tuple[dict[str, Any], str]:
+    """One model trajectory of seed 0 whose first step is rewritten once."""
+    evidence = Evidence(root)
+    evidence.trajectory("t", [seeded(1, "10:00:00", "emitted", seeds, ops=("s1_r1",)),
+                              {"at": "10:01:00"}], "final", max_rewrites=2,
+                        rewrite_seed=rewrite_seed)
+    for clock, seed in zip(("10:00:00", "10:00:05"), line_seeds):
+        evidence.request_line(clock, seed)
+    return evidence.summarize()
+
+
+def test_a_rewrite_asked_with_the_rewrite_seed_that_reached_vllm_is_no_problem(
+        tmp_path: Path) -> None:
+    summary, text = seed_run(tmp_path, [0, 67], [0, 67])
+    view = summary["trajectories"][0]
+    assert view["problems"] == [], text
+    assert view["rewrite_seed"] == 67
+    attempts = view["steps"][0]["attempts"]
+    assert [(attempt["seed"], attempt["vllm_request_seed"]) for attempt in attempts] == [
+        (0, 0), (67, 67)]
+    assert "PROBLEMS" not in text and "vllm request lines / paired with an adapter call: 2 / 2\n" \
+        in text
+
+
+def test_a_request_line_with_another_seed_is_a_problem(tmp_path: Path) -> None:
+    summary, text = seed_run(tmp_path, [0, 67], [0, 0])
+    view = summary["trajectories"][0]
+    assert view["problems"] == [
+        "step 1: attempt 2 was asked with seed 67, its request line has seed 0"], text
+    assert view["steps"][0]["attempts"][1]["vllm_request_seed"] == 0
+    assert "PROBLEMS: step 1: attempt 2 was asked with seed 67, its request line has seed 0" \
+        in text
+
+
+def test_a_request_line_without_a_seed_is_a_problem(tmp_path: Path) -> None:
+    summary, text = seed_run(tmp_path, [0, 67], [0, None])
+    view = summary["trajectories"][0]
+    assert view["problems"] == [
+        "step 1: attempt 2 was asked with seed 67, its request line has seed None"], text
+    assert view["steps"][0]["attempts"][1]["vllm_request_seed"] is None
+
+
+def test_a_first_attempt_with_another_seed_than_the_trajectorys_is_a_problem(
+        tmp_path: Path) -> None:
+    summary, text = seed_run(tmp_path, [67, 67], [67, 67])
+    assert summary["trajectories"][0]["problems"] == [
+        "step 1: attempt 1 records seed 67, expected 0"], text
+
+
+def test_a_rewrite_with_the_trajectorys_seed_under_a_rewrite_seed_is_a_problem(
+        tmp_path: Path) -> None:
+    summary, text = seed_run(tmp_path, [0, 0], [0, 0])
+    assert summary["trajectories"][0]["problems"] == [
+        "step 1: attempt 2 records seed 0, expected 67"], text
+    # Without a rewrite seed the trajectory's seed is the one expected.
+    summary, text = seed_run(tmp_path / "none", [0, 0], [0, 0], rewrite_seed=None)
+    view = summary["trajectories"][0]
+    assert view["problems"] == [] and view["rewrite_seed"] is None, text
+
+
+def test_a_seed_problem_fails_criterion_8_of_the_scripted_check(tmp_path: Path) -> None:
+    evidence = Evidence(tmp_path)
+    steps = [accepted_after(0, 1, 0, "s1_x"), accepted_after(0, 2, 1, "s2_r1"),
+             {"at": "10:02:00"}]
+    steps[0]["kind"] = "continue"
+    steps[1]["attempts"][0]["seed"] = 1  # the trajectory's seed is 0
+    evidence.trajectory("scripted", steps, "final", mode="scripted", max_rewrites=0)
+    evidence.finish()
+    done = check_run(tmp_path)
+    assert done.returncode == 1 and "Traceback" not in done.stderr, done.stderr
+    assert ("criterion 8 the three records agree: FAIL (step 2: attempt 1 records seed 1, "
+            "expected 0)") in done.stdout
+
+
+def test_records_without_seeds_are_not_checked(tmp_path: Path) -> None:
+    summary, text = seed_run(tmp_path, [None, None], [5, None], rewrite_seed=None)
+    view = summary["trajectories"][0]
+    assert view["problems"] == [] and view["rewrite_seed"] is None, text
+    assert [attempt["seed"] for attempt in view["steps"][0]["attempts"]] == [None, None]
+    assert view["steps"][0]["attempts"][0]["vllm_request_seed"] == 5
+    # A record before chain3: its derived attempt has neither seed.
+    summary, text = base(tmp_path / "old").summarize()
+    for view in summary["trajectories"]:
+        assert view["problems"] == [] and view["rewrite_seed"] is None
+        for step in view["steps"]:
+            assert step["attempts"][0]["seed"] is None
+            assert step["attempts"][0]["vllm_request_seed"] is None

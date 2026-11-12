@@ -53,6 +53,12 @@ only when it comes before the next call was started. A line without a
 call is reported for the run, and so is a missing request log when model
 calls were recorded.
 
+An attempt that records its seed (chain4 on) must record the trajectory's seed
+for a first reply and trajectory.json's rewrite_seed (else the trajectory's)
+for a rewrite, and its paired line must show that seed, or criterion 8 fails,
+since a seed that never reached vLLM would be misread as "another seed does
+not help".
+
 Trajectories that did not run (not_started, interrupted) are listed by name
 and left out of every count below and of the rewrite counts.
 
@@ -312,6 +318,9 @@ def attempt_view(entry, number, in_flight, requested_at, derived):
     return {
         "attempt": number,
         "derived_from_step": derived,
+        # Recorded since chain4; a step record never carries one.
+        "seed": None if derived else entry.get("seed"),
+        "vllm_request_seed": None,
         "requested_at": requested_at,
         "mode": model.get("mode"),
         "reply_ok": model.get("ok"),
@@ -351,8 +360,16 @@ def rewrite_fate(attempt, text, before, before_text, step_outcome):
     return "other", str(attempt["ends_as"] or "?")
 
 
-def step_attempts(call, step, max_rewrites, scripted):
-    """(attempt entries, problems) of one step; problems only for recorded attempts."""
+def is_seed(value):
+    """A seed as the adapter records it: an integer, not a boolean."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def step_attempts(call, step, max_rewrites, scripted, seed=None, rewrite_seed=None):
+    """(attempt entries, problems) of one step; problems only for recorded attempts.
+
+    ``seed`` is the trajectory's, ``rewrite_seed`` the one trajectory.json names.
+    """
     in_flight = call.get("state") == "reply_requested"
     problems = []
     # The attempt records that may carry their own outcome (written since the
@@ -411,6 +428,14 @@ def step_attempts(call, step, max_rewrites, scripted):
             if isinstance(recorded[0], dict) \
                     and recorded[0].get("prompt_sha256") != step.get("prompt_sha256"):
                 problems.append("step %s: the first attempt's prompt is not the step's" % (index,))
+        # chain4: the first reply is asked with the trajectory's seed, a rewrite
+        # with the run's rewrite seed, or with the trajectory's when there is none.
+        later_seed = rewrite_seed if is_seed(rewrite_seed) else seed
+        for position, attempt in enumerate(attempts):
+            expected = seed if position == 0 else later_seed
+            if is_seed(attempt["seed"]) and attempt["seed"] != expected:
+                problems.append("step %s: attempt %s records seed %s, expected %s"
+                                % (index, attempt["attempt"], attempt["seed"], expected))
     outcome = step.get("outcome")
     for position, attempt in enumerate(attempts):
         last = position == len(attempts) - 1
@@ -481,6 +506,8 @@ def trajectory_view(root, spec, runner):
                 for entry in (summary or {}).get("steps") or [] if isinstance(entry, dict)}
     # Absent before chain3, when no step was rewritten.
     max_rewrites = None if summary is None else whole_number(summary.get("max_rewrites", 0))
+    # Absent before chain4; None there when rewrites keep the trajectory's seed.
+    rewrite_seed = (summary or {}).get("rewrite_seed")
     steps = []
     record_problems = []
     for call in calls:
@@ -488,7 +515,8 @@ def trajectory_view(root, spec, runner):
         if not isinstance(step, dict):
             continue
         attempts, found = step_attempts(call, step, max_rewrites or 0,
-                                        spec.get("mode") == "scripted")
+                                        spec.get("mode") == "scripted",
+                                        spec.get("seed"), rewrite_seed)
         record_problems.extend(found)
         # trajectory.json counts each step's attempts from chain3 on.
         listed = (observed.get(step.get("step_index")) or {}).get("attempts")
@@ -660,6 +688,7 @@ def trajectory_view(root, spec, runner):
         "ran": outcome not in NOT_RUN,
         "max_rewrites": max_rewrites,
         "rewrites_needed": rewrites_needed(steps),
+        "rewrite_seed": rewrite_seed,
     }
 
 
@@ -842,14 +871,24 @@ def line_moment(stamp, year):
         return None
 
 
-def pair_vllm_requests(views, stamps):
+def line_seed(line):
+    """The integer seed= of a request line's SamplingParams; None when it shows none."""
+    params = line.split("SamplingParams(", 1)
+    match = re.search(r"\bseed=(-?\d+)\b", params[1]) if len(params) == 2 else None
+    return int(match.group(1)) if match else None
+
+
+def pair_vllm_requests(views, stamps, seeds=None):
     """Pair model calls with request-log lines in order; see the module text.
 
     A model call is one attempt. Marks each paired attempt with the line's
-    stamp, and the step with its first attempt's; adds a problem to the
-    trajectory of a call that must have a line and has none, and returns the
-    run's totals with the stamps of the lines no call accounts for.
+    stamp and seed (``seeds`` runs alongside ``stamps``), and the step with
+    its first attempt's stamp; adds a problem to the trajectory of a call that
+    must have a line and has none, or whose recorded seed its line does not
+    show, and returns the run's totals with the stamps of the lines no call
+    accounts for.
     """
+    seeds = seeds if seeds is not None else [None] * len(stamps)
     calls = []
     for view in views:
         if view["mode"] != "model":
@@ -895,8 +934,15 @@ def pair_vllm_requests(views, stamps):
                 # window would then take that call's line.
                 if before_next or (within_call and need == "sure"):
                     attempt["vllm_request_at"] = stamps[position]
+                    attempt["vllm_request_seed"] = seeds[position]
                     if attempt is step["attempts"][0]:
                         step["vllm_request_at"] = stamps[position]
+                    # chain4: the seed the adapter asked with must have reached vLLM.
+                    if is_seed(attempt["seed"]) and seeds[position] != attempt["seed"]:
+                        view["problems"].append(
+                            "step %s: attempt %s was asked with seed %s, its request line "
+                            "has seed %s" % (step["step_index"], attempt["attempt"],
+                                             attempt["seed"], seeds[position]))
                     counts["paired"] += 1
                     position += 1
                     paired = True
@@ -1059,17 +1105,20 @@ def main():
     extra = {}
     vllm_log = os.path.join(args.root, "vllm", "vllm.log")
     stamps = []
+    seeds = []
     log_present = os.path.exists(vllm_log)
     if log_present:
         # One "Received request" line per request, stamped "MM-DD HH:MM:SS" by
-        # the node's clock, which also stamps the adapter's received_at.
+        # the node's clock, which also stamps the adapter's received_at. Its
+        # seed is kept next to its stamp for the check of chain4.
         with open(vllm_log, encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 if "Received request" in line:
                     match = re.search(r"(\d\d-\d\d \d\d:\d\d:\d\d)", line)
                     stamps.append(match.group(1) if match else "")
+                    seeds.append(line_seed(line))
     # Without a log every call that must have a line is reported as lacking it.
-    pairing = pair_vllm_requests(views, stamps)
+    pairing = pair_vllm_requests(views, stamps, seeds)
     pairing["log_present"] = log_present
     if log_present or pairing["model_calls"]:
         clean = not pairing["unpaired_lines"] and not pairing["calls_missing_a_line"] \

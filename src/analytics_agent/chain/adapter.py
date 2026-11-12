@@ -19,6 +19,10 @@ refuses, when the rewrite equals the reply it replaces, when the request would
 pass the prompt limits, or later than ``--rewrite-start-limit`` seconds into
 the planner call.  Lumilake still gets one answer per call.
 
+The first reply of a step is asked with the trajectory's seed.  A rewrite is
+asked with the same seed, or with ``--rewrite-seed`` when that is given
+(release chain4); every reply records the seed it was asked with.
+
 Lumilake fails the parent job on a failed round or a rejected subgraph and
 then never calls again, so the adapter's records alone cannot tell how a
 trajectory ended; the run script decides that from Lumilake's job records.
@@ -321,16 +325,21 @@ class Engine:
         clock: Any = time.strftime,
         max_rewrites: int = 0,
         rewrite_start_limit: float = REWRITE_START_LIMIT_SECONDS,
+        rewrite_seed: int | None = None,
         monotonic: Any = time.monotonic,
     ) -> None:
         if not 0 <= max_rewrites <= MAX_REWRITES:
             raise ValueError(f"max_rewrites must be 0..{MAX_REWRITES}")
+        if rewrite_seed is not None and (type(rewrite_seed) is not int or rewrite_seed < 0):
+            raise ValueError("rewrite_seed must be a non-negative integer or None")
         self.pack = pack
         self.trajectories = trajectories
         self.record_dir = record_dir
         self.step_budget = step_budget
         self.max_rewrites = max_rewrites
         self.rewrite_start_limit = rewrite_start_limit
+        # None: a rewrite is asked with the trajectory's seed, as in chain3.
+        self.rewrite_seed = rewrite_seed
         self._clock = clock
         self._monotonic = monotonic
         self._call_started = monotonic()
@@ -358,6 +367,7 @@ class Engine:
             "step_budget": self.step_budget,
             "max_rewrites": self.max_rewrites,
             "rewrite_start_limit_seconds": self.rewrite_start_limit,
+            "rewrite_seed": self.rewrite_seed,
             "repair_version": REPAIR_VERSION,
             "planner_calls": trajectory.calls,
             "steps": [
@@ -486,8 +496,14 @@ class Engine:
         added: list[InferenceMessage] = []
         replaced_text: str | None = None
         while True:
+            # The first reply is asked with the trajectory's seed, a rewrite
+            # with --rewrite-seed when one is given.
+            seed = trajectory.seed
+            if record["attempts"] and self.rewrite_seed is not None:
+                seed = self.rewrite_seed
             attempt: dict[str, Any] = {
                 "attempt": len(record["attempts"]) + 1,
+                "seed": seed,
                 "requested_at": self._clock(STAMP_FORMAT),
                 "prompt_sha256": messages_sha256(messages),
                 "prompt_bytes": _message_bytes(messages),
@@ -506,7 +522,7 @@ class Engine:
             # Stamped again after the two writes: the summary pairs this moment
             # with the model server's request log.
             attempt["requested_at"] = self._clock(STAMP_FORMAT)
-            reply = trajectory.source.reply(step_index, messages, trajectory.seed)
+            reply = trajectory.source.reply(step_index, messages, seed)
             record["model"] = attempt["model"] = reply.record()
 
             validation = None
@@ -565,7 +581,9 @@ class Engine:
             elif len(record["attempts"]) > self.max_rewrites:
                 stop = "limit"
             elif replaced_text is not None and reply.raw_text == replaced_text:
-                stop = "identical"  # the next request would equal this one
+                # The next request would equal this one: the same messages, and
+                # the same seed, since every rewrite of a step is asked with one.
+                stop = "identical"
             else:
                 repair = build_repair_message(report)
                 rewrite = build_rewrite_prompt(first, reply.raw_text, repair)
@@ -792,6 +810,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rewrite-start-limit", type=float,
                         default=REWRITE_START_LIMIT_SECONDS, metavar="SECONDS",
                         help="no rewrite starts later than this into a planner call")
+    parser.add_argument("--rewrite-seed", type=int, default=None, metavar="SEED",
+                        help="seed of every rewrite; without it a rewrite is asked with "
+                             "the trajectory's seed")
     return parser
 
 
@@ -803,6 +824,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--max-rewrites must be 0..{MAX_REWRITES}")
     if not args.rewrite_start_limit >= 0:
         parser.error("--rewrite-start-limit must not be negative")
+    if args.rewrite_seed is not None and args.rewrite_seed < 0:
+        parser.error("--rewrite-seed must not be negative")
     token = args.token_file.read_text(encoding="utf-8").strip()
     if len(token) < 32:
         parser.error("the token file must hold a bearer of at least 32 characters")
@@ -817,14 +840,16 @@ def main(argv: list[str] | None = None) -> int:
     trajectories = build_trajectories(pack, specs, args.trajectories.parent, model_source)
     args.record_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     engine = Engine(pack, trajectories, args.record_dir, max_rewrites=args.max_rewrites,
-                    rewrite_start_limit=args.rewrite_start_limit)
+                    rewrite_start_limit=args.rewrite_start_limit,
+                    rewrite_seed=args.rewrite_seed)
     server = _Server(engine, token)
     port = server.server_address[1]
     temporary = args.port_file.with_name(args.port_file.name + ".tmp")
     temporary.write_text(f"{port}\n", encoding="utf-8")
     os.replace(temporary, args.port_file)
+    seed_note = "" if args.rewrite_seed is None else f", rewrite seed {args.rewrite_seed}"
     print(f"chain-adapter listening on 127.0.0.1:{port} for {len(trajectories)} "
-          f"trajectories, max rewrites {args.max_rewrites}", flush=True)
+          f"trajectories, max rewrites {args.max_rewrites}{seed_note}", flush=True)
 
     def stop(signum: int, frame: Any) -> None:
         raise SystemExit(0)

@@ -1,4 +1,5 @@
-"""The adapter's rewrite loop (release chain3, RELEASE-SPEC-chain3 items 1, 3, 5).
+"""The adapter's rewrite loop (release chain3, RELEASE-SPEC-chain3 items 1, 3, 5),
+and the seed a rewrite is asked with (release chain4, RELEASE-SPEC-chain4 items 1, 2).
 
 Every expectation comes from the spec: a refused reply of the three kinds that
 can be sent back is asked again inside the same planner call, at most twice,
@@ -41,6 +42,9 @@ from test_chain_prompt import spec_repair_message
 
 SCRIPTED = "chain-scripted-aapl-feb"
 SEED = 5
+# Differs from SEED, so that a rewrite asked with the trajectory's seed (or a
+# first reply asked with the rewrite seed) cannot pass.
+REWRITE_SEED = 67
 SPEC_MAX_PROMPT_BYTES = 30 * 1024
 SPEC_MAX_PROMPT_TOKENS = 16384 - 8192 - 64
 SPEC_START_LIMIT = 540.0
@@ -172,13 +176,14 @@ def request(nodes: list[str], observation: str | None = None, tag: str = "") -> 
 
 def make(tmp_path: Path, replies: list, *, max_rewrites: int = 2, case: str = SCRIPTED,
          step_budget: int = STEP_BUDGET, clock: Clock | None = None, seconds: float = 1.0,
-         on_call=None) -> tuple[Engine, Replies]:
+         on_call=None, seed: int = SEED,
+         rewrite_seed: int | None = None) -> tuple[Engine, Replies]:
     pack = require_pack()
     clock = clock or Clock(100.0)
     source = Replies(replies, clock, seconds, on_call)
-    trajectory = Trajectory("t1", pack.cases[case], SEED, "model", source)
+    trajectory = Trajectory("t1", pack.cases[case], seed, "model", source)
     engine = Engine(pack, {"t1": trajectory}, tmp_path, step_budget=step_budget,
-                    max_rewrites=max_rewrites, monotonic=clock)
+                    max_rewrites=max_rewrites, rewrite_seed=rewrite_seed, monotonic=clock)
     return engine, source
 
 
@@ -885,6 +890,125 @@ def test_an_interrupted_rewrite_leaves_the_earlier_attempts_on_disk(tmp_path: Pa
     assert trajectory["adapter_stop_reason"] is None
 
 
+# -- chain4: the seed of a rewrite (RELEASE-SPEC-chain4 items 1, 2) --------------
+
+def _asked_seeds(source: Replies) -> list[int]:
+    return [seed for _step, _messages, seed in source.asked]
+
+
+def _recorded_seeds(step: dict) -> list[int]:
+    return [attempt["seed"] for attempt in step["attempts"]]
+
+
+def test_with_a_rewrite_seed_three_refusals_ask_two_rewrites_with_it(
+        tmp_path: Path) -> None:
+    replies = [parsed(literal_refused()), parsed(schema_refused()),
+               parsed(outputs_refused()), parsed(valid_first())]
+    engine, source = make(tmp_path, replies, rewrite_seed=REWRITE_SEED)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert _asked_seeds(source) == [SEED, REWRITE_SEED, REWRITE_SEED]
+    step = calls(tmp_path)[0]["step"]
+    # Each attempt records the seed it was asked with, not the setting.
+    assert _recorded_seeds(step) == [SEED, REWRITE_SEED, REWRITE_SEED]
+    assert step["rewrite_stop"] == "limit"
+
+
+def test_with_a_rewrite_seed_the_next_step_starts_with_the_trajectory_s_seed(
+        tmp_path: Path) -> None:
+    replies = [parsed(literal_refused()), parsed(valid_first()),
+               parsed(final_second())]
+    engine, source = make(tmp_path, replies, seed=1, rewrite_seed=REWRITE_SEED)
+    assert ask(engine, request([]))["next"] == "subgraph"
+    assert _asked_seeds(source) == [1, REWRITE_SEED]
+    assert ask(engine, request(["s1_feb_ohlc"], OBSERVATION_1))["next"] == "subgraph"
+    assert source.asked[2][0] == 2
+    assert _asked_seeds(source) == [1, REWRITE_SEED, 1]
+    first, second = (call["step"] for call in calls(tmp_path)[:2])
+    assert _recorded_seeds(first) == [1, REWRITE_SEED]
+    assert _recorded_seeds(second) == [1]
+
+
+def test_without_a_rewrite_seed_every_attempt_keeps_the_trajectory_s_seed(
+        tmp_path: Path) -> None:
+    # Chain3's behaviour, now recorded.
+    replies = [parsed(literal_refused()), parsed(schema_refused()),
+               parsed(outputs_refused()), parsed(valid_first())]
+    engine, source = make(tmp_path, replies)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert _asked_seeds(source) == [SEED, SEED, SEED]
+    assert _recorded_seeds(calls(tmp_path)[0]["step"]) == [SEED, SEED, SEED]
+
+
+@pytest.mark.parametrize("rewrite_seed", [None, REWRITE_SEED, 0])
+def test_trajectory_json_records_the_rewrite_seed(tmp_path: Path, rewrite_seed) -> None:
+    engine, _source = make(tmp_path, [parsed(valid_first())], rewrite_seed=rewrite_seed)
+    ask(engine, request([]))
+    trajectory = summary(tmp_path)
+    assert trajectory["rewrite_seed"] == rewrite_seed
+    if rewrite_seed is not None:
+        assert type(trajectory["rewrite_seed"]) is int
+    assert trajectory["seed"] == SEED
+
+
+def test_with_a_rewrite_seed_a_first_rewrite_equal_to_the_first_reply_stops(
+        tmp_path: Path) -> None:
+    # The seeds differ, but the next request would carry the same messages and
+    # the same rewrite seed as this one, so asking again would repeat it.
+    text = json.dumps(literal_refused(), indent=2)
+    replies = [parsed(literal_refused(), text), parsed(literal_refused(), text),
+               parsed(valid_first())]
+    engine, source = make(tmp_path, replies, rewrite_seed=REWRITE_SEED)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert _asked_seeds(source) == [SEED, REWRITE_SEED]
+    step = calls(tmp_path)[0]["step"]
+    assert step["rewrite_stop"] == "identical" and step["outcome"] == "step_invalid"
+    assert _recorded_seeds(step) == [SEED, REWRITE_SEED]
+
+
+def test_with_a_rewrite_seed_a_second_rewrite_equal_to_the_first_ends_at_the_limit(
+        tmp_path: Path) -> None:
+    # Both rewrites are asked with the rewrite seed. A second one that repeats
+    # the first is the step's last attempt in any case: the limit of two is
+    # looked at before the comparison, so the step records "limit".
+    text_a = json.dumps(literal_refused(), indent=2)
+    text_b = json.dumps(literal_refused(), indent=1)
+    replies = [parsed(literal_refused(), text_a), parsed(literal_refused(), text_b),
+               parsed(literal_refused(), text_b), parsed(valid_first())]
+    engine, source = make(tmp_path, replies, rewrite_seed=REWRITE_SEED)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert _asked_seeds(source) == [SEED, REWRITE_SEED, REWRITE_SEED]
+    step = calls(tmp_path)[0]["step"]
+    assert step["rewrite_stop"] == "limit" and step["outcome"] == "step_invalid"
+    assert _recorded_seeds(step) == [SEED, REWRITE_SEED, REWRITE_SEED]
+    assert step["attempts"][2]["model"]["raw_text"] == step["attempts"][1]["model"]["raw_text"]
+
+
+@pytest.mark.parametrize("value", [-1, True, False, 67.0, "67"])
+def test_engine_refuses_a_rewrite_seed_that_is_not_a_non_negative_integer(
+        tmp_path: Path, value) -> None:
+    pack = require_pack()
+    trajectory = Trajectory("t1", pack.cases[SCRIPTED], SEED, "model",
+                            Replies([], Clock()))
+    with pytest.raises(ValueError):
+        Engine(pack, {"t1": trajectory}, tmp_path, rewrite_seed=value)
+
+
+def test_the_parser_reads_the_rewrite_seed() -> None:
+    fixed = ["--pack-dir", "p", "--trajectories", "t.json", "--record-dir", "r",
+             "--token-file", "k", "--port-file", "port"]
+    assert build_parser().parse_args(fixed).rewrite_seed is None
+    assert build_parser().parse_args(fixed + ["--rewrite-seed", "67"]).rewrite_seed == 67
+
+
+def test_a_negative_rewrite_seed_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as caught:
+        main(["--pack-dir", str(tmp_path), "--trajectories", str(tmp_path / "t.json"),
+              "--record-dir", str(tmp_path / "r"), "--token-file", str(tmp_path / "k"),
+              "--port-file", str(tmp_path / "p"), "--rewrite-seed", "-1"])
+    assert caught.value.code == 2
+    assert not (tmp_path / "r").exists()
+
+
 # -- C8: with max_rewrites 0, today's records plus added keys only ----------------
 
 OLD_CALL_KEYS = {"adapter_stop_detail", "adapter_stop_reason", "available_nodes", "call",
@@ -902,6 +1026,9 @@ OLD_TRAJECTORY_STEP_KEYS = {"issue_codes", "kind", "observed", "observed_rows", 
 ADDED_STEP_KEYS = {"attempts", "rewrite_stop"}
 ADDED_VALIDATION_KEYS = {"contract_errors", "contract_error_count"}
 ADDED_TRAJECTORY_KEYS = {"max_rewrites", "rewrite_start_limit_seconds", "repair_version"}
+# Release chain4: the trajectory records its rewrite seed, each attempt its seed.
+CHAIN4_TRAJECTORY_KEYS = {"rewrite_seed"}
+CHAIN4_ATTEMPT_KEYS = {"seed"}
 
 
 def _scripted_bodies() -> list[dict]:
@@ -936,10 +1063,15 @@ def test_with_no_rewrite_a_scripted_trajectory_only_gains_keys(tmp_path: Path) -
         assert attempt["outcome"] == step["outcome"] == "emitted"
         assert attempt["model"] == step["model"] and attempt["candidate"] == step["candidate"]
         assert attempt["prompt_sha256"] == step["prompt_sha256"]
+        # Chain4: the one attempt records the trajectory's seed.
+        assert CHAIN4_ATTEMPT_KEYS <= set(attempt)
+        assert attempt["seed"] == call["seed"] == 0
     assert records[2]["step"] is None
     trajectory = summary(tmp_path, "scripted")
-    assert set(trajectory) == OLD_TRAJECTORY_KEYS | ADDED_TRAJECTORY_KEYS
+    assert set(trajectory) == (OLD_TRAJECTORY_KEYS | ADDED_TRAJECTORY_KEYS
+                               | CHAIN4_TRAJECTORY_KEYS)
     assert trajectory["max_rewrites"] == 0
+    assert trajectory["rewrite_seed"] is None and trajectory["seed"] == 0
     for entry in trajectory["steps"]:
         assert set(entry) == OLD_TRAJECTORY_STEP_KEYS | ADDED_STEP_KEYS
         assert entry["attempts"] == 1 and entry["rewrite_stop"] is None
@@ -971,8 +1103,8 @@ def _script_flags() -> tuple[list[str], list[str], list[str], dict[str, str]]:
 def _resolved(tokens: list[str], variables: dict[str, str]) -> list[str]:
     out = []
     for token in tokens:
-        if token == "$rewrite_start_limit_seconds":
-            out.append(variables["rewrite_start_limit_seconds"])
+        if token.startswith("$") and token[1:] in variables:
+            out.append(variables[token[1:]])  # a number the script sets itself
         elif token.startswith("$"):
             out.append("/placeholder/" + token.strip("$").replace("/", "_"))
         else:
@@ -986,6 +1118,10 @@ def test_the_run_script_s_flags_are_accepted() -> None:
     assert "--pack-dir" in flags and "--port-file" in flags
     assert "--max-rewrites" in flags and "--rewrite-start-limit" in flags
     assert "--local-http-config" in flags and "--serving-manifest" in flags
+    # Chain4: only the model phase passes the rewrite seed, as the script's variable.
+    assert "--rewrite-seed" in model
+    assert model[model.index("--rewrite-seed") + 1] == "$rewrite_seed"
+    assert variables["rewrite_seed"] == "67"
     # The start limit is the script's variable, beside the 300 s of one call.
     assert model[model.index("--rewrite-start-limit") + 1] == "$rewrite_start_limit_seconds"
     assert variables["rewrite_start_limit_seconds"] == "540"
@@ -993,10 +1129,12 @@ def test_the_run_script_s_flags_are_accepted() -> None:
     args = build_parser().parse_args(_resolved(fixed + model, variables))
     assert args.max_rewrites == 2
     assert args.rewrite_start_limit == 540.0
+    assert args.rewrite_seed == 67
     # The scripted phase passes no rewrite flag and runs with the defaults.
     assert scripted == []
     plain = build_parser().parse_args(_resolved(fixed + scripted, variables))
     assert plain.max_rewrites == 0 and plain.rewrite_start_limit == 540.0
+    assert plain.rewrite_seed is None
 
 
 def test_the_start_limit_and_one_call_end_below_the_planner_timeout() -> None:

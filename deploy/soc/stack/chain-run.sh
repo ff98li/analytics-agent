@@ -47,6 +47,9 @@ call_deadline_seconds=300
 # ends below the planner timeout of chain-trajectory.yaml; test-stack-scripts.sh
 # checks the sum.
 rewrite_start_limit_seconds=540
+# Release chain4: every rewrite is asked with this seed; the first reply of a
+# step keeps the trajectory's seed (0 or 1).
+rewrite_seed=67
 job_started_at="${STACK_JOB_STARTED_AT:-$(date +%s)}"
 # The model phase ends 43 minutes after the job started at the latest; the rest
 # of the hour is for collecting records, the checkpoints and the teardown.
@@ -600,7 +603,8 @@ if start_vllm; then
     if start_adapter "$chain_dir/plan-model.json" \
         --local-http-config "$chain_dir/vllm/local-http.json" \
         --serving-manifest "$chain_dir/vllm/serving-manifest.json" \
-        --max-rewrites 2 --rewrite-start-limit "$rewrite_start_limit_seconds"; then
+        --max-rewrites 2 --rewrite-start-limit "$rewrite_start_limit_seconds" \
+        --rewrite-seed "$rewrite_seed"; then
         for id in $model_ids; do
             if [ "$(date +%s)" -ge "$model_deadline" ]; then
                 log "model budget used up; $id and the rest stay not_started"

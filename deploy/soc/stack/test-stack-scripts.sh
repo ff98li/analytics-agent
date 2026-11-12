@@ -192,10 +192,15 @@ grep -Fq '>"$chain_dir/vllm/toolkit.txt"' "$SCRIPT_DIR/chain-run.sh"
 # chain3: only the model phase's adapter may send a refused step back, at most
 # twice, and a planner call with rewrites still ends below the planner timeout:
 # the last rewrite starts within the limit and one model call has its deadline.
-grep -Fq -- '--max-rewrites 2 --rewrite-start-limit "$rewrite_start_limit_seconds"; then' \
+grep -Fq -- '--max-rewrites 2 --rewrite-start-limit "$rewrite_start_limit_seconds" \' \
     "$SCRIPT_DIR/chain-run.sh"
 [ "$(grep -c -- '--max-rewrites' "$SCRIPT_DIR/chain-run.sh")" = 1 ]
 [ "$(grep -c -- '--rewrite-start-limit' "$SCRIPT_DIR/chain-run.sh")" = 1 ]
+# chain4: the same adapter asks every rewrite with seed 67; the flag stands on
+# the line after the two above and nowhere else.
+grep -Fq -- '        --rewrite-seed "$rewrite_seed"; then' "$SCRIPT_DIR/chain-run.sh"
+[ "$(grep -c -- '--rewrite-seed' "$SCRIPT_DIR/chain-run.sh")" = 1 ]
+[ "$(sed -n 's/^rewrite_seed=\([0-9][0-9]*\)$/\1/p' "$SCRIPT_DIR/chain-run.sh")" = 67 ]
 grep -Fq 'if start_adapter "$chain_dir/plan-scripted.json"; then' "$SCRIPT_DIR/chain-run.sh"
 rewrite_start_limit="$(sed -n 's/^rewrite_start_limit_seconds=\([0-9][0-9]*\)$/\1/p' "$SCRIPT_DIR/chain-run.sh")"
 model_call_deadline="$(sed -n 's/^call_deadline_seconds=\([0-9][0-9]*\)$/\1/p' "$SCRIPT_DIR/chain-run.sh")"

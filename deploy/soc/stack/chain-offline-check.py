@@ -22,15 +22,17 @@ Six trajectories:
 
 The first five run on one adapter process without any rewrite flag. The sixth
 (chain3) is a model trajectory on a second adapter process started as in the
-model phase: --max-rewrites 2 --rewrite-start-limit 540, --local-http-config
-and --serving-manifest. Its model calls go through the product's local-http
+model phase: --max-rewrites 2 --rewrite-start-limit 540 --rewrite-seed 67
+(the last one since chain4), --local-http-config and --serving-manifest. Its
+model calls go through the product's local-http
 transport to a fake model endpoint in this script, which keeps every request
 body, writes one vLLM-style "Received request" line per chat request to
 vllm/vllm.log, and answers in order: the scripted first step with
 materialize[0].from moved so that a node is left unused (the validator
 refuses it), the valid first step, the valid second step. Lumilake must see
 one plan per round; the second request must be the first one's two messages,
-the refused reply verbatim and the repair message.
+the refused reply verbatim and the repair message, and it must carry seed 67
+while the first and the third carry the trajectory's seed.
 
 Then chain-summary.py must give those outcomes and pass --check-scripted with
 the reference rows chain-reference.py makes on the same database, must pair
@@ -75,7 +77,9 @@ EXPECTED = {
 ALIAS = "cp5105-qwen3-8b"
 REVISION = "b968826d9c46dd6066d109eabc6255188de91218"
 # The model phase's adapter flags (chain-run.sh).
-REWRITE_FLAGS = ["--max-rewrites", "2", "--rewrite-start-limit", "540"]
+REWRITE_SEED = 67
+REWRITE_FLAGS = ["--max-rewrites", "2", "--rewrite-start-limit", "540",
+                 "--rewrite-seed", str(REWRITE_SEED)]
 # The repair message's first line as RELEASE-SPEC-chain3 prints it; taken from
 # the spec, not from the product, so that a drift in either one shows here.
 REPAIR_HEAD = "Your reply above was refused, so nothing from it was run. The validator reported:"
@@ -647,7 +651,10 @@ def main():
            and repair_text.startswith(REPAIR_HEAD + "\n")
            and issues[:1] != [] and issues[0]["code"] == REFUSED_CODE
            and issue_line in repair_text.splitlines()
-           and len(set(settings)) == 1 and settings[0][0] == 0,
+           # chain4: the rewrite alone is asked with the rewrite seed; the other
+           # settings are the same in all three requests.
+           and [setting[0] for setting in settings] == [0, REWRITE_SEED, 0]
+           and len({setting[1:] for setting in settings}) == 1,
            "%d chat requests, messages %s, first two of request 2 equal request 1's: %s, "
            "third is reply 1 verbatim: %s, issue line %r in the repair message: %s, "
            "seed/temperature/max_tokens per request %s"
@@ -662,12 +669,15 @@ def main():
            and step_1.get("rewrite_stop") is None
            and attempts[0].get("verdict") == "step_invalid"
            and attempts[1].get("verdict") == "accepted"
-           and len(sent) > 1 and attempts[1].get("added_messages") == sent[1][2:],
-           "attempts %s, outcome %s, rewrite_stop %r, added messages equal request 2's last two: %s"
+           and len(sent) > 1 and attempts[1].get("added_messages") == sent[1][2:]
+           and [a.get("seed") for a in attempts] == [0, REWRITE_SEED],
+           "attempts %s, outcome %s, rewrite_stop %r, added messages equal request 2's last two: %s, "
+           "recorded seeds %s"
            % ([a.get("verdict") for a in attempts], step_1.get("outcome"),
               step_1.get("rewrite_stop"),
               len(attempts) == 2 and len(sent) > 1
-              and attempts[1].get("added_messages") == sent[1][2:]))
+              and attempts[1].get("added_messages") == sent[1][2:],
+              [a.get("seed") for a in attempts]))
 
     pairing = summary["vllm_pairing"]
     pair_line = summary["extra"].get("vllm request lines / paired with an adapter call", "")
