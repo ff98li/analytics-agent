@@ -1,8 +1,10 @@
 """The adapter's rewrite loop (release chain3, RELEASE-SPEC-chain3 items 1, 3, 5),
-and the seed a rewrite is asked with (release chain4, RELEASE-SPEC-chain4 items 1, 2).
+the seed a rewrite is asked with (release chain4, RELEASE-SPEC-chain4 items 1, 2)
+and the limit of four rewrites (release chain5, RELEASE-SPEC-chain5 item 1).
 
 Every expectation comes from the spec: a refused reply of the three kinds that
-can be sent back is asked again inside the same planner call, at most twice,
+can be sent back is asked again inside the same planner call, at most as often
+as the limit allows (two in chain3 and chain4, four since chain5),
 with the step's two messages unchanged, the refused reply and one repair
 message; every other refusal decides the step as before. The expected repair
 text is built from the spec's own block (tests/test_chain_prompt.py), never
@@ -739,8 +741,9 @@ def test_max_rewrites_one_rewrites_once(tmp_path: Path) -> None:
     assert_step_ends_as_its_last_attempt(calls(tmp_path)[0]["step"])
 
 
-@pytest.mark.parametrize("value", [-1, 3])
-def test_max_rewrites_outside_zero_to_two_is_refused(tmp_path: Path, value: int) -> None:
+# Chain5: the allowed range is 0..4; a limit of two stays a valid setting.
+@pytest.mark.parametrize("value", [-1, 5])
+def test_max_rewrites_outside_zero_to_four_is_refused(tmp_path: Path, value: int) -> None:
     pack = require_pack()
     trajectory = Trajectory("t1", pack.cases[SCRIPTED], SEED, "model",
                             Replies([], Clock()))
@@ -752,6 +755,104 @@ def test_max_rewrites_outside_zero_to_two_is_refused(tmp_path: Path, value: int)
               "--port-file", str(tmp_path / "p"), "--max-rewrites", str(value)])
     assert caught.value.code == 2
     assert not (tmp_path / "r").exists()
+
+
+def test_a_limit_of_four_is_accepted(tmp_path: Path) -> None:
+    pack = require_pack()
+    trajectory = Trajectory("t1", pack.cases[SCRIPTED], SEED, "model",
+                            Replies([], Clock()))
+    engine = Engine(pack, {"t1": trajectory}, tmp_path, max_rewrites=4)
+    assert engine.max_rewrites == 4
+    # main() gets past the limit check and stops only at the token file this
+    # test does not write, so the limit itself raised no usage error.
+    with pytest.raises(FileNotFoundError):
+        main(["--pack-dir", str(tmp_path), "--trajectories", str(tmp_path / "t.json"),
+              "--record-dir", str(tmp_path / "r"), "--token-file", str(tmp_path / "k"),
+              "--port-file", str(tmp_path / "p"), "--max-rewrites", "4"])
+    assert not (tmp_path / "r").exists()
+
+
+# -- chain5: a limit of four rewrites (RELEASE-SPEC-chain5 item 1) ---------------
+
+def _five_refusals() -> list:
+    """Five refused replies, each different from the one before, so that only
+    the limit can stop the step."""
+
+    return [parsed(literal_refused(), json.dumps(literal_refused(), indent=2)),
+            parsed(schema_refused()),
+            parsed(outputs_refused()),
+            parsed(literal_refused(), json.dumps(literal_refused(), indent=1)),
+            parsed(schema_refused(), json.dumps(schema_refused(), indent=1))]
+
+
+def test_with_a_limit_of_four_five_refusals_stop_at_the_limit(tmp_path: Path) -> None:
+    engine, source = make(tmp_path, _five_refusals() + [parsed(valid_first())],
+                          max_rewrites=4)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 5  # one first reply and four rewrites, never a sixth
+    step = calls(tmp_path)[0]["step"]
+    assert [a["attempt"] for a in step["attempts"]] == [1, 2, 3, 4, 5]
+    assert step["rewrite_stop"] == "limit" and step["outcome"] == "step_parse_failure"
+    assert [a["outcome"] for a in step["attempts"]] == [
+        "step_invalid", "step_parse_failure", "step_parse_failure", "step_invalid",
+        "step_parse_failure"]
+    # Only the last attempt is not sent back, so only it has no rewrite request.
+    assert ["rewrite_request" in a for a in step["attempts"]] == [True] * 4 + [False]
+    assert_step_ends_as_its_last_attempt(step)
+    trajectory = summary(tmp_path)
+    assert trajectory["max_rewrites"] == 4
+    assert trajectory["steps"][0]["attempts"] == 5
+    assert trajectory["adapter_stop_reason"] == "step_parse_failure"
+    assert ask(engine, request([], "rows=1", tag="2")) == {"next": "STOP"}
+    assert source.calls == 5
+
+
+@pytest.mark.parametrize("rewrites", [3, 4])
+def test_with_a_limit_of_four_a_step_passes_at_a_late_rewrite(
+        tmp_path: Path, rewrites: int) -> None:
+    replies = _five_refusals()[:rewrites] + [parsed(valid_first())]
+    engine, source = make(tmp_path, replies, max_rewrites=4)
+    assert ask(engine, request([]))["next"] == "subgraph"
+    assert source.calls == rewrites + 1
+    step = calls(tmp_path)[0]["step"]
+    assert step["outcome"] == "emitted" and step["rewrite_stop"] is None
+    assert [a["verdict"] for a in step["attempts"]][-1] == "accepted"
+    assert len(step["attempts"]) == rewrites + 1
+    assert_step_ends_as_its_last_attempt(step)
+    assert summary(tmp_path)["steps"][0]["attempts"] == rewrites + 1
+
+
+@pytest.mark.parametrize("repeated", [2, 3])
+def test_with_a_limit_of_four_a_rewrite_that_repeats_the_one_before_stops(
+        tmp_path: Path, repeated: int) -> None:
+    # With a limit of two the comparison could only stop the first rewrite;
+    # with four it also stops the second (repeating the first) and the third
+    # (repeating the second), before the limit is reached.
+    replies = _five_refusals()[:repeated]
+    replies.append(copy.deepcopy(replies[-1]))
+    replies += [parsed(outputs_refused()), parsed(valid_first())]
+    engine, source = make(tmp_path, replies, max_rewrites=4, rewrite_seed=REWRITE_SEED)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == repeated + 1  # not four attempts, nor five
+    step = calls(tmp_path)[0]["step"]
+    assert step["rewrite_stop"] == "identical"
+    assert len(step["attempts"]) == repeated + 1
+    last, before = step["attempts"][-1], step["attempts"][-2]
+    assert last["model"]["raw_text"] == before["model"]["raw_text"]
+    assert "rewrite_request" not in last
+    assert_step_ends_as_its_last_attempt(step)
+
+
+def test_with_a_limit_of_four_every_rewrite_is_asked_with_the_rewrite_seed(
+        tmp_path: Path) -> None:
+    engine, source = make(tmp_path, _five_refusals() + [parsed(valid_first())],
+                          max_rewrites=4, rewrite_seed=REWRITE_SEED)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    # The first reply keeps the trajectory's seed; all four rewrites use 67.
+    assert _asked_seeds(source) == [SEED] + [REWRITE_SEED] * 4
+    step = calls(tmp_path)[0]["step"]
+    assert _recorded_seeds(step) == [SEED] + [REWRITE_SEED] * 4
+    assert step["rewrite_stop"] == "limit"
 
 
 # -- C7: records ----------------------------------------------------------------
@@ -1127,7 +1228,8 @@ def test_the_run_script_s_flags_are_accepted() -> None:
     assert variables["rewrite_start_limit_seconds"] == "540"
     assert variables["call_deadline_seconds"] == "300"
     args = build_parser().parse_args(_resolved(fixed + model, variables))
-    assert args.max_rewrites == 2
+    # Chain5: the model phase allows four rewrites (two in chain3 and chain4).
+    assert args.max_rewrites == 4
     assert args.rewrite_start_limit == 540.0
     assert args.rewrite_seed == 67
     # The scripted phase passes no rewrite flag and runs with the defaults.

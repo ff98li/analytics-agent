@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Trajectory table and pipeline checks for the chain releases
 (RELEASE-SPEC-chain1; the reply counts and the request pairing are chain2's;
-the attempts, the rewrite table and the rewrite counts are chain3's).
+the attempts, the rewrite table and the rewrite counts are chain3's; the
+counts for three and four rewrites are chain5's).
 
 Reads the evidence directory chain-run.sh leaves (logs/chain) and nothing
 else. Everything here is a count or a comparison of recorded values; no
@@ -27,7 +28,8 @@ vLLM request log.
     unknown               the records do not fit any of the above
 
 A step is answered by one or more attempts, one model call each: the first
-reply and up to two rewrites (chain3). They are read from step.attempts; a
+reply and up to max_rewrites rewrites, two in chain3 and chain4, four since
+chain5, so at most five attempts. They are read from step.attempts; a
 record written before chain3 has no such list, and its step is one attempt
 described by the step's own keys, started when the planner call was received.
 An entry of the list that is not an object still counts as an attempt and is
@@ -57,7 +59,12 @@ An attempt that records its seed (chain4 on) must record the trajectory's seed
 for a first reply and trajectory.json's rewrite_seed (else the trajectory's)
 for a rewrite, and its paired line must show that seed, or criterion 8 fails,
 since a seed that never reached vLLM would be misread as "another seed does
-not help".
+not help". A line shows a seed only in a complete field, its digits followed
+by a comma or by the bracket that closes SamplingParams(...), so that a cut
+line cannot pass for another seed. A seed key whose value is not an integer is
+reported too; an attempt without the key (before chain4) is not checked. The
+message for a line with another seed gives the line's stamp, since the line
+was paired by time and a reader must be able to check that by hand.
 
 Trajectories that did not run (not_started, interrupted) are listed by name
 and left out of every count below and of the rewrite counts.
@@ -86,8 +93,10 @@ not the reply was valid. A reply is one model call that returned a text.
 After everything above (and after the scripted check's verdict) come the
 rewrite table and counts of RELEASE-SPEC-chain3, over the model trajectories
 that ran: one line per attempt; how many trajectories reach final with at
-most 0, 1 and 2 rewrites, cut from this run's own records (a trajectory
-reaches final under limit L when it did here and every step has an accepted
+most 0, 1 and 2 rewrites, and, only when the run's own limit is above 2
+(chain5 on), with at most 3 and 4 on a line of their own, so that the output
+on older records stays as it was; all cut from this run's own records (a
+trajectory reaches final under limit L when it did here and every step has an accepted
 attempt among its first L+1; a step without one counts under no limit, and an
 attempt derived from a record before chain3 is accepted when its step was
 emitted; a limit above the run's own max_rewrites is n/a); and the fate of
@@ -134,9 +143,13 @@ PAIR_SLACK = datetime.timedelta(seconds=1)
 STEP_PLAN_KEYS = ("disposition", "continuation", "nodes")
 WRAPPER_DEPTH = 4
 NOT_RUN = ("not_started", "interrupted")
-# A first reply and at most two rewrites (RELEASE-SPEC-chain3).
-MAX_ATTEMPTS = 3
+# A first reply and at most four rewrites (RELEASE-SPEC-chain5; two before);
+# a step may have no more attempts than its run's own max_rewrites allows.
+MAX_ATTEMPTS = 5
 REWRITE_LIMITS = (0, 1, 2)
+# Counted and printed only for a run whose limit is above 2, so that the
+# output on the records of chain1 to chain4 does not change.
+FURTHER_REWRITE_LIMITS = (3, 4)
 FATES = ("identical", "passed", "refused_same_first_code", "refused_other_first_code", "other")
 FATE_TEXT = {
     "identical": "identical",
@@ -402,7 +415,8 @@ def step_attempts(call, step, max_rewrites, scripted, seed=None, rewrite_seed=No
                         else ended == verdict):
                     problems.append("step %s: attempt %s ended %s after the verdict %s"
                                     % (index, number, ended, verdict))
-        # Criterion 8 of chain3: 0 to 3 attempts, the outcome follows the last.
+        # Criterion 8: 0 to max_rewrites + 1 attempts (at most 5), the outcome
+        # follows the last.
         outcome = step.get("outcome")
         allowed = min(MAX_ATTEMPTS, max_rewrites + 1)
         if len(attempts) > allowed:
@@ -433,6 +447,11 @@ def step_attempts(call, step, max_rewrites, scripted, seed=None, rewrite_seed=No
         later_seed = rewrite_seed if is_seed(rewrite_seed) else seed
         for position, attempt in enumerate(attempts):
             expected = seed if position == 0 else later_seed
+            # A seed that is there but not an integer cannot be checked against
+            # vLLM, so it is reported rather than read as "no seed recorded".
+            if "seed" in entries[position] and not is_seed(attempt["seed"]):
+                problems.append("step %s: attempt %s records a seed that is not an integer: %r"
+                                % (index, attempt["attempt"], attempt["seed"]))
             if is_seed(attempt["seed"]) and attempt["seed"] != expected:
                 problems.append("step %s: attempt %s records seed %s, expected %s"
                                 % (index, attempt["attempt"], attempt["seed"], expected))
@@ -872,9 +891,14 @@ def line_moment(stamp, year):
 
 
 def line_seed(line):
-    """The integer seed= of a request line's SamplingParams; None when it shows none."""
+    """The integer seed= of a request line's SamplingParams; None when it shows none.
+
+    Only a complete field counts: the digits must be followed by a comma or by
+    the bracket that closes SamplingParams(...). A line cut right after the
+    digits might have held a longer number.
+    """
     params = line.split("SamplingParams(", 1)
-    match = re.search(r"\bseed=(-?\d+)\b", params[1]) if len(params) == 2 else None
+    match = re.search(r"\bseed=(-?\d+)(?=[,)])", params[1]) if len(params) == 2 else None
     return int(match.group(1)) if match else None
 
 
@@ -939,10 +963,13 @@ def pair_vllm_requests(views, stamps, seeds=None):
                         step["vllm_request_at"] = stamps[position]
                     # chain4: the seed the adapter asked with must have reached vLLM.
                     if is_seed(attempt["seed"]) and seeds[position] != attempt["seed"]:
+                        # The line was attributed by time only; its stamp lets a
+                        # reader check that attribution in the log by hand.
                         view["problems"].append(
-                            "step %s: attempt %s was asked with seed %s, its request line "
-                            "has seed %s" % (step["step_index"], attempt["attempt"],
-                                             attempt["seed"], seeds[position]))
+                            "step %s: attempt %s was asked with seed %s, the request line "
+                            "paired with it by time (stamped %s) has seed %s" % (
+                                step["step_index"], attempt["attempt"], attempt["seed"],
+                                stamps[position], seeds[position]))
                     counts["paired"] += 1
                     position += 1
                     paired = True
@@ -998,14 +1025,18 @@ def rewrite_summary(views):
     # The scripted trajectory runs without rewrites, so only model ones set it.
     limits = [view["max_rewrites"] for view in ran if view["max_rewrites"] is not None]
     run_max = min(limits) if limits else 0
-    final_within = []
-    for limit in REWRITE_LIMITS:
-        if limit > run_max:
-            final_within.append(None)  # not in this run's records
-        else:
-            final_within.append(sum(1 for view in ran if view["outcome"] == "final"
-                                    and view["rewrites_needed"] is not None
-                                    and view["rewrites_needed"] <= limit))
+
+    def final_within(limits):
+        counts = []
+        for limit in limits:
+            if limit > run_max:
+                counts.append(None)  # not in this run's records
+            else:
+                counts.append(sum(1 for view in ran if view["outcome"] == "final"
+                                  and view["rewrites_needed"] is not None
+                                  and view["rewrites_needed"] <= limit))
+        return counts
+
     fates = dict((fate, 0) for fate in FATES)
     other = {}
     rewrites = []
@@ -1024,16 +1055,20 @@ def rewrite_summary(views):
                     "prompt_token_delta": attempt["prompt_token_delta"],
                     "replaced_completion_tokens": attempt["replaced_completion_tokens"],
                 })
-    return {
+    summary = {
         "max_rewrites": run_max,
         "model_trajectories_ran": len(ran),
-        "final_within": final_within,
+        "final_within": final_within(REWRITE_LIMITS),
         "fates": fates,
         "other": other,
         "rewrites": rewrites,
         "not_run": [{"trajectory_id": view["trajectory_id"], "mode": view["mode"],
                      "state": view["outcome"]} for view in views if not view["ran"]],
     }
+    # Only above the limit of chain3 and chain4, whose outputs stay as they were.
+    if run_max > max(REWRITE_LIMITS):
+        summary["final_within_3_4"] = final_within(FURTHER_REWRITE_LIMITS)
+    return summary
 
 
 def render_rewrites(views, rewrites):
@@ -1072,6 +1107,12 @@ def render_rewrites(views, rewrites):
                      " / ".join("n/a" if count is None else str(count)
                                 for count in rewrites["final_within"]),
                      rewrites["model_trajectories_ran"], rewrites["max_rewrites"]))
+    if "final_within_3_4" in rewrites:
+        lines.append("model trajectories that reach final with at most 3 / 4 rewrites: "
+                     "%s of %d (max_rewrites %d)" % (
+                         " / ".join("n/a" if count is None else str(count)
+                                    for count in rewrites["final_within_3_4"]),
+                         rewrites["model_trajectories_ran"], rewrites["max_rewrites"]))
     fates = rewrites["fates"]
     lines.append("rewrite fates: %d rewrites; %s%s" % (
         sum(fates.values()),

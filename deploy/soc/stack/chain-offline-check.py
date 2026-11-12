@@ -22,8 +22,8 @@ Six trajectories:
 
 The first five run on one adapter process without any rewrite flag. The sixth
 (chain3) is a model trajectory on a second adapter process started as in the
-model phase: --max-rewrites 2 --rewrite-start-limit 540 --rewrite-seed 67
-(the last one since chain4), --local-http-config and --serving-manifest. Its
+model phase: --max-rewrites 4 (2 before chain5) --rewrite-start-limit 540
+--rewrite-seed 67 (since chain4), --local-http-config and --serving-manifest. Its
 model calls go through the product's local-http
 transport to a fake model endpoint in this script, which keeps every request
 body, writes one vLLM-style "Received request" line per chat request to
@@ -78,7 +78,7 @@ ALIAS = "cp5105-qwen3-8b"
 REVISION = "b968826d9c46dd6066d109eabc6255188de91218"
 # The model phase's adapter flags (chain-run.sh).
 REWRITE_SEED = 67
-REWRITE_FLAGS = ["--max-rewrites", "2", "--rewrite-start-limit", "540",
+REWRITE_FLAGS = ["--max-rewrites", "4", "--rewrite-start-limit", "540",
                  "--rewrite-seed", str(REWRITE_SEED)]
 # The repair message's first line as RELEASE-SPEC-chain3 prints it; taken from
 # the spec, not from the product, so that a drift in either one shows here.
@@ -691,7 +691,9 @@ def main():
            and rewrites["fates"] == {"identical": 0, "passed": 1, "refused_same_first_code": 0,
                                      "refused_other_first_code": 0, "other": 0}
            and rewrites["model_trajectories_ran"] == 1
-           and rewrites["final_within"] == [0, 1, 1],
+           and rewrites["final_within"] == [0, 1, 1]
+           # chain5: the run's limit is four, so the two further counts are there.
+           and rewrites.get("final_within_3_4") == [1, 1],
            "request lines / paired: %s, fates %s, final with at most 0/1/2 rewrites %s of %d"
            % (pair_line, rewrites["fates"], rewrites["final_within"],
               rewrites["model_trajectories_ran"]))

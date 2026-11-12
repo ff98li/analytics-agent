@@ -7,7 +7,7 @@
 #      check it (criteria 3 and 5) -- before vLLM is started;
 #   3. start vLLM with A1's command line, then run the four cases with seeds 0
 #      and 1, one dynamic job each, within the model budget. Only here the
-#      adapter may send a refused step back to the model, at most twice inside
+#      adapter may send a refused step back to the model, at most four times (twice before chain5) inside
 #      one planner call (release chain3).
 #
 # The exit code is decided by 1 and 2 and by whether this script's own two
@@ -603,7 +603,7 @@ if start_vllm; then
     if start_adapter "$chain_dir/plan-model.json" \
         --local-http-config "$chain_dir/vllm/local-http.json" \
         --serving-manifest "$chain_dir/vllm/serving-manifest.json" \
-        --max-rewrites 2 --rewrite-start-limit "$rewrite_start_limit_seconds" \
+        --max-rewrites 4 --rewrite-start-limit "$rewrite_start_limit_seconds" \
         --rewrite-seed "$rewrite_seed"; then
         for id in $model_ids; do
             if [ "$(date +%s)" -ge "$model_deadline" ]; then

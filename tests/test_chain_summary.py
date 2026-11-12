@@ -1000,17 +1000,19 @@ def test_a_request_line_with_another_seed_is_a_problem(tmp_path: Path) -> None:
     summary, text = seed_run(tmp_path, [0, 67], [0, 0])
     view = summary["trajectories"][0]
     assert view["problems"] == [
-        "step 1: attempt 2 was asked with seed 67, its request line has seed 0"], text
+        "step 1: attempt 2 was asked with seed 67, the request line paired with it by time "
+        "(stamped 11-11 10:00:05) has seed 0"], text
     assert view["steps"][0]["attempts"][1]["vllm_request_seed"] == 0
-    assert "PROBLEMS: step 1: attempt 2 was asked with seed 67, its request line has seed 0" \
-        in text
+    assert ("PROBLEMS: step 1: attempt 2 was asked with seed 67, the request line paired with "
+            "it by time (stamped 11-11 10:00:05) has seed 0") in text
 
 
 def test_a_request_line_without_a_seed_is_a_problem(tmp_path: Path) -> None:
     summary, text = seed_run(tmp_path, [0, 67], [0, None])
     view = summary["trajectories"][0]
     assert view["problems"] == [
-        "step 1: attempt 2 was asked with seed 67, its request line has seed None"], text
+        "step 1: attempt 2 was asked with seed 67, the request line paired with it by time "
+        "(stamped 11-11 10:00:05) has seed None"], text
     assert view["steps"][0]["attempts"][1]["vllm_request_seed"] is None
 
 
@@ -1059,3 +1061,117 @@ def test_records_without_seeds_are_not_checked(tmp_path: Path) -> None:
         for step in view["steps"]:
             assert step["attempts"][0]["seed"] is None
             assert step["attempts"][0]["vllm_request_seed"] is None
+
+
+# -- release chain5: four rewrites, and the review of chain4 -----------------
+
+def test_final_within_three_and_four_rewrites_under_a_limit_of_four(tmp_path: Path) -> None:
+    evidence = Evidence(tmp_path)
+    # One trajectory per number of rewrites its one step needs, 0 to 4.
+    for refusals in range(5):
+        evidence.trajectory("r%d" % refusals, [accepted_after(refusals, 1, refusals, "s1_r1"),
+                                               {"at": "10:%02d:50" % refusals}],
+                            "final", max_rewrites=4)
+        lines_for(evidence, *["10:%02d:%02d" % (refusals, 5 * n) for n in range(refusals + 1)])
+    summary, text = evidence.summarize()
+    assert all(view["problems"] == [] for view in summary["trajectories"]), text
+    assert [view["rewrites_needed"] for view in summary["trajectories"]] == [0, 1, 2, 3, 4]
+    rewrites = summary["rewrites"]
+    assert rewrites["max_rewrites"] == 4
+    assert rewrites["final_within"] == [1, 2, 3]
+    assert rewrites["final_within_3_4"] == [4, 5]
+    lines = text.splitlines()
+    old = lines.index("model trajectories that reach final with at most 0 / 1 / 2 rewrites: "
+                      "1 / 2 / 3 of 5 (max_rewrites 4)")
+    assert lines[old + 1] == ("model trajectories that reach final with at most 3 / 4 "
+                              "rewrites: 4 / 5 of 5 (max_rewrites 4)")
+    assert "  r4 step 1 attempt 5: emitted  fate passed" in text
+    # A limit of three cannot say what a fourth rewrite would have done.
+    evidence = Evidence(tmp_path / "three")
+    evidence.trajectory("t", [accepted_after(3, 1, 0, "s1_r1"), {"at": "10:00:50"}], "final",
+                        max_rewrites=3)
+    lines_for(evidence, "10:00:00", "10:00:05", "10:00:10", "10:00:15")
+    summary, text = evidence.summarize()
+    assert summary["rewrites"]["final_within"] == [0, 0, 0]
+    assert summary["rewrites"]["final_within_3_4"] == [1, None]
+    assert ("model trajectories that reach final with at most 3 / 4 rewrites: "
+            "1 / n/a of 1 (max_rewrites 3)") in text
+
+
+def test_a_run_with_a_limit_of_two_has_no_line_and_no_key_for_three_and_four(
+        tmp_path: Path) -> None:
+    for limit in (0, 2):
+        evidence = Evidence(tmp_path / str(limit))
+        evidence.trajectory("t", [accepted_after(0, 1, 0, "s1_r1"), {"at": "10:01:00"}],
+                            "final", max_rewrites=limit)
+        lines_for(evidence, "10:00:00")
+        summary, text = evidence.summarize()
+        assert "final_within_3_4" not in summary["rewrites"]
+        assert "at most 3 / 4 rewrites" not in text
+        assert "model trajectories that reach final with at most 0 / 1 / 2 rewrites: " in text
+    # A record before chain3 has no limit at all.
+    summary, text = base(tmp_path / "old").summarize()
+    assert "final_within_3_4" not in summary["rewrites"] and "3 / 4 rewrites" not in text
+
+
+def test_five_attempts_are_allowed_under_a_limit_of_four_only(tmp_path: Path) -> None:
+    for limit, problems in ((4, []), (2, ["step 1 has 5 attempts, more than 3"])):
+        evidence = Evidence(tmp_path / str(limit))
+        evidence.trajectory("t", [accepted_after(4, 1, 0, "s1_r1"), {"at": "10:01:00"}],
+                            "final", max_rewrites=limit)
+        lines_for(evidence, "10:00:00", "10:00:05", "10:00:10", "10:00:15", "10:00:20")
+        summary, text = evidence.summarize()
+        assert summary["trajectories"][0]["problems"] == problems, text
+    # A run that names a limit above four still allows five attempts at most.
+    evidence = Evidence(tmp_path / "nine")
+    evidence.trajectory("t", [accepted_after(5, 1, 0, "s1_r1"), {"at": "10:01:00"}], "final",
+                        max_rewrites=9)
+    lines_for(evidence, "10:00:00", "10:00:05", "10:00:10", "10:00:15", "10:00:20", "10:00:25")
+    summary, text = evidence.summarize()
+    assert summary["trajectories"][0]["problems"] == ["step 1 has 6 attempts, more than 5"], text
+
+
+def test_a_request_line_shows_a_seed_only_in_a_complete_field() -> None:
+    line_seed = script_module().line_seed
+    head = "INFO 11-12 19:31:37 [request_logger.py:63] Received request x: params: "
+    assert line_seed(head + "SamplingParams(n=1, seed=67, stop=[])") == 67
+    assert line_seed(head + "SamplingParams(n=1, seed=67)") == 67
+    assert line_seed(head + "SamplingParams(n=1, seed=-1, stop=[])") == -1
+    # Cut right after the digits: the number might have gone on.
+    assert line_seed(head + "SamplingParams(n=1, seed=6") is None
+    assert line_seed(head + "SamplingParams(n=1, seed=67") is None
+    assert line_seed(head + "SamplingParams(n=1, seed=67\n") is None
+    assert line_seed(head + "SamplingParams(n=1, seed=None, stop=[])") is None
+    assert line_seed(head + "n=1, seed=67, stop=[]") is None
+
+
+def test_a_seed_that_is_not_an_integer_is_a_problem(tmp_path: Path) -> None:
+    for value, shown in (("67", "'67'"), (True, "True"), (None, "None"), (67.0, "67.0")):
+        evidence = Evidence(tmp_path / shown.strip("'"))
+        step = seeded(1, "10:00:00", "emitted", [0, None], ops=("s1_r1",))
+        step["attempts"][1]["seed"] = value
+        evidence.trajectory("t", [step, {"at": "10:01:00"}], "final", max_rewrites=4,
+                            rewrite_seed=67)
+        evidence.request_line("10:00:00", 0)
+        evidence.request_line("10:00:05", 67)
+        summary, text = evidence.summarize()
+        assert summary["trajectories"][0]["problems"] == [
+            "step 1: attempt 2 records a seed that is not an integer: %s" % shown], text
+    # Without the key the attempt is not checked, as in chain1 to chain3.
+    summary, text = seed_run(tmp_path / "absent", [0, None], [0, 5])
+    assert summary["trajectories"][0]["problems"] == [], text
+
+
+def test_a_seed_mismatch_names_the_stamp_of_the_line_paired_by_time(tmp_path: Path) -> None:
+    evidence = Evidence(tmp_path)
+    evidence.trajectory("t", [seeded(1, "10:00:00", "emitted", [0, 67], ops=("s1_r1",)),
+                              {"at": "10:01:00"}], "final", max_rewrites=4, rewrite_seed=67)
+    evidence.request_line("10:00:00", 0)
+    # vLLM logged the rewrite a second after it was asked, with another seed.
+    evidence.request_line("10:00:06", 1)
+    summary, text = evidence.summarize()
+    assert summary["trajectories"][0]["problems"] == [
+        "step 1: attempt 2 was asked with seed 67, the request line paired with it by time "
+        "(stamped 11-11 10:00:06) has seed 1"], text
+    assert summary["trajectories"][0]["steps"][0]["attempts"][1]["vllm_request_at"] \
+        == "11-11 10:00:06"

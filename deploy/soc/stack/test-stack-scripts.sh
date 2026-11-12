@@ -189,10 +189,11 @@ grep -Fq -- '--max-num-seqs 1 --gpu-memory-utilization 0.85 --enforce-eager --se
 grep -Fq 'vllm_cuda_home="${STACK_CHAIN_CUDA_HOME:-/usr/local/cuda}"' "$SCRIPT_DIR/chain-run.sh"
 grep -Fq '"HOME=$HOME" "CUDA_HOME=$vllm_cuda_home"' "$SCRIPT_DIR/chain-run.sh"
 grep -Fq '>"$chain_dir/vllm/toolkit.txt"' "$SCRIPT_DIR/chain-run.sh"
-# chain3: only the model phase's adapter may send a refused step back, at most
-# twice, and a planner call with rewrites still ends below the planner timeout:
+# chain3: only the model phase's adapter may send a refused step back (at most
+# twice then, four times since chain5), and a planner call with rewrites still
+# ends below the planner timeout:
 # the last rewrite starts within the limit and one model call has its deadline.
-grep -Fq -- '--max-rewrites 2 --rewrite-start-limit "$rewrite_start_limit_seconds" \' \
+grep -Fq -- '--max-rewrites 4 --rewrite-start-limit "$rewrite_start_limit_seconds" \' \
     "$SCRIPT_DIR/chain-run.sh"
 [ "$(grep -c -- '--max-rewrites' "$SCRIPT_DIR/chain-run.sh")" = 1 ]
 [ "$(grep -c -- '--rewrite-start-limit' "$SCRIPT_DIR/chain-run.sh")" = 1 ]

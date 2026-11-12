@@ -87,7 +87,8 @@ MAX_PROMPT_BYTES = 30 * 1024
 # A rewrite request is also held to an estimate in tokens: the same 16384 minus
 # 8192, less a margin of 64.
 MAX_REWRITE_PROMPT_TOKENS = 16384 - 8192 - 64
-MAX_REWRITES = 2
+# Two in releases chain3 and chain4, four since chain5: a step has at most five replies.
+MAX_REWRITES = 4
 # No rewrite starts later than this into one planner call. With the 300 s
 # deadline of one model call the call ends within 840 s, below the 900 s
 # Lumilake waits (chain-trajectory.yaml); test-stack-scripts.sh pins the sum.
