@@ -28,9 +28,13 @@ from analytics_agent.chain.sqlcompile import ROW_CAP
 from analytics_agent.chain.step import STEP_BUDGET
 
 PROMPT_VERSION = "dynamic-chain-planner/v2"
-REPAIR_VERSION = "dynamic-chain-repair/v1"
+# v2 (release chain7): detail lines under NODE_UNREACHABLE and COLUMN_UNKNOWN.
+REPAIR_VERSION = "dynamic-chain-repair/v2"
 # At most this many lines of each kind in a repair message, and this many
-# characters of one contract error's message.
+# characters of one contract error's message. Since chain7 the detail lines
+# under an issue (chain/diagnose.py) are a third kind under the same two
+# limits: at most REPAIR_MAX_LINES of them in the whole message and at most
+# REPAIR_MESSAGE_CAP characters each (see repair_issue_lines).
 REPAIR_MAX_LINES = 8
 REPAIR_MESSAGE_CAP = 300
 
@@ -236,6 +240,8 @@ def repair_issue_lines(
     issues: Sequence[ValidationIssue],
     contract_errors: Sequence[dict[str, str]] = (),
     contract_error_count: int | None = None,
+    *,
+    details: Sequence[Sequence[str]] | None = None,
 ) -> list[str]:
     """The lines that report a step the validator refused.
 
@@ -244,12 +250,30 @@ def repair_issue_lines(
     does not carry.  Lines beyond REPAIR_MAX_LINES of either kind are replaced
     by one line, "(N more not shown)", at the indentation of the lines it
     stands for.
+
+    ``details`` (release chain7, chain/diagnose.py) holds, per issue, the
+    indented lines that go directly under that issue's own line; the issue's
+    line itself is unchanged.  They are a third kind with the same limits:
+    each is at most REPAIR_MESSAGE_CAP characters (diagnose.py shortens its
+    lists to fit), only issues that are shown get theirs, and at most
+    REPAIR_MAX_LINES of them are written in the whole message, taken in issue
+    order.  An issue whose detail lines were left out, all or some, gets one
+    line "  (N more not shown)" after those that were written, N counting its
+    own left-out lines.
     """
 
     total_errors = len(contract_errors) if contract_error_count is None else contract_error_count
     lines: list[str] = []
-    for issue in issues[:REPAIR_MAX_LINES]:
+    detail_budget = REPAIR_MAX_LINES
+    for position, issue in enumerate(issues[:REPAIR_MAX_LINES]):
         lines.append(f"- {issue.code} at {issue.path}: {issue.message}")
+        extra = list(details[position]) if details is not None and position < len(details) else []
+        if extra:
+            written = extra[:detail_budget]
+            detail_budget -= len(written)
+            lines.extend(line[:REPAIR_MESSAGE_CAP] for line in written)
+            if len(extra) > len(written):
+                lines.append(f"  ({len(extra) - len(written)} more not shown)")
         if issue.code != "SCHEMA_INVALID":
             continue
         for error in contract_errors[:REPAIR_MAX_LINES]:

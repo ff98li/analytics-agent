@@ -129,6 +129,20 @@ def literal_refused() -> dict:
     return step
 
 
+# Chain7: the refused filter "feb" has no schema, so the two nodes after it are
+# reported with COLUMN_UNKNOWN. Those issues follow from the refusal of the
+# filter; the columns they name exist once the filter is right. They get no
+# extra line, chain7 item 2 (an entry per issue, each empty).
+LITERAL_REFUSED_DETAILS: dict[str, list[str]] = {
+    "nodes[ends]": [],
+    "nodes[ret].columns[0].expr": [],
+}
+
+
+def literal_lines() -> list[str]:
+    return spec_lines(literal_refused(), details=LITERAL_REFUSED_DETAILS)
+
+
 def schema_refused() -> dict:
     """A step-contract failure pydantic reports: an unknown top-level key."""
 
@@ -218,18 +232,27 @@ def nbytes(messages: list) -> int:
 
 
 def spec_lines(candidate, *, case: str = SCRIPTED, step_index: int = 1,
-               step_budget: int = STEP_BUDGET) -> list[str]:
+               step_budget: int = STEP_BUDGET,
+               details: dict[str, list[str]] | None = None) -> list[str]:
     """The report lines the spec prescribes for a refused step, built from the
     validator's own issues: code, path and message; under SCHEMA_INVALID one
-    indented line per pydantic error. Only for short reports (no line cut)."""
+    indented line per pydantic error. Only for short reports (no line cut).
+
+    Since chain7 an issue with code NODE_UNREACHABLE or COLUMN_UNKNOWN may carry
+    detail lines; ``details`` gives them by the issue's path, written by hand
+    from the spec's templates, and every such issue must have an entry."""
 
     pack = require_pack()
     result = validate_step(candidate, pack.cases[case], pack.context,
                            step_index=step_index, step_budget=step_budget)
     assert not result.valid and len(result.issues) <= 8
+    details = details or {}
     lines = []
     for issue in result.issues:
         lines.append(f"- {issue.code} at {issue.path}: {issue.message}")
+        if issue.code in ("NODE_UNREACHABLE", "COLUMN_UNKNOWN"):
+            assert issue.path in details, issue.path
+        lines += details.get(issue.path, [])
         if issue.code == "SCHEMA_INVALID":
             assert result.contract_error_count <= 8
             lines += [f"  - at {e['loc'] or '$'}: {e['msg']} [{e['type']}]"
@@ -308,7 +331,7 @@ def test_what_a_rewrite_request_carries(tmp_path: Path) -> None:
     assert (s1, s2, s3) == (1, 1, 1)
     assert seed1 == seed2 == seed3 == SEED
     assert pairs(m1) == first
-    lines_a = spec_lines(literal_refused())
+    lines_a = literal_lines()
     lines_b = spec_lines(schema_refused())
     assert lines_a[0].startswith("- LITERAL_DOMAIN_UNKNOWN at ")
     assert lines_b[0].startswith("- SCHEMA_INVALID at $: ")
@@ -346,7 +369,7 @@ def _rewritten_kinds() -> list:
          "step_parse_failure", "SCHEMA_INVALID", STEP_BUDGET),
         ("contract, chain rule", parsed(outputs_refused()), spec_lines(outputs_refused()),
          "step_parse_failure", "OUTPUTS_ON_CONTINUE", STEP_BUDGET),
-        ("graph validation", parsed(literal_refused()), spec_lines(literal_refused()),
+        ("graph validation", parsed(literal_refused()), literal_lines(),
          "step_invalid", "LITERAL_DOMAIN_UNKNOWN", STEP_BUDGET),
         ("continue at the last step", parsed(valid_first()),
          spec_lines(valid_first(), step_budget=1), "step_invalid",
@@ -621,7 +644,7 @@ def _estimate(prompt_tokens: int, completion_tokens: int, lines: list[str]) -> i
 
 
 def test_a_rewrite_at_the_token_estimate_limit_is_sent(tmp_path: Path) -> None:
-    lines = spec_lines(literal_refused())
+    lines = literal_lines()
     completion = SPEC_MAX_PROMPT_TOKENS - _estimate(4400, 0, lines)
     replies = [parsed(literal_refused(), prompt_tokens=4400, completion_tokens=completion),
                parsed(valid_first())]
@@ -633,7 +656,7 @@ def test_a_rewrite_at_the_token_estimate_limit_is_sent(tmp_path: Path) -> None:
 
 
 def test_a_rewrite_above_the_token_estimate_is_not_sent(tmp_path: Path) -> None:
-    lines = spec_lines(literal_refused())
+    lines = literal_lines()
     completion = SPEC_MAX_PROMPT_TOKENS + 1 - _estimate(4400, 0, lines)
     replies = [parsed(literal_refused(), prompt_tokens=4400, completion_tokens=completion),
                parsed(valid_first())]
@@ -880,7 +903,7 @@ def test_the_records_of_a_step_with_three_attempts(tmp_path: Path) -> None:
     assert step["candidate"] == valid_first() and step["issue_codes"] == []
 
     lines_1 = ["- CONTENT_PARSE_FAILURE at $: malformed JSON"]
-    lines_2 = spec_lines(literal_refused())
+    lines_2 = literal_lines()
     for index, attempt in enumerate(attempts):
         sent = source.asked[index][1]
         assert STAMP_RE.match(attempt["requested_at"]), attempt["requested_at"]
@@ -914,7 +937,8 @@ def test_the_records_of_a_step_with_three_attempts(tmp_path: Path) -> None:
     assert two["refusal_code"] == "LITERAL_DOMAIN_UNKNOWN" and two["report"] == lines_2
     assert two["candidate"] == literal_refused() and two["kind"] == "continue"
     assert two["issue_codes"][0] == "LITERAL_DOMAIN_UNKNOWN"
-    assert [line.split(" ")[1] for line in lines_2] == two["issue_codes"]
+    assert [line.split(" ")[1] for line in lines_2
+            if line.startswith("- ")] == two["issue_codes"]
     assert set(two["validation"]) == VALIDATION_KEYS
     assert two["validation"]["valid"] is False and two["validation"]["layer"] == "validation"
     assert two["validation"]["contract_errors"] == []
@@ -980,7 +1004,7 @@ def test_an_interrupted_rewrite_leaves_the_earlier_attempts_on_disk(tmp_path: Pa
     one, two = call["step"]["attempts"]
     assert one["verdict"] == "step_invalid" and one["model"]["raw_text"] == \
         replies[0].raw_text
-    assert one["report"] == spec_lines(literal_refused())
+    assert one["report"] == literal_lines()
     assert "rewrite_request" in one and "validation" in one
     assert one["outcome"] == "step_invalid"
     assert two["attempt"] == 2 and "model" not in two and "verdict" not in two
@@ -1247,3 +1271,73 @@ def test_the_start_limit_and_one_call_end_below_the_planner_timeout() -> None:
     assert timeout == 900.0
     assert (float(variables["rewrite_start_limit_seconds"])
             + float(variables["call_deadline_seconds"])) < timeout
+
+
+# -- chain7: a reply that repeats an earlier, not adjacent, reply ---------------
+
+def _texts(*keys: str) -> list:
+    """Refused replies by letter; equal letters are byte-identical texts."""
+
+    made = {"A": parsed(literal_refused(), json.dumps(literal_refused(), indent=2)),
+            "B": parsed(schema_refused()),
+            "C": parsed(outputs_refused()),
+            "D": parsed(literal_refused(), json.dumps(literal_refused(), indent=1))}
+    return [copy.deepcopy(made[key]) for key in keys]
+
+
+# A fifth reply is the last one under a limit of four in any case: the limit is
+# looked at first (see below).
+@pytest.mark.parametrize("letters, repeat_of", [("ABA", 1), ("ABCB", 2), ("ABCA", 1)])
+def test_a_reply_equal_to_an_earlier_not_adjacent_reply_stops_with_repeat(
+        tmp_path: Path, letters: str, repeat_of: int) -> None:
+    replies = _texts(*letters) + [parsed(valid_first())]
+    engine, source = make(tmp_path, replies, max_rewrites=4, rewrite_seed=REWRITE_SEED)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == len(letters)  # the repeated request is never sent
+    step = calls(tmp_path)[0]["step"]
+    assert step["rewrite_stop"] == "repeat"
+    last = step["attempts"][-1]
+    assert last["repeat_of"] == repeat_of
+    assert last["model"]["raw_text"] == step["attempts"][repeat_of - 1]["model"]["raw_text"]
+    assert "rewrite_request" not in last
+    assert all("repeat_of" not in a for a in step["attempts"][:-1])
+    assert_step_ends_as_its_last_attempt(step)
+    assert summary(tmp_path)["steps"][0]["rewrite_stop"] == "repeat"
+    assert summary(tmp_path)["adapter_stop_reason"] == step["outcome"]
+
+
+def test_a_reply_equal_to_the_one_before_still_stops_as_identical(tmp_path: Path) -> None:
+    # A also appears earlier, but the reply just before is the one it repeats.
+    replies = _texts("A", "B", "B") + [parsed(valid_first())]
+    engine, source = make(tmp_path, replies, max_rewrites=4)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 3
+    step = calls(tmp_path)[0]["step"]
+    assert step["rewrite_stop"] == "identical"
+    assert all("repeat_of" not in a for a in step["attempts"])
+    replies = _texts("A", "B", "A", "A") + [parsed(valid_first())]
+    engine, source = make(tmp_path / "two", replies, max_rewrites=4)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    # The third reply repeats the first, so the step stops there already.
+    assert source.calls == 3
+    assert calls(tmp_path / "two")[0]["step"]["rewrite_stop"] == "repeat"
+
+
+def test_the_limit_is_looked_at_before_a_repeat(tmp_path: Path) -> None:
+    replies = _texts("A", "B", "A") + [parsed(valid_first())]
+    engine, source = make(tmp_path, replies, max_rewrites=2)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 3
+    step = calls(tmp_path)[0]["step"]
+    assert step["rewrite_stop"] == "limit"
+    assert all("repeat_of" not in a for a in step["attempts"])
+
+
+def test_a_reply_that_differs_from_every_earlier_one_by_a_byte_is_asked_again(
+        tmp_path: Path) -> None:
+    first = json.dumps(literal_refused(), indent=2)
+    replies = [parsed(literal_refused(), first), parsed(schema_refused()),
+               parsed(literal_refused(), first + " "), parsed(valid_first())]
+    engine, source = make(tmp_path, replies, max_rewrites=4)
+    assert ask(engine, request([]))["next"] == "subgraph"
+    assert source.calls == 4

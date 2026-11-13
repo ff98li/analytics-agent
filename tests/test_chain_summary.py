@@ -1175,3 +1175,50 @@ def test_a_seed_mismatch_names_the_stamp_of_the_line_paired_by_time(tmp_path: Pa
         "(stamped 11-11 10:00:06) has seed 1"], text
     assert summary["trajectories"][0]["steps"][0]["attempts"][1]["vllm_request_at"] \
         == "11-11 10:00:06"
+
+
+# -- release chain7: a step stopped because a reply repeats an earlier one -------
+
+def _repeating_step(stop: str) -> dict[str, Any]:
+    """Three attempts, the third byte-identical to the first (not to the second)."""
+    attempts = [tried("10:00:00", "step_invalid", "A", "NODE_UNREACHABLE"),
+                tried("10:00:05", "step_parse_failure", "B", "MATERIALIZE_COUNT"),
+                tried("10:00:10", "step_invalid", "A", "NODE_UNREACHABLE")]
+    if stop == "repeat":
+        attempts[2]["repeat_of"] = 1
+    return stepped(1, "10:00:00", "step_invalid", attempts, stop=stop)
+
+
+def test_a_repeat_is_counted_in_its_own_class(tmp_path: Path) -> None:
+    evidence = Evidence(tmp_path)
+    evidence.trajectory("rep", [_repeating_step("repeat")], "step_invalid", max_rewrites=4)
+    lines_for(evidence, "10:00:00", "10:00:05", "10:00:10")
+    summary, text = evidence.summarize()
+    assert all(view["problems"] == [] for view in summary["trajectories"]), text
+    rewrites = summary["rewrites"]
+    assert rewrites["fates"] == {"identical": 0, "repeat": 1, "passed": 0,
+                                 "refused_same_first_code": 0,
+                                 "refused_other_first_code": 1, "other": 0}
+    assert [entry["fate"] for entry in rewrites["rewrites"]] == [
+        "refused_other_first_code", "repeat"]
+    assert ("rewrite fates: 2 rewrites; identical 0, repeat 1, passed 0, refused again, "
+            "same first code 0, refused again, other first code 1, other 0\n") in text
+    assert ("  rep step 1 attempt 3: step_invalid [NODE_UNREACHABLE]  fate repeat  prompt "
+            "tokens +0 vs replaced completion 50  rewrite stopped: repeat\n") in text
+
+
+def test_without_a_repeat_stop_the_lines_are_as_before(tmp_path: Path) -> None:
+    # The same texts under the stop "limit", as the chain5 and chain6 records
+    # hold them: the fate comes from the record's stop, not from the texts, so
+    # neither the counts nor the printed lines gain a "repeat".
+    evidence = Evidence(tmp_path)
+    evidence.trajectory("old", [_repeating_step("limit")], "step_invalid", max_rewrites=2)
+    lines_for(evidence, "10:00:00", "10:00:05", "10:00:10")
+    summary, text = evidence.summarize()
+    assert all(view["problems"] == [] for view in summary["trajectories"]), text
+    rewrites = summary["rewrites"]
+    assert rewrites["fates"] == {"identical": 0, "passed": 0, "refused_same_first_code": 0,
+                                 "refused_other_first_code": 2, "other": 0}
+    assert ("rewrite fates: 2 rewrites; identical 0, passed 0, refused again, same first "
+            "code 0, refused again, other first code 2, other 0\n") in text
+    assert "repeat" not in text

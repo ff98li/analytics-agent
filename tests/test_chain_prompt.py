@@ -11,6 +11,7 @@ from analytics_agent.chain.prompt import (
     EXECUTION_SEMANTICS,
     OUTPUT_CONTRACT_HINT,
     PROMPT_VERSION,
+    REPAIR_VERSION,
     build_chain_prompt,
     build_repair_message,
     build_rewrite_prompt,
@@ -341,6 +342,33 @@ def test_more_than_eight_lines_of_either_kind_are_cut() -> None:
     exactly = repair_issue_lines([_issue("SCHEMA_INVALID")], errors[:8], 8)
     assert len(exactly) == 9 and not any("more not shown" in line for line in exactly)
     assert len(repair_issue_lines(issues[:8])) == 8
+
+
+# -- release chain7: detail lines under an issue --------------------------------
+
+def test_the_repair_version_is_v2() -> None:
+    assert REPAIR_VERSION == "dynamic-chain-repair/v2"
+    assert PROMPT_VERSION == "dynamic-chain-planner/v2"
+
+
+def test_the_detail_budget_and_the_cut_of_repair_issue_lines() -> None:
+    issues = [_issue(f"C{n}", f"nodes[n{n}]", "m") for n in range(10)]
+    details = [[f"  - d{n}.{k}" for k in range(3)] for n in range(10)]
+    lines = repair_issue_lines(issues, details=details)
+    assert lines == [
+        "- C0 at nodes[n0]: m", "  - d0.0", "  - d0.1", "  - d0.2",
+        "- C1 at nodes[n1]: m", "  - d1.0", "  - d1.1", "  - d1.2",
+        "- C2 at nodes[n2]: m", "  - d2.0", "  - d2.1", "  (1 more not shown)",
+        *[item for n in range(3, 8) for item in (f"- C{n} at nodes[n{n}]: m",
+                                                 "  (3 more not shown)")],
+        "(2 more not shown)",
+    ]
+    # Without details, or with empty ones, the lines are those of chain3.
+    assert repair_issue_lines(issues, details=[[] for _ in issues]) == \
+        repair_issue_lines(issues)
+    # A detail line over the cap is cut there.
+    long = repair_issue_lines(issues[:1], details=[["  - " + "x" * 400]])
+    assert long[1] == "  - " + "x" * (300 - 4)
 
 
 def test_the_two_parse_lines() -> None:

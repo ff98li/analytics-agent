@@ -102,6 +102,11 @@ attempt derived from a record before chain3 is accepted when its step was
 emitted; a limit above the run's own max_rewrites is n/a); and the fate of
 every rewrite, the first that fits of
     identical       its reply text equals the text of the attempt before it
+    repeat          its step stopped with rewrite_stop "repeat" on it: its reply
+                    text equals that of an earlier attempt, not the one before
+                    it (chain7); this class is counted and printed only when a
+                    rewrite of the run falls in it, so that the output on older
+                    records stays as it was
     passed          it was accepted and the step was emitted
     refused again, same first code / other first code
                     it was refused for one of the reasons that is sent back,
@@ -151,8 +156,12 @@ REWRITE_LIMITS = (0, 1, 2)
 # output on the records of chain1 to chain4 does not change.
 FURTHER_REWRITE_LIMITS = (3, 4)
 FATES = ("identical", "passed", "refused_same_first_code", "refused_other_first_code", "other")
+# Chain7: the adapter stops a step whose reply repeats an earlier, not adjacent,
+# one (rewrite_stop "repeat"). Counted and printed only when there is one.
+REPEAT_FATE = "repeat"
 FATE_TEXT = {
     "identical": "identical",
+    REPEAT_FATE: "repeat",
     "passed": "passed",
     "refused_same_first_code": "refused again, same first code",
     "refused_other_first_code": "refused again, other first code",
@@ -359,6 +368,10 @@ def rewrite_fate(attempt, text, before, before_text, step_outcome):
     """(fate, what an "other" rewrite ended as); see the module text."""
     if isinstance(text, str) and isinstance(before_text, str) and text == before_text:
         return "identical", None
+    # Read from the record, never from the texts: records before chain7 hold
+    # such repeats under other fates, and their summaries must not change.
+    if attempt.get("rewrite_stop") == "repeat":
+        return REPEAT_FATE, None
     if attempt["verdict"] == "accepted" and step_outcome == "emitted":
         return "passed", None
     code = attempt["refusal_code"]
@@ -1043,7 +1056,7 @@ def rewrite_summary(views):
     for view in ran:
         for step in view["steps"]:
             for attempt in step["attempts"][1:]:
-                fates[attempt["fate"]] += 1
+                fates[attempt["fate"]] = fates.get(attempt["fate"], 0) + 1
                 if attempt["fate"] == "other":
                     other[attempt["other_as"]] = other.get(attempt["other_as"], 0) + 1
                 rewrites.append({
@@ -1069,6 +1082,14 @@ def rewrite_summary(views):
     if run_max > max(REWRITE_LIMITS):
         summary["final_within_3_4"] = final_within(FURTHER_REWRITE_LIMITS)
     return summary
+
+
+def printed_fates(fates):
+    """The fates in print order; "repeat" after "identical", only when counted."""
+    order = list(FATES)
+    if REPEAT_FATE in fates:
+        order.insert(order.index("identical") + 1, REPEAT_FATE)
+    return order
 
 
 def render_rewrites(views, rewrites):
@@ -1116,7 +1137,7 @@ def render_rewrites(views, rewrites):
     fates = rewrites["fates"]
     lines.append("rewrite fates: %d rewrites; %s%s" % (
         sum(fates.values()),
-        ", ".join("%s %d" % (FATE_TEXT[fate], fates[fate]) for fate in FATES),
+        ", ".join("%s %d" % (FATE_TEXT[fate], fates[fate]) for fate in printed_fates(fates)),
         "" if not rewrites["other"] else " (%s)" % ", ".join(
             "%s x%d" % item for item in sorted(rewrites["other"].items()))))
     lines.append("trajectories that did not run: %s" % (", ".join(

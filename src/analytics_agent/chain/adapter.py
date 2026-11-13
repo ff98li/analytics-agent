@@ -15,7 +15,8 @@ messages unchanged, the refused reply as the assistant's message and one
 repair message with what the validator reported.  Only the latest refused
 reply travels.  No rewrite is asked when the reply source gave no usable text,
 when the model chose clarify or reject in a valid step, when the compiler
-refuses, when the rewrite equals the reply it replaces, when the request would
+refuses, when the rewrite equals the reply it replaces or (release chain7) any
+earlier reply of the step, when the request would
 pass the prompt limits, or later than ``--rewrite-start-limit`` seconds into
 the planner call.  Lumilake still gets one answer per call.
 
@@ -53,6 +54,7 @@ from analytics_agent.catalog.canonical import CanonicalizationError, loads_stric
 from analytics_agent.dynamic.models import ContextPackage, GenerationInput
 from analytics_agent.inference.base import InferenceMessage, InferenceRequest
 
+from analytics_agent.chain.diagnose import diagnose
 from analytics_agent.chain.prompt import (
     PROMPT_VERSION,
     REPAIR_VERSION,
@@ -560,7 +562,9 @@ class Engine:
                     detail = ",".join(record["issue_codes"][:8])
                     report = repair_issue_lines(
                         validation.issues, validation.contract_errors,
-                        validation.contract_error_count)
+                        validation.contract_error_count,
+                        details=diagnose(validation.issues, validation.step,
+                                         trajectory.case, context))
                     attempt["refusal_code"] = (record["issue_codes"] or [None])[0]
                 elif validation.kind in ("clarify", "reject"):
                     verdict = f"model_{validation.kind}"
@@ -577,6 +581,8 @@ class Engine:
             # Refused. Ask again only for the three kinds that carry a report,
             # and only within the limits; otherwise this attempt decides the step.
             rewrite: list[InferenceMessage] | None = None
+            # The reply texts of this step's earlier attempts, oldest first.
+            earlier_texts = [entry["model"]["raw_text"] for entry in record["attempts"][:-1]]
             if report is None:
                 stop = "not_rewritable"
             elif len(record["attempts"]) > self.max_rewrites:
@@ -585,6 +591,14 @@ class Engine:
                 # The next request would equal this one: the same messages, and
                 # the same seed, since every rewrite of a step is asked with one.
                 stop = "identical"
+            elif reply.raw_text in earlier_texts[:-1]:
+                # Release chain7: a repeat of an earlier reply that is not the one
+                # just before. The next request would equal a request already
+                # made (the same two first messages, the same refused reply, the
+                # same repair message, the same rewrite seed), so its reply is
+                # already known.
+                stop = "repeat"
+                attempt["repeat_of"] = earlier_texts.index(reply.raw_text) + 1
             else:
                 repair = build_repair_message(report)
                 rewrite = build_rewrite_prompt(first, reply.raw_text, repair)
