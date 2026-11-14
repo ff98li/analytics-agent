@@ -1,0 +1,22 @@
+{
+ "ok": true,
+ "data": {
+  "job_id": "req-made-up-3",
+  "result": {
+   "outputs": {
+    "round_3": {
+     "leaf_retrieval_round_3_s3_r1_1111": [
+      "{\"index\": 0, \"query\": \"SELECT made_up_root\", \"params\": {}, \"table\": {\"df\": \"{\\\"label\\\": {\\\"0\\\": \\\"alpha {x}\\\", \\\"1\\\": \\\"beta\\\"}, \\\"amount\\\": {\\\"0\\\": 1.5, \\\"1\\\": 2.25}}\"}, \"rows\": 2}"
+     ],
+     "export_retrieval_round_3_s3_v1_2222": [
+      "{\"index\": 0, \"query\": \"WITH chain_view_source AS (SELECT made_up_root) SELECT made_up_view LIMIT 20\", \"params\": {}, \"table\": {\"df\": \"{\\\"label\\\": {\\\"0\\\": \\\"alpha {x}\\\", \\\"1\\\": \\\"beta\\\"}, \\\"amount\\\": {\\\"0\\\": 1.5, \\\"1\\\": 2.25}}\"}, \"rows\": 2}"
+     ],
+     "leaf_llm_round_3_s3_t1_3333": [
+      "{\"output\": \"made-up reply\"}"
+     ]
+    }
+   },
+   "error_info": null
+  }
+ }
+}

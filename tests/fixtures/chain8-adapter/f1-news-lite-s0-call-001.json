@@ -1,0 +1,368 @@
+{
+  "adapter_stop_detail": null,
+  "adapter_stop_reason": null,
+  "available_nodes": [
+    "Symbols"
+  ],
+  "call": 1,
+  "case_id": "dev-v02-f1-news-lite",
+  "observation": null,
+  "received_at": "2026-11-14T03:23:51+0800",
+  "reply": {
+    "next": "subgraph",
+    "ops": [
+      {
+        "data_spec": {
+          "mode": "sql",
+          "output_format": "jsonl",
+          "template": "WITH c1 AS (SELECT CAST(t.\"symbol\" AS text) AS \"symbol\", CAST(t.\"publishedDate\" AS text) AS \"publishedDate\", CAST(t.\"id\" AS text) AS \"id\", CAST(t.\"title\" AS text) AS \"title\", CAST(t.\"url\" AS text) AS \"url\", CAST(t.\"text\" AS text) AS \"text\" FROM \"demo\".\"fact_news-metadata\" AS t),\nc2 AS (SELECT * FROM c1 WHERE \"symbol\" COLLATE \"C\" = 'AAPL' AND \"publishedDate\" COLLATE \"C\" >= '2024-11-18 00:00:00' AND \"publishedDate\" COLLATE \"C\" < '2024-11-20 00:00:00'),\nc3 AS (SELECT * FROM c2),\nc4 AS (SELECT * FROM c3 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 5)\nSELECT \"symbol\", \"publishedDate\", \"id\", \"title\", \"url\", \"text\" FROM c4 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 1001",
+          "type": "lumid"
+        },
+        "id": "s1_selected_articles",
+        "inputs": [],
+        "op": "DataRetrievalOp"
+      }
+    ]
+  },
+  "request": {
+    "max_tokens": 8192,
+    "messages": [
+      {
+        "content": "You are the planner for a dynamic analysis workflow. Each round you emit a small acyclic subgraph of ops that advances the goal, or STOP when the accumulated evidence is sufficient.\n\nGOAL: Chain trajectory f1-news-lite-s0. The planner behind driver.api holds the request and its own prompt; this text is not used by it.\n\nAVAILABLE NODES (existing, immutable, reference by id):\nSymbols\nSymbols is the run's input node, carrying the symbol under analysis; wire it to any op that needs the symbol.\nEvery \"id\" you emit must be NEW and must not be any id already listed in AVAILABLE NODES. To use an existing node, name it in \"inputs\" only — never declare it again as an op. For example, if top_sector_1 already exists, the correct plan is a single op {\"id\": \"peers_in_sector_1\", \"ref\": \"peers_in_sector\", \"inputs\": [\"top_sector_1\"]} — not one that also declares top_sector_1 again.\n\nEmit a structured plan: either {\"next\": \"STOP\"} or {\"next\": \"subgraph\", \"ops\": [...]} where each op is {\"id\": <unique id>, \"op\": <op type>, \"inputs\": [<node ids>], ...fields}. Each op's inputs must reference an existing node id or another op id in the same subgraph, and the subgraph must be acyclic. Available op types: DataOp, DataRetrievalOp, EmbeddingOp, FormatOp, ImageGenerationOp, LLMChatOp, LLMVisionOp, LambdaOp, MessageOp.",
+        "role": "system"
+      },
+      {
+        "content": "Emit the first subgraph that starts to advance the goal.",
+        "role": "user"
+      }
+    ],
+    "model": "chain-adapter",
+    "temperature": 0.7
+  },
+  "request_sha256": "28ed24b53ff8d37cde29aa21411cebee29d62fb17fa2d309dd3a48a606caa436",
+  "seed": 0,
+  "state": "answered",
+  "step": {
+    "attempts": [
+      {
+        "added_messages": [],
+        "attempt": 1,
+        "candidate": {
+          "continuation": "continue",
+          "disposition": "generate",
+          "materialize": [
+            {
+              "from": "n4",
+              "name": "selected_articles"
+            }
+          ],
+          "nodes": [
+            {
+              "inputs": [],
+              "node_id": "n1",
+              "op": "scan",
+              "params": {
+                "columns": [
+                  "symbol",
+                  "publishedDate",
+                  "id",
+                  "title",
+                  "url",
+                  "text"
+                ],
+                "op": "scan",
+                "table": "demo.\"fact_news-metadata\""
+              }
+            },
+            {
+              "inputs": [
+                "n1"
+              ],
+              "node_id": "n2",
+              "op": "filter",
+              "params": {
+                "op": "filter",
+                "predicates": [
+                  {
+                    "column": "symbol",
+                    "op": "eq",
+                    "value": "AAPL"
+                  },
+                  {
+                    "column": "publishedDate",
+                    "op": "ge",
+                    "value": "2024-11-18 00:00:00"
+                  },
+                  {
+                    "column": "publishedDate",
+                    "op": "lt",
+                    "value": "2024-11-20 00:00:00"
+                  }
+                ]
+              }
+            },
+            {
+              "inputs": [
+                "n2"
+              ],
+              "node_id": "n3",
+              "op": "sort",
+              "params": {
+                "keys": [
+                  {
+                    "column": "publishedDate",
+                    "direction": "desc"
+                  },
+                  {
+                    "column": "id",
+                    "direction": "asc"
+                  }
+                ],
+                "op": "sort"
+              }
+            },
+            {
+              "inputs": [
+                "n3"
+              ],
+              "node_id": "n4",
+              "op": "limit",
+              "params": {
+                "count": 5,
+                "op": "limit"
+              }
+            }
+          ],
+          "outputs": [],
+          "private_scope": "private",
+          "unresolved": [],
+          "unsupported": []
+        },
+        "issue_codes": [],
+        "kind": "continue",
+        "model": {
+          "completion_tokens": 450,
+          "error_code": null,
+          "finish_reason": "stop",
+          "latency_ms": 10356,
+          "mode": "local_http",
+          "ok": true,
+          "phase": null,
+          "prompt_tokens": 4455,
+          "raw_text": "{\n  \"disposition\": \"generate\",\n  \"continuation\": \"continue\",\n  \"nodes\": [\n    {\n      \"node_id\": \"n1\",\n      \"op\": \"scan\",\n      \"inputs\": [],\n      \"params\": {\n        \"op\": \"scan\",\n        \"table\": \"demo.\\\"fact_news-metadata\\\"\",\n        \"columns\": [\"symbol\", \"publishedDate\", \"id\", \"title\", \"url\", \"text\"]\n      }\n    },\n    {\n      \"node_id\": \"n2\",\n      \"op\": \"filter\",\n      \"inputs\": [\"n1\"],\n      \"params\": {\n        \"op\": \"filter\",\n        \"predicates\": [\n          {\n            \"column\": \"symbol\",\n            \"op\": \"eq\",\n            \"value\": \"AAPL\"\n          },\n          {\n            \"column\": \"publishedDate\",\n            \"op\": \"ge\",\n            \"value\": \"2024-11-18 00:00:00\"\n          },\n          {\n            \"column\": \"publishedDate\",\n            \"op\": \"lt\",\n            \"value\": \"2024-11-20 00:00:00\"\n          }\n        ]\n      }\n    },\n    {\n      \"node_id\": \"n3\",\n      \"op\": \"sort\",\n      \"inputs\": [\"n2\"],\n      \"params\": {\n        \"op\": \"sort\",\n        \"keys\": [\n          {\n            \"column\": \"publishedDate\",\n            \"direction\": \"desc\"\n          },\n          {\n            \"column\": \"id\",\n            \"direction\": \"asc\"\n          }\n        ]\n      }\n    },\n    {\n      \"node_id\": \"n4\",\n      \"op\": \"limit\",\n      \"inputs\": [\"n3\"],\n      \"params\": {\n        \"op\": \"limit\",\n        \"count\": 5\n      }\n    }\n  ],\n  \"materialize\": [\n    {\n      \"name\": \"selected_articles\",\n      \"from\": \"n4\"\n    }\n  ],\n  \"outputs\": [],\n  \"unsupported\": [],\n  \"unresolved\": [],\n  \"private_scope\": \"private\"\n}"
+        },
+        "outcome": "emitted",
+        "prompt_bytes": 18512,
+        "prompt_sha256": "3600f3eefb303f102b657f4327a871d152db5001bcbd3ff8e187d2ff7cdc0933",
+        "report": null,
+        "requested_at": "2026-11-14T03:23:51+0800",
+        "seed": 0,
+        "validation": {
+          "contract_error_count": 0,
+          "contract_errors": [],
+          "issues": [],
+          "layer": "ok",
+          "valid": true
+        },
+        "verdict": "accepted"
+      }
+    ],
+    "candidate": {
+      "continuation": "continue",
+      "disposition": "generate",
+      "materialize": [
+        {
+          "from": "n4",
+          "name": "selected_articles"
+        }
+      ],
+      "nodes": [
+        {
+          "inputs": [],
+          "node_id": "n1",
+          "op": "scan",
+          "params": {
+            "columns": [
+              "symbol",
+              "publishedDate",
+              "id",
+              "title",
+              "url",
+              "text"
+            ],
+            "op": "scan",
+            "table": "demo.\"fact_news-metadata\""
+          }
+        },
+        {
+          "inputs": [
+            "n1"
+          ],
+          "node_id": "n2",
+          "op": "filter",
+          "params": {
+            "op": "filter",
+            "predicates": [
+              {
+                "column": "symbol",
+                "op": "eq",
+                "value": "AAPL"
+              },
+              {
+                "column": "publishedDate",
+                "op": "ge",
+                "value": "2024-11-18 00:00:00"
+              },
+              {
+                "column": "publishedDate",
+                "op": "lt",
+                "value": "2024-11-20 00:00:00"
+              }
+            ]
+          }
+        },
+        {
+          "inputs": [
+            "n2"
+          ],
+          "node_id": "n3",
+          "op": "sort",
+          "params": {
+            "keys": [
+              {
+                "column": "publishedDate",
+                "direction": "desc"
+              },
+              {
+                "column": "id",
+                "direction": "asc"
+              }
+            ],
+            "op": "sort"
+          }
+        },
+        {
+          "inputs": [
+            "n3"
+          ],
+          "node_id": "n4",
+          "op": "limit",
+          "params": {
+            "count": 5,
+            "op": "limit"
+          }
+        }
+      ],
+      "outputs": [],
+      "private_scope": "private",
+      "unresolved": [],
+      "unsupported": []
+    },
+    "compiled": [
+      {
+        "columns": [
+          {
+            "name": "symbol",
+            "nullable": true,
+            "type": "text"
+          },
+          {
+            "name": "publishedDate",
+            "nullable": false,
+            "type": "text"
+          },
+          {
+            "name": "id",
+            "nullable": false,
+            "type": "text"
+          },
+          {
+            "name": "title",
+            "nullable": true,
+            "type": "text"
+          },
+          {
+            "name": "url",
+            "nullable": true,
+            "type": "text"
+          },
+          {
+            "name": "text",
+            "nullable": false,
+            "type": "text"
+          }
+        ],
+        "ctes": [
+          {
+            "cte": "c1",
+            "node": "step:n1:scan"
+          },
+          {
+            "cte": "c2",
+            "node": "step:n2:filter"
+          },
+          {
+            "cte": "c3",
+            "node": "step:n3:sort"
+          },
+          {
+            "cte": "c4",
+            "node": "step:n4:limit"
+          }
+        ],
+        "node_id": "n4",
+        "op_id": "s1_selected_articles",
+        "order": "sort",
+        "sql": "WITH c1 AS (SELECT CAST(t.\"symbol\" AS text) AS \"symbol\", CAST(t.\"publishedDate\" AS text) AS \"publishedDate\", CAST(t.\"id\" AS text) AS \"id\", CAST(t.\"title\" AS text) AS \"title\", CAST(t.\"url\" AS text) AS \"url\", CAST(t.\"text\" AS text) AS \"text\" FROM \"demo\".\"fact_news-metadata\" AS t),\nc2 AS (SELECT * FROM c1 WHERE \"symbol\" COLLATE \"C\" = 'AAPL' AND \"publishedDate\" COLLATE \"C\" >= '2024-11-18 00:00:00' AND \"publishedDate\" COLLATE \"C\" < '2024-11-20 00:00:00'),\nc3 AS (SELECT * FROM c2),\nc4 AS (SELECT * FROM c3 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 5)\nSELECT \"symbol\", \"publishedDate\", \"id\", \"title\", \"url\", \"text\" FROM c4 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 1001"
+      }
+    ],
+    "execution": {
+      "downstream_of_text_node": [],
+      "not_run": [],
+      "roots": [
+        "n4"
+      ]
+    },
+    "issue_codes": [],
+    "kind": "continue",
+    "model": {
+      "completion_tokens": 450,
+      "error_code": null,
+      "finish_reason": "stop",
+      "latency_ms": 10356,
+      "mode": "local_http",
+      "ok": true,
+      "phase": null,
+      "prompt_tokens": 4455,
+      "raw_text": "{\n  \"disposition\": \"generate\",\n  \"continuation\": \"continue\",\n  \"nodes\": [\n    {\n      \"node_id\": \"n1\",\n      \"op\": \"scan\",\n      \"inputs\": [],\n      \"params\": {\n        \"op\": \"scan\",\n        \"table\": \"demo.\\\"fact_news-metadata\\\"\",\n        \"columns\": [\"symbol\", \"publishedDate\", \"id\", \"title\", \"url\", \"text\"]\n      }\n    },\n    {\n      \"node_id\": \"n2\",\n      \"op\": \"filter\",\n      \"inputs\": [\"n1\"],\n      \"params\": {\n        \"op\": \"filter\",\n        \"predicates\": [\n          {\n            \"column\": \"symbol\",\n            \"op\": \"eq\",\n            \"value\": \"AAPL\"\n          },\n          {\n            \"column\": \"publishedDate\",\n            \"op\": \"ge\",\n            \"value\": \"2024-11-18 00:00:00\"\n          },\n          {\n            \"column\": \"publishedDate\",\n            \"op\": \"lt\",\n            \"value\": \"2024-11-20 00:00:00\"\n          }\n        ]\n      }\n    },\n    {\n      \"node_id\": \"n3\",\n      \"op\": \"sort\",\n      \"inputs\": [\"n2\"],\n      \"params\": {\n        \"op\": \"sort\",\n        \"keys\": [\n          {\n            \"column\": \"publishedDate\",\n            \"direction\": \"desc\"\n          },\n          {\n            \"column\": \"id\",\n            \"direction\": \"asc\"\n          }\n        ]\n      }\n    },\n    {\n      \"node_id\": \"n4\",\n      \"op\": \"limit\",\n      \"inputs\": [\"n3\"],\n      \"params\": {\n        \"op\": \"limit\",\n        \"count\": 5\n      }\n    }\n  ],\n  \"materialize\": [\n    {\n      \"name\": \"selected_articles\",\n      \"from\": \"n4\"\n    }\n  ],\n  \"outputs\": [],\n  \"unsupported\": [],\n  \"unresolved\": [],\n  \"private_scope\": \"private\"\n}"
+    },
+    "observed": false,
+    "observed_rows": null,
+    "op_ids": [
+      "s1_selected_articles"
+    ],
+    "outcome": "emitted",
+    "prompt": [
+      {
+        "content": "You are a workflow planner for a local lakehouse analytics agent. The request is answered by a chain of steps. In each step you read the request, the neutral schema package, the typed operator vocabulary, the allowed input literals, the required outputs and the chain state, and you reply with one step plan: a typed logical workflow DAG as strict JSON conforming to the dynamic-chain-step/v1 contract. The reply is that step plan object itself: its top-level keys are disposition, continuation, nodes, materialize, outputs, unsupported, unresolved and private_scope. Never put it under output_contract or any other outer key. A step with continuation \"continue\" materializes exactly one intermediate relation and binds no outputs; it is executed, and a later step reads its result only by scanning the table chain.s<step>_<name>, which the schema package and the chain state list. Each step is a new graph: node ids of earlier steps do not exist in it, so inputs may name only nodes of the same step, and every branch starts from a scan node. A step with continuation \"final\" materializes nothing, binds every declared output need exactly once and ends the chain. The last allowed step must be final, and a first step may already be final when no intermediate result is needed. Only use operators from the vocabulary with the exact parameter shapes described: every node's params object carries an 'op' field equal to the node's op, and aggregate measures carry their declared_type. summarize and synthesize may appear only in a final step. A value seen in an observation is not an allowed literal; to use an earlier result, scan its chain table and join it. If the request is ambiguous, reply with disposition clarify and a reason. If the request is out of policy, reply with disposition reject and a reason. Never invent tables or columns outside the schema package. Output JSON only, no prose, no code fences.",
+        "role": "system"
+      },
+      {
+        "content": "{\noutput_contract: {'schema_version': 'dynamic-chain-step/v1', 'disposition': 'generate|clarify|reject', 'continuation': 'continue|final (generate only)', 'nodes': [{'node_id': '<id pattern [a-z0-9][a-z0-9_-]{0,63}>', 'op': '<operator>', 'inputs': ['<upstream node_id>...'], 'params': '<operator params carrying params.op>'}], 'materialize': [{'name': '<continue step only: [a-z][a-z0-9_]{0,23}>', 'from': '<node_id>'}], 'outputs': [{'name': '<final step only: output need name>', 'from': '<node_id>', 'field': '<field>', 'nullable': '<bool>'}], 'unsupported': ['<text>...'], 'unresolved': ['<text>...'], 'private_scope': 'private|local'},\noperator_vocabulary: {'version': 'dynamic-operators/v1', 'operators': {'scan': {'inputs': 0, 'params': {'op': 'scan', 'table': '<context table>', 'columns': ['<optional column subset>']}}, 'filter': {'inputs': 1, 'params': {'op': 'filter', 'predicates': [{'column': '<input column>', 'op': 'eq|ne|in|not_in|lt|le|gt|ge|between', 'value': '<scalar literal for eq/ne/lt/le/gt/ge>', 'values': ['<literal>', '...']}]}, 'semantics': 'conjunctive; a null column value never satisfies a predicate; value vs values shape is fixed per op (between takes exactly two values)'}, 'project': {'inputs': 1, 'params': {'op': 'project', 'columns': ['<input column>', '...'], 'rename': {'<selected column>': '<new name>'}}, 'semantics': 'selection and renaming of existing columns only; rename keys must be selected columns and rename targets injective; rename is optional'}, 'derive': {'inputs': 1, 'params': {'op': 'derive', 'columns': [{'name': '<new column>', 'declared_type': 'text|integer|number|boolean|timestamp|date|json', 'expr': '<typed expr>'}]}, 'expressions': 'typed declaration AST, never code: {\"kind\":\"literal\",\"value_type\":\"text|integer|number|boolean|timestamp|date\",\"value\":<scalar>} | {\"kind\":\"column\",\"name\":\"<input column>\"} | {\"kind\":\"binary\",\"operator\":\"add|subtract|multiply|divide|eq|ne|lt|le|gt|ge|and|or\",\"operands\":[<expr>,<expr>]} | {\"kind\":\"is_null\",\"operand\":{\"kind\":\"column\",\"name\":\"<col>\"}} | {\"kind\":\"coalesce\",\"operands\":[<expr>,...2..8 same type]}; divide by zero or null operand yields null; neutral integer/number literals within [-1000, 1000] are permitted, others need an allowed-input binding of the same type'}, 'sort': {'inputs': 1, 'params': {'op': 'sort', 'keys': [{'column': '<input column>', 'direction': 'asc|desc'}]}}, 'limit': {'inputs': 1, 'params': {'op': 'limit', 'count': '<integer 0..10000>'}}, 'aggregate': {'inputs': 1, 'params': {'op': 'aggregate', 'group_by': ['<input column>', '...'], 'measures': [{'name': '<new measure name>', 'func': 'sum|min|max|count|count_distinct|first|last', 'column': '<input column, absent for row count>', 'declared_type': 'integer|number|text|boolean|timestamp|date', 'order_by': [{'column': '<non-null input column>', 'direction': 'asc|desc'}]}]}, 'semantics': 'declared_type is mandatory and must match the derived measure type; order_by is required for first/last with non-nullable key columns and forbidden otherwise; count without a column counts rows; group_by may be empty'}, 'join': {'inputs': 2, 'params': {'op': 'join', 'how': 'inner|left', 'keys': [{'left_column': '<left col>', 'right_column': '<right col>'}], 'right_aliases': {'<right name>': '<output name>'}, 'missing_flag': '<name, left join only>'}, 'semantics': 'equijoin; duplicate matches multiply rows; output-name collisions must be resolved via right_aliases; right_aliases/missing_flag are optional'}, 'summarize': {'inputs': 1, 'params': {'op': 'summarize', 'instruction': '<text instructions for the later text step>', 'output_fields': [{'name': '<new>', 'type': 'text|json'}]}}, 'synthesize': {'inputs': '2..4', 'params': {'op': 'synthesize', 'instruction': '<text instructions for the later text step>', 'output_fields': [{'name': '<new>', 'type': 'text|json'}]}}}, 'output_contract_hint': 'disposition generate requires non-empty nodes and a continuation; a continue step has empty outputs and exactly one materialize entry; a final step has no materialize entry and outputs binding every required output; clarify/reject carry only a reason; unsupported/unresolved lists keep representation gaps explicit; private_scope is private|local'},\nexecution_semantics: [\"The materialized relation of a continue step, and each relational input of the final step's outputs, is compiled to one read-only SQL statement and executed on the data.\", 'A relation that returns no row ends the chain as a failure, and so does a relation of more than 1000 rows: filter or aggregate before materializing.', 'Timestamps are UTC. divide is floating-point division and yields null on a zero divisor or a null operand.', 'Text comparisons, sort keys and first/last order keys use byte order; nulls sort last.', 'An aggregate without group_by over an empty input yields no row.', 'Sort ties are broken by all columns in declared order. limit keeps rows in the order of a sort node that is its direct input, otherwise in that all-column order.', 'An observation shows a few rows after result encoding: columns named date or starting with timestamp appear as epoch milliseconds (UTC), numbers keep 10 decimals, and all-digit text appears as a number. The declared column types of the chain table are unchanged and are the ones to plan with.'],\nschema_package: {'context_id': 'finance-chain-dev-v01', 'synthetic': True, 'tables': {'demo.\"fact_news-metadata\"': {'columns': {'symbol': 'text', 'publishedDate': 'text NOT NULL', 'id': 'text NOT NULL', 'title': 'text', 'url': 'text', 'summary': 'text', 'text': 'text NOT NULL', 'headline': 'text'}}, 'demo.fact_ohlc_10m': {'columns': {'symbol': 'text NOT NULL', 'timestamp': 'timestamp NOT NULL', 'open': 'number', 'close': 'number', 'volume': 'integer'}}, 'demo.fact_financials_std_fmp__fmp_income_statement': {'columns': {'symbol': 'text NOT NULL', 'date': 'text NOT NULL', 'period': 'text NOT NULL', 'reportedCurrency': 'text', 'revenue': 'number', 'netIncome': 'number'}}, 'demo.fact_financials_std_fmp__fmp_flow_statement': {'columns': {'symbol': 'text', 'date': 'text', 'period': 'text', 'reportedCurrency': 'text', 'freeCashFlow': 'number'}}}, 'notes': ['Visible planning contract chain-v0.1. This is a typed logical plan, not executable SQL or code. Use only the declared vocabulary and expression tags. The notes define semantics for this new development input version; they do not retroactively change earlier candidates or assert runtime implementation.', \"Graph bindings: inputs contain existing upstream node_id values, never bare table names. Tables enter through scan nodes. scan has 0 inputs; filter/project/derive/sort/limit/aggregate/summarize have 1; join has 2; synthesize has 2 to 4. A multi-input derive cannot combine branches. In the final step every required output name binds exactly once to a declared field on the selected node, with compatible type and nullability. Every node must be reachable backwards along inputs edges from the step's root, which is materialize[].from in a continue step and an output binding (outputs[].from) in the final step; if any node is unreachable (a dead branch), the whole step is rejected as NODE_UNREACHABLE.\", \"Filter semantics: predicates are ANDed. between is inclusive at both ends [lower, upper]. A half-open interval [lower, upper) requires ge lower and lt upper. A null column does not satisfy any filter predicate, including ne/not_in. UTC timestamps remain UTC; DATE values have no intraday timezone conversion. Predicate literals must be authorized by allowed_inputs. Each literal must be a value of the column's type (a number column also accepts integers), else LITERAL_TYPE_MISMATCH. For eq/ne the value, and for in/not_in every value, must appear in a scalar or literal_list binding whose type equals the column's type; for lt/le/gt/ge the value, and for between each of the two values, must appear in such a binding or lie within a range binding of that type (inclusive); otherwise the plan is rejected as LITERAL_DOMAIN_UNKNOWN. lt/le/gt/ge/between cannot be applied to boolean columns, and no predicate can be applied to a json column (TYPE_MISMATCH).\", 'Column scope: project retains only selected columns; renamed columns cease to exist under their old names. derive adds non-colliding new columns to its one input; it does not select first/last rows, aggregate, or merge relations. Within a derive node expressions read its input columns, not a sibling new column. Use only literal/column/binary/is_null/coalesce expression tags; filter is a node operator, not an expression tag. Literals inside derive expressions: integer or number literals within [-1000, 1000] (inclusive) need no authorization; any other literal (an integer or number outside that range, or a text, boolean, date or timestamp value) must appear in a scalar or literal_list binding of the same value_type, otherwise LITERAL_DOMAIN_UNKNOWN; range bindings do not count there.', \"Aggregation: group_by emits only groups present in the input. sum ignores null values and yields null when all measure values in an existing group are null. count(column) and count_distinct(column) ignore nulls; count without column counts rows. first/last select the first/last ordered ROW within each group and retain that row's measure value even when null; they never skip null measure values. first/last require a deterministic order_by using non-null keys. For all other measures omit order_by (or null); [] is invalid. declared_type must match the derived measure type.\", 'Join semantics: inner and left equijoins only, with explicit left/right column keys. A left join preserves unmatched left rows and yields nullable right fields. Duplicate key matches multiply rows; the planner must use visible key/cardinality constraints. right_aliases maps actual right-side COLUMN names to output column names and resolves collisions; it is not a table alias map. missing_flag is allowed only on a left join.', 'Text and output nodes: summarize/synthesize output_fields support text or json only. Numeric calculations must remain explicit typed relational/expression steps; text instructions are not a verified substitute for arithmetic, grouping or missing-entity construction. Text instructions and output quality remain semantically unverified. There is no output node operator: in the final step bind top-level outputs to a field actually produced by an existing node; there every outputs[].name must be a required output name, output names must be unique and every required output must be bound. A continue step has empty outputs.', 'Coverage and nulls: allowed_inputs literal lists authorize scalar values; they are not materialized row relations. The vocabulary has no literal-row constructor, cross join or conditional-expression tag. Scans and grouped aggregates cannot invent absent entity rows. If a requirement cannot be expressed, record the unsupported/unresolved limitation instead of inventing an operator or asserting success. Arithmetic with a null operand and division by zero yield null; coalesce operands must have the same type. Formatting cannot establish missing data provenance.', 'private_scope must be \"private\" or \"local\"; if the field is omitted it is read as \"private\", and any other value fails schema validation. Under policy.execution_domain LOCAL_TRUSTED, the only allowed domain, neither value produces a validation issue. This describes validation behaviour only; it does not establish execution-time confidentiality.', \"Output bindings: outputs[].field must be a field produced by outputs[].from; outputs[].nullable must equal that field's nullability exactly, and a nullable field cannot serve a required output whose nullable is false; a json or list output requires a json-typed field, a text output a text field, a number output a number or integer field, an integer output an integer field, a boolean output a boolean field. Budgets: at most 64 nodes, 16 outputs, 8 predicates per filter, 32 project columns, 16 derive columns, 8 group_by columns, 16 measures, 8 join keys, 4 sort keys, 8 output_fields per summarize/synthesize node, expression depth 16 and 64 expression nodes per derive expression; limit count 0..10000. Names produced by one node must not collide (NAME_COLLISION or SCHEMA_INVALID); first/last order_by keys must be non-nullable columns (ORDER_KEY_NULLABLE).\", 'Synthetic development preconditions, not live data claims: OHLC has unique (symbol,timestamp); AAPL and NVDA each have at least one March-2025 row. Their observed endpoint prices are non-null and first open is positive. Volume may be partly or entirely null. No precision rounding is requested.', 'News publishedDate is non-null TEXT in fixed-width YYYY-MM-DD HH:MM:SS, valid source-naive local values with one consistent convention. Lexical order equals chronological order; no timezone conversion or date parser is required for this synthetic context. id is non-null globally unique TEXT; lexicographic ID ascending breaks equal publication times.', 'All news text values are non-null and nonblank. At least one AAPL article is in the specified November-2024 interval and at least one NVDA article exists. title and url may be null and remain null in evidence. summary/headline are not fallback sources for lite cases.', 'Income date is non-null TEXT in valid YYYY-MM-DD format. Quarterly NVDA rows exist; (symbol,date) is unique among quarterly income rows, so greatest date is unambiguous. period and symbol are non-null. Revenue/netIncome/currency may be null. No cash-flow matching assumptions are made.', \"The four base tables are identical for all cases, including distractor sources; chain.* tables are this trajectory's own intermediate results from earlier steps. These are dev planning cases, not a live-data or result-quality benchmark. Numeric arithmetic must be explicit; summarize/synthesize may only format computed numbers and narrate supplied evidence. Constant arithmetic values 0, 1 and 100 are authorized scalar literals, not entity rows.\", 'Shapes only; n1-n4, ts, hi, lo, mid are placeholders. Half-open window [L, U) as one filter node: {\"node_id\":\"n2\",\"op\":\"filter\",\"inputs\":[\"n1\"],\"params\":{\"op\":\"filter\",\"predicates\":[{\"column\":\"ts\",\"op\":\"ge\",\"value\":\"<L>\"},{\"column\":\"ts\",\"op\":\"lt\",\"value\":\"<U>\"}]}}; closed [L, U]: op between, \"values\":[\"<L>\",\"<U>\"]. Nested arithmetic in one derive node: {\"node_id\":\"n3\",\"op\":\"derive\",\"inputs\":[\"n2\"],\"params\":{\"op\":\"derive\",\"columns\":[{\"name\":\"mid\",\"declared_type\":\"number\",\"expr\":{\"kind\":\"binary\",\"operator\":\"divide\",\"operands\":[{\"kind\":\"binary\",\"operator\":\"add\",\"operands\":[{\"kind\":\"column\",\"name\":\"hi\"},{\"kind\":\"column\",\"name\":\"lo\"}]},{\"kind\":\"literal\",\"value_type\":\"integer\",\"value\":2}]}}]}}. Final step, required output bound to a summarize field: {\"node_id\":\"n4\",\"op\":\"summarize\",\"inputs\":[\"n3\"],\"params\":{\"op\":\"summarize\",\"instruction\":\"<text>\",\"output_fields\":[{\"name\":\"<need>\",\"type\":\"json\"}]}} with top-level \"outputs\":[{\"name\":\"<need>\",\"from\":\"n4\",\"field\":\"<need>\",\"nullable\":false}].']},\nallowed_inputs: [{'name': 'symbols', 'type': 'text', 'binding': {'kind': 'literal_list', 'values': ['AAPL']}}, {'name': 'article_limit', 'type': 'integer', 'binding': {'kind': 'scalar', 'value': 5}}, {'name': 'published_window', 'type': 'text', 'binding': {'kind': 'literal_list', 'values': ['2024-11-18 00:00:00', '2024-11-20 00:00:00']}}, {'name': 'arithmetic_constants', 'type': 'integer', 'binding': {'kind': 'literal_list', 'values': [0, 1, 100]}}],\nrequired_outputs: [{'name': 'summary', 'description': 'Summary grounded only in selected article text; factual quality separately unevaluated.', 'format': 'text', 'nullable': False}, {'name': 'selection', 'description': 'Ordered selected IDs, titles, publishedDate and URLs, retaining association and nulls.', 'format': 'json', 'nullable': False}],\npolicy: {'policy_version': 'privacy-v0.2', 'execution_domain': 'LOCAL_TRUSTED', 'forbidden_capabilities': ['external_network', 'shell', 'host_path']},\nchain_state: {'step_index': 1, 'step_budget': 3, 'steps_after_this_one': 2, 'must_be_final': False, 'materialized': []},\nrequest: Summarize up to five latest stored AAPL articles in [2024-11-18 00:00:00, 2024-11-20 00:00:00), using the source-naive fixed-format publishedDate contract. Sort publication descending then ID ascending before choosing the five. Use only each selected article's text; do not fall back to summary or headline, retrieve external news, or use images. Return a short summary and the selected IDs, titles, publication times and URLs. Preserve null title/URL values. Keep outputs private.\n}",
+        "role": "user"
+      }
+    ],
+    "prompt_bytes": 18512,
+    "prompt_sha256": "3600f3eefb303f102b657f4327a871d152db5001bcbd3ff8e187d2ff7cdc0933",
+    "rewrite_stop": null,
+    "step_index": 1,
+    "validation": {
+      "contract_error_count": 0,
+      "contract_errors": [],
+      "issues": [],
+      "layer": "ok",
+      "valid": true
+    }
+  },
+  "trajectory_id": "f1-news-lite-s0"
+}

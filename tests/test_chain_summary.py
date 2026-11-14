@@ -8,12 +8,16 @@ small evidence directory written by hand in the layout chain-run.sh leaves.
 
 from __future__ import annotations
 
+import glob
+import hashlib
 import importlib.util
 import json
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "deploy" / "soc" / "stack" / "chain-summary.py"
 
@@ -64,8 +68,16 @@ class Evidence:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload), "utf-8")
 
-    def request_line(self, clock: str, seed: int | None = None) -> None:
+    def request_line(self, clock: str, seed: int | None = None, kind: str = "planner") -> None:
         params = "n=1" if seed is None else "n=1, top_p=0.8, seed=%d, stop=[]" % seed
+        # A planner request as vLLM prints it (chain8 pairs only these): 8192
+        # tokens and JSON output; a text request: 1024 tokens, no JSON output.
+        params += {
+            "planner": ", max_tokens=8192, structured_outputs=StructuredOutputsParams("
+                       "json=None, json_object=True, structural_tag=None)",
+            "text": ", max_tokens=1024, structured_outputs=None",
+            "unclassified": ", max_tokens=512",
+        }[kind]
         self.lines.append("(APIServer pid=1) INFO 11-11 %s [request_logger.py:63] Received "
                           "request chatcmpl-x: params: SamplingParams(%s)" % (clock, params))
 
@@ -1222,3 +1234,305 @@ def test_without_a_repeat_stop_the_lines_are_as_before(tmp_path: Path) -> None:
     assert ("rewrite fates: 2 rewrites; identical 0, passed 0, refused again, same first "
             "code 0, refused again, other first code 2, other 0\n") in text
     assert "repeat" not in text
+
+
+# --- release chain8: text nodes, line classes, --vllm-log, --vllm-pairing --------------------
+
+CHAIN8_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "chain8-summary"
+TASK_DIR = Path(__file__).resolve().parents[2] / (
+    ".agent-workflow/tasks/20260924-four-case-product-test")
+# The output of chain-summary.py at 1f16927 on the records of the seven runs so far, plain and
+# with --check-scripted --reference <the run's staged reference rows>: (exit code, sha256 of
+# stdout, sha256 of the --json file). Every chain8 change must leave them as they are.
+EARLIER_RUNS = [
+    ("release-chain1/collected/job-1110786", "release-chain1/staging-b592fbb/stack-chain-v01",
+     [(0, "9ccde9852501d144a0bbf8b1aaa745c811ec9f2177a228f5a601cc9cee903fff",
+       "a2d751d5d0cd702a0f7d19563ed352fef06bde59e21a93dd6ecfcd580123ea3e"),
+      (0, "f458dbd943a6f7f44e046ef4309636e52743a198c037a27e4a6259109d90ae69",
+       "e4aa9eecd6de208adf621f000aa57cff560a0bcbd7a107a95bfd2756015e64c6")]),
+    ("release-chain2-r2/collected/job-1117878", "release-chain2-r2/staging-c2f8821/stack-chain-v03",
+     [(0, "c6f62b4166256a7fb5f872997b38ea582ddb2149b81eb88ce90841ec382dfc62",
+       "1acc0f340edb019eb7cbc52a45c557eeeaf88919873f1913497231553b7698e2"),
+      (0, "5271bcb92258b927180ba047fd13fd44dd88d1e86f99dad346a7e973e8553303",
+       "00089366de27ccc505f81d30db99f2b64272268fb6cc0e08a37e0dd8429c10c6")]),
+    ("release-chain3/collected/job-1121898", "release-chain3/staging-ccbb45c/stack-chain-v04",
+     [(0, "7fedb9f10127868aa1da16b684278135be928d8d849e5e54375b44e2ddfa514d",
+       "827f68b6f911a866862db0874c5c9f94a50603e646b0070f84a4590f42bb7cc4"),
+      (0, "19ada1f444952f2e5d5b9620276b30e1ad94633d3913d8f4c86cb109416e3c84",
+       "b96f8c89363746e1ca8000a82e07e0abd74b73150b134d36d6d08b2ea47b8bb5")]),
+    ("release-chain4/collected/job-1122640", "release-chain4/staging-ab82487/stack-chain-v05",
+     [(0, "1a49a75a8831d958a9d54c05ce33c83eb4f5d6e7b159cce0075bb9fd51cc5462",
+       "e237d36b8f84d32f018a38d963255cc711284bb2602097428ccd7f642785266a"),
+      (0, "3968427652c0a2de061d7c573ddefa4341b8a8b4c7926bab6d18b65721a410c8",
+       "9f1ce5621373c642bedef977a24052250ce19293975afbad1bf35592345fb62e")]),
+    ("release-chain5/collected/job-1123200", "release-chain5/staging-56c9ccf/stack-chain-v06",
+     [(0, "1b84411fbb803b4af95c9a02cad6bf76b03eb24c668a32a64aa39409704f8cf6",
+       "670a1e7049be6ab03588f63afc292538b2b7644f608e1870d3cc3ac4665dcd06"),
+      (0, "9f4de2f9188e4c24d9ce19b1f1c7eda59b5c4c4d475328b5a77461ad2399d6c0",
+       "50a3ae92ec43238f38910dd05b5bacd9b06ebb0fd3d01a3bac4bd537130dc833")]),
+    ("release-chain6/collected/job-1124885", "release-chain6/staging-56c9ccf/stack-chain-v07",
+     [(0, "2c677b2497cb9dc1381a6c7f73f9241c0d6b9b26f70857fd2d93f77490cb9341",
+       "897d53c35c6ce088e629c0164c02f0fa747460dbdb561e555e13bfdb8672bd45"),
+      (0, "39e4b3281afa17ed281d1750865364da81ae39f30bce2365b32ffa091e501395",
+       "5581864250fa252367e25b0539bf6a7418402c984be6af9516f62e1cdf3a2db0")]),
+    ("release-chain7/collected/job-1136172", "release-chain7/staging-1f16927/stack-chain-v08",
+     [(0, "e3cbe465d34d1321709017c924e7d9c8f927cba5bef840cde6167221b7fb84ff",
+       "a74c5f164f3689e0e46a9435ae7dc6c0608c39642aa23faf08d0e9ac363f9258"),
+      (0, "f2539ace9ffcc2e3e57c8ac195c687414ea0d410c547d2e1dce4233f3af6ec44",
+       "ba6fec8acc94cdf64c2b1cbc9e91b1fe17db86f8b36ce1f1629c21e0c5518846")]),
+]
+
+
+def collected_chain(job: str) -> Path | None:
+    found = sorted(glob.glob(str(TASK_DIR / job / "stack-logs-*" / "chain")))
+    return Path(found[0]) if found else None
+
+
+def summary_bytes(args: list[str], out: Path) -> tuple[int, bytes, bytes]:
+    done = subprocess.run([sys.executable, str(SCRIPT), *args, "--json", str(out)],
+                          capture_output=True)
+    return done.returncode, done.stdout, out.read_bytes()
+
+
+def test_chain7_records_give_the_collected_summary_byte_for_byte(tmp_path: Path) -> None:
+    chain = collected_chain("release-chain7/collected/job-1136172")
+    if chain is None:
+        pytest.skip("chain7's collected records are not on this machine")
+    code, stdout, written = summary_bytes([str(chain)], tmp_path / "plain.json")
+    assert code == 0
+    assert stdout == (chain / "summary.txt").read_bytes()
+    assert written == (chain / "summary.json").read_bytes()
+    # With the scripted check: the criterion lines chain7 printed, then summary.txt with the
+    # verdict line before the rewrite table; the JSON is summary.json plus scripted_checks.
+    reference = TASK_DIR / "release-chain7/staging-1f16927/stack-chain-v08/chain-reference"
+    code, stdout, written = summary_bytes(
+        [str(chain), "--check-scripted", "--reference", str(reference)], tmp_path / "check.json")
+    assert code == 0
+    criteria = [line for line in (chain / "scripted-check.txt").read_text("utf-8").splitlines()
+                if line.startswith("criterion ")]
+    plain = (chain / "summary.txt").read_text("utf-8").split("\n")
+    at = plain.index("rewrite table: trajectory, step, attempt: what it ended as")
+    expected = "\n".join(criteria + plain[:at] + ["CHAIN_SCRIPTED_OK"] + plain[at:])
+    assert stdout.decode("utf-8") == expected
+    with_checks = json.loads(written)
+    assert [check["ok"] for check in with_checks.pop("scripted_checks")] == [True] * 4
+    assert with_checks == json.loads((chain / "summary.json").read_text("utf-8"))
+
+
+@pytest.mark.parametrize("job, staging, expected", EARLIER_RUNS,
+                         ids=[job.split("/")[0] for job, _s, _e in EARLIER_RUNS])
+def test_the_output_on_the_seven_runs_so_far_is_that_of_1f16927(
+        tmp_path: Path, job: str, staging: str, expected: list[tuple[int, str, str]]) -> None:
+    chain = collected_chain(job)
+    if chain is None:
+        pytest.skip("the collected records of %s are not on this machine" % job)
+    reference = TASK_DIR / staging / "chain-reference"
+    got = []
+    for label, args in (("plain", [str(chain)]),
+                        ("check", [str(chain), "--check-scripted", "--reference", str(reference)])):
+        code, stdout, written = summary_bytes(args, tmp_path / (label + ".json"))
+        got.append((code, hashlib.sha256(stdout).hexdigest(), hashlib.sha256(written).hexdigest()))
+    assert got == expected
+
+
+def text_node(mode: str, status: str = "emitted", reason: str | None = None) -> dict[str, Any]:
+    """step.text_node as the adapter writes it (DESIGN.md B.4), for chain7's f1 final step 3."""
+    emitted_ids = {"view": ["s3_v1"], "engine": ["s3_v1", "s3_t1"]}[mode] \
+        if status == "emitted" else []
+    return {"version": "chain8-text-node/v1", "mode": mode, "status": status, "reason": reason,
+            "detail": None, "node_id": "n4", "op": "summarize", "input_node": "n3",
+            "input_op_id": "s3_r1", "view_op_id": "s3_v1", "text_op_id": "s3_t1",
+            "emitted_op_ids": emitted_ids, "view_sql": None, "view_row_limit": 20,
+            "view_cell_chars": 2000, "instruction": "Summarize.", "instruction_sha256": "0" * 64,
+            "system_content": "Summarize.", "output_fields": [], "outputs": [],
+            "request": {"model": "cp5105-qwen3-8b", "temperature": 0.7, "seed": 0,
+                        "max_tokens": 1024, "chat_template_kwargs": {"enable_thinking": False}},
+            "url": None if mode == "view" else "http://127.0.0.1:19180/r/pass-b/t/engine/v1/"
+                                                  "chat/completions",
+            "timeout_sec": 180.0}
+
+
+def text_run(root: Path, shape: str, *, node: dict[str, Any] | None = None,
+             child_edit: Any = None) -> Evidence:
+    """One scripted trajectory whose final step 3 ran the m3 round of ``shape`` (pass-a or
+    pass-b): the parent's round and the child's result are the fixtures copied from m3."""
+    evidence = Evidence(root)
+    parent = json.loads((CHAIN8_FIXTURES / ("m3-%s-parent-result.json" % shape)).read_text())
+    child = json.loads((CHAIN8_FIXTURES / ("m3-%s-child-1-result.json" % shape)).read_text())
+    if child_edit is not None:
+        child_edit(child)
+    plans = parent["data"]["result"]["outputs"]["round"]["plan"]
+    name = "f1"
+    evidence.plan.append({"id": name, "case_id": "case", "seed": 0, "mode": "scripted"})
+    evidence.state[name] = {"state": "finished"}
+    step = {"step_index": 3, "kind": "final", "outcome": "emitted", "issue_codes": [],
+            "op_ids": ["s3_r1"], "model": {"mode": "scripted", "ok": True},
+            "text_node": node if node is not None else text_node(
+                "view" if shape == "pass-a" else "engine")}
+    evidence.write("adapter/%s/call-001.json" % name, {
+        "call": 1, "received_at": DAY + "10:00:00" + ZONE, "state": "answered",
+        "step": step, "reply": plans[0]})
+    evidence.write("adapter/%s/call-002.json" % name, {
+        "call": 2, "received_at": DAY + "10:00:05" + ZONE, "state": "answered", "step": None,
+        "reply": {"next": "STOP"}})
+    evidence.write("adapter/%s/trajectory.json" % name, {
+        "planner_calls": 2, "adapter_stop_reason": "final",
+        "steps": [{"step_index": 3, "observed": True, "observed_rows": 3}]})
+    child_id = child["data"]["job_id"]
+    evidence.write("trajectories/%s/parent-record.json" % name, {
+        "ok": True, "data": {"job_id": "p-f1", "status": "completed", "error": None,
+                             "child_job_ids": [child_id]}})
+    evidence.write("trajectories/%s/parent-result.json" % name, parent)
+    evidence.write("trajectories/%s/child-1-record.json" % name, {
+        "ok": True, "data": {"job_id": child_id, "status": "completed", "parent_job_id": "p-f1"}})
+    evidence.write("trajectories/%s/child-1-result.json" % name, child)
+    return evidence
+
+
+def stored_df(shape: str, key: str) -> str:
+    child = json.loads((CHAIN8_FIXTURES / ("m3-%s-child-1-result.json" % shape)).read_text())
+    return json.loads(child["data"]["result"]["outputs"]["round_1"][key][0])["table"]["df"]
+
+
+def test_a_pass_a_final_with_its_view_leaf_has_no_problem(tmp_path: Path) -> None:
+    summary, text = text_run(tmp_path, "pass-a").summarize()
+    (view,) = summary["trajectories"]
+    assert view["problems"] == [], text
+    assert view["outcome"] == "final"
+    assert view["rows"] == {"s3_r1": 3} and view["emitted_ops"] == ["s3_r1"]
+    df = stored_df("pass-a", "leaf_retrieval_round_1_s3_v1_8931")
+    assert view["text_node"] == {
+        "status": "emitted", "reason": None, "mode": "view", "step_index": 3,
+        "view_op_id": "s3_v1", "text_op_id": "s3_t1", "view_rows": 3,
+        "view_df_sha256": hashlib.sha256(df.encode("utf-8")).hexdigest(),
+        "engine_text_sha256": None}
+    assert "text node view emitted view_rows 3" in text
+
+
+def test_a_pass_b_final_with_its_export_and_text_leaf_has_no_problem(tmp_path: Path) -> None:
+    summary, text = text_run(tmp_path, "pass-b").summarize()
+    (view,) = summary["trajectories"]
+    assert view["problems"] == [], text
+    assert view["rows"] == {"s3_r1": 3} and view["emitted_ops"] == ["s3_r1"]
+    df = stored_df("pass-b", "export_retrieval_round_1_s3_v1_8931")
+    reply = "STAND-IN summary: AAPL closed between 228.01 and 232.80 over three days."
+    assert view["text_node"]["mode"] == "engine" and view["text_node"]["view_rows"] == 3
+    assert view["text_node"]["view_df_sha256"] == hashlib.sha256(df.encode()).hexdigest()
+    assert view["text_node"]["engine_text_sha256"] == hashlib.sha256(reply.encode()).hexdigest()
+    # The text request is counted apart from the planner lines (none here).
+    assert summary["vllm_pairing"]["text_request_lines"] == 0
+    assert summary["vllm_pairing"]["unclassified_request_lines"] == 0
+
+
+def test_a_missing_view_leaf_or_export_is_a_problem(tmp_path: Path) -> None:
+    def drop(key: str) -> Any:
+        return lambda child: child["data"]["result"]["outputs"]["round_1"].pop(key)
+
+    summary, _text = text_run(tmp_path / "a", "pass-a",
+                              child_edit=drop("leaf_retrieval_round_1_s3_v1_8931")).summarize()
+    assert summary["trajectories"][0]["problems"] == [
+        "round 1 stored ['s3_r1'], step 3 emitted ['s3_r1', 's3_v1']"]
+    assert summary["trajectories"][0]["text_node"]["view_rows"] is None
+    summary, _text = text_run(tmp_path / "b", "pass-b",
+                              child_edit=drop("export_retrieval_round_1_s3_v1_8931")).summarize()
+    assert summary["trajectories"][0]["problems"] == ["round 1 does not export the view s3_v1"]
+    summary, _text = text_run(tmp_path / "c", "pass-b",
+                              child_edit=drop("leaf_llm_round_1_s3_t1_9502")).summarize()
+    assert summary["trajectories"][0]["problems"] == [
+        "round 1 stored ['s3_r1'], step 3 emitted ['s3_r1', 's3_t1']"]
+    assert summary["trajectories"][0]["text_node"]["engine_text_sha256"] is None
+
+
+def test_a_text_node_not_executed_expects_the_roots_only(tmp_path: Path) -> None:
+    node = text_node("view", status="not_executed", reason="TEXT_INPUT_NOT_ROOT")
+    summary, text = text_run(
+        tmp_path, "pass-a", node=node,
+        child_edit=lambda child: child["data"]["result"]["outputs"]["round_1"].pop(
+            "leaf_retrieval_round_1_s3_v1_8931")).summarize()
+    (view,) = summary["trajectories"]
+    # The parent's round still lists the view in this made-up record; it is set apart.
+    assert view["problems"] == [], text
+    assert view["text_node"]["status"] == "not_executed"
+    assert "text node view not_executed[TEXT_INPUT_NOT_ROOT] view_rows -" in text
+
+
+def test_an_unreadable_text_output_is_a_problem_not_an_error(tmp_path: Path) -> None:
+    def garble(child: dict[str, Any]) -> None:
+        child["data"]["result"]["outputs"]["round_1"]["leaf_llm_round_1_s3_t1_9502"] = ["{"]
+
+    summary, _text = text_run(tmp_path, "pass-b", child_edit=garble).summarize()
+    assert "round 1 has an unreadable text output s3_t1" in summary["trajectories"][0]["problems"]
+
+
+def test_line_classes() -> None:
+    line_class = script_module().line_class
+    head = "INFO 11-14 03:20:41 [request_logger.py:63] Received request x: params: SamplingParams("
+    planner = head + ("n=1, seed=0, max_tokens=8192, structured_outputs=StructuredOutputsParams("
+                      "json=None, json_object=True, disable_any_whitespace=False), extra_args=None)")
+    assert line_class(planner) == "planner"
+    assert line_class(head + "n=1, seed=0, max_tokens=1024, structured_outputs=None)") == "text"
+    assert line_class(head + "n=1, max_tokens=1024, structured_outputs=StructuredOutputsParams("
+                      "json_object=True))") == "unclassified"
+    assert line_class(head + "n=1, max_tokens=8192, structured_outputs=None)") == "unclassified"
+    # A cut field counts as absent.
+    assert line_class(head + "n=1, max_tokens=819") == "unclassified"
+    assert line_class(head + "n=1, max_tokens=8192, json_object=True") == "unclassified"
+    assert line_class("no params here") == "unclassified"
+
+
+def test_text_and_unclassified_lines_are_counted_and_not_paired(tmp_path: Path) -> None:
+    evidence = base(tmp_path)
+    evidence.request_line("10:01:50", kind="text")
+    evidence.request_line("10:01:51", kind="unclassified")
+    evidence.request_line("10:01:52", kind="text")
+    summary, text = evidence.summarize()
+    pairing = summary["vllm_pairing"]
+    assert pairing["request_lines"] == 10 and pairing["paired"] == 10
+    assert pairing["unpaired_lines"] == [] and pairing["calls_missing_a_line"] == 0
+    assert pairing["text_request_lines"] == 2 and pairing["unclassified_request_lines"] == 1
+    assert "vllm request lines / paired with an adapter call: 10 / 10\n" in text
+    assert "vllm request lines not paired here (text / unclassified): 2 / 1\n" in text
+
+
+def test_without_other_lines_the_counts_and_the_line_stay_out(tmp_path: Path) -> None:
+    summary, text = base(tmp_path).summarize()
+    assert "text_request_lines" not in summary["vllm_pairing"]
+    assert "not paired here" not in text
+
+
+def test_a_relative_vllm_log_exits_2(tmp_path: Path) -> None:
+    evidence = base(tmp_path)
+    evidence.finish()
+    done = subprocess.run([sys.executable, str(SCRIPT), str(tmp_path), "--vllm-log",
+                           "vllm/vllm.log"], capture_output=True, text=True)
+    assert done.returncode == 2 and done.stdout == ""
+    assert "--vllm-log must be an absolute path" in done.stderr
+
+
+def test_an_absolute_vllm_log_is_read_instead_of_the_default(tmp_path: Path) -> None:
+    evidence = base(tmp_path)
+    evidence.finish()
+    window = tmp_path / "windows" / "vllm-pass-a.log"
+    window.parent.mkdir()
+    (tmp_path / "vllm" / "vllm.log").rename(window)
+    out = tmp_path / "s.json"
+    done = subprocess.run([sys.executable, str(SCRIPT), str(tmp_path), "--vllm-log", str(window),
+                           "--json", str(out)], capture_output=True, text=True, check=True)
+    pairing = json.loads(out.read_text())["vllm_pairing"]
+    assert pairing["paired"] == 10 and pairing["log_present"] is True
+    assert pairing["text_request_lines"] == 0 and pairing["unclassified_request_lines"] == 0
+    assert "vllm request lines / paired with an adapter call: 10 / 10\n" in done.stdout
+
+
+def test_vllm_pairing_not_decidable_pairs_nothing(tmp_path: Path) -> None:
+    evidence = base(tmp_path)
+    evidence.finish()
+    out = tmp_path / "s.json"
+    done = subprocess.run([sys.executable, str(SCRIPT), str(tmp_path), "--vllm-pairing",
+                           "not-decidable", "--json", str(out)], capture_output=True, text=True,
+                          check=True)
+    summary = json.loads(out.read_text())
+    assert summary["vllm_pairing"] == {"status": "not_decidable", "reason": "window"}
+    assert all(view["problems"] == [] for view in summary["trajectories"])
+    assert ("vllm request lines / paired with an adapter call: not decidable (the log window "
+            "of this pass could not be cut)") in done.stdout

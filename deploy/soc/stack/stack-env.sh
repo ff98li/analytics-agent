@@ -220,6 +220,10 @@ export STACK_FLOWMESH_PORT="${STACK_FLOWMESH_PORT:-8000}"
 export STACK_FLOWMESH_GRPC_PORT="${STACK_FLOWMESH_GRPC_PORT:-50051}"
 export STACK_LUMILAKE_PORT="${STACK_LUMILAKE_PORT:-9000}"
 export STACK_GATEWAY_PORT="${STACK_GATEWAY_PORT:-9102}"
+# Release chain8: the recording proxy of the text node, only under the job's switch.
+if [ "${STACK_CHAIN_TEXT_NODE:-0}" = 1 ]; then
+    export STACK_CHAIN_PROXY_PORT="${STACK_CHAIN_PROXY_PORT:-19180}"
+fi
 
 export PATH="$HOME/.local/bin:$HOME/apps/bin:$HOME/envs/services/bin:$PATH"
 
@@ -361,6 +365,10 @@ export LUMILAKE_API_KEY="$LUMILAKE_SERVER_API_KEY"
 export LUMILAKE_SKIP_DOTENV_CHECK="1"
 export LUMILAKE_RUNTIME_ORCHESTRATOR_URL="$FLOWMESH_BASE_URL"
 export LUMILAKE_RUNTIME_TOKEN="$FLOWMESH_API_KEY"
+# Release chain8: Lumilake trusts the proxy's origin for the text node's api task.
+if [ "${STACK_CHAIN_TEXT_NODE:-0}" = 1 ]; then
+    export LUMILAKE_API_TRUSTED_ORIGINS="http://127.0.0.1:$STACK_CHAIN_PROXY_PORT"
+fi
 export LUMID_DATA_URL="http://127.0.0.1:${STACK_GATEWAY_PORT}"
 export LUMID_DATA_TOKEN="$STACK_GATEWAY_TOKEN"
 export S3_DATA_PREFIX="${S3_DATA_PREFIX:-lumilake-demo}"

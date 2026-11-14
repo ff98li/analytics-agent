@@ -40,11 +40,25 @@ the three model calls with the three request-log lines and count the rewrite
 as passed, and must fail criterion 4 when a reference value, statement or
 relation is wrong.
 
+Release chain8: the fake endpoint writes its request line with the fields vLLM
+prints (max_tokens, and json_object=True for a JSON request), because
+chain-summary.py now pairs planner lines only. With --text-finals DIR (the
+chain-finals/ directory) four more trajectories, view-f1-news-lite,
+view-f2-single-aapl, view-f2-pair-aapl-nvda and view-f3-income-news-lite, run on
+a third adapter process started with --text-mode view --text-model
+cp5105-qwen3-8b and the scripted replies of DIR, into a directory of their own.
+Each must end final; its round's child must hold exactly the two leaves s1_r1
+and s1_v1; the view's rows must equal the first min(20, n) rows of s1_r1 with
+the cut of DESIGN.md B.3 done in Python; and chain-summary.py on these records
+must show no problem and text_node.status "emitted". So the view statement
+goes through Lumilake's driver, str.format() and PostgreSQL.
+
 Usage (Lumilake v0.1.10 venv; PGPASSFILE set for the database):
     <lumilake>/.venv/bin/python deploy/soc/stack/chain-offline-check.py \
         --lumilake-src <lumilake> --agent-src <analytics-agent>/src \
         --agent-python <python with pydantic and psycopg> \
-        --pack-dir <chain pack> --dsn "host=127.0.0.1 port=... dbname=... user=..."
+        --pack-dir <chain pack> --dsn "host=127.0.0.1 port=... dbname=... user=..." \
+        [--text-finals <deploy/soc/stack/chain-finals>]
 """
 
 import argparse
@@ -84,6 +98,10 @@ REWRITE_FLAGS = ["--max-rewrites", "4", "--rewrite-start-limit", "540",
 # the spec, not from the product, so that a drift in either one shows here.
 REPAIR_HEAD = "Your reply above was refused, so nothing from it was run. The validator reported:"
 REFUSED_CODE = "NODE_UNREACHABLE"
+# chain8: the scripted finals and the prompt view's limits (DESIGN.md A.3, B.3).
+TEXT_FINALS = ("f1-news-lite", "f2-single-aapl", "f2-pair-aapl-nvda", "f3-income-news-lite")
+VIEW_ROWS = 20
+VIEW_CELL_CHARS = 2000
 
 
 def report(label, ok, detail):
@@ -146,15 +164,21 @@ class FakeModel:
                 with fake._lock:
                     index = len(fake.requests)
                     fake.requests.append({"authorised": authorised, "body": body})
-                    # Written on receipt, before the answer, as vLLM logs it.
+                    # Written on receipt, before the answer, as vLLM logs it,
+                    # with json_object=True for a request that asks for JSON.
+                    asked = ((body or {}).get("response_format") or {}) \
+                        if isinstance((body or {}).get("response_format"), dict) else {}
                     with open(fake.log_path, "a", encoding="utf-8") as log:
                         log.write("(APIServer pid=%d) INFO %s [request_logger.py:63] "
                                   "Received request chatcmpl-%s: params: SamplingParams("
-                                  "seed=%s, temperature=%s, max_tokens=%s)\n" % (
+                                  "seed=%s, temperature=%s, max_tokens=%s, "
+                                  "structured_outputs=%s)\n" % (
                                       os.getpid(), time.strftime("%m-%d %H:%M:%S"),
                                       request_id,
                                       *((body or {}).get(k) for k in
-                                        ("seed", "temperature", "max_tokens"))))
+                                        ("seed", "temperature", "max_tokens")),
+                                      "StructuredOutputsParams(json_object=True)"
+                                      if asked.get("type") == "json_object" else "None"))
                 if not authorised:
                     self._send(401, {"error": "unauthorised"})
                     return
@@ -238,6 +262,9 @@ def main():
     parser.add_argument("--agent-python", required=True)
     parser.add_argument("--pack-dir", required=True)
     parser.add_argument("--dsn", required=True)
+    parser.add_argument("--text-finals", default=None,
+                        help="chain-finals/ directory: also run the four scripted finals in "
+                             "--text-mode view (release chain8)")
     args = parser.parse_args()
 
     os.environ.setdefault("S3_ARCHIVE_PREFIX", "offline-check-archive")
@@ -288,13 +315,14 @@ def main():
     token_file.write_text(token + "\n", "utf-8")
     running = []
 
-    def start_adapter(label, plan_name, log_name, extra_args, extra_env):
+    def start_adapter(label, plan_name, log_name, extra_args, extra_env, base=None):
+        base = base or root
         port_file = work / (plan_name + ".port")
         adapter_log = open(work / log_name, "w")
         process = subprocess.Popen(
             [args.agent_python, "-m", "analytics_agent.chain.adapter",
-             "--pack-dir", str(pack), "--trajectories", str(root / plan_name),
-             "--record-dir", str(root / "adapter"), "--token-file", str(token_file),
+             "--pack-dir", str(pack), "--trajectories", str(base / plan_name),
+             "--record-dir", str(base / "adapter"), "--token-file", str(token_file),
              "--port-file", str(port_file)] + extra_args,
             env=dict(os.environ, PYTHONPATH=str(Path(args.agent_src).resolve()), **extra_env),
             stdout=adapter_log, stderr=subprocess.STDOUT,
@@ -429,7 +457,7 @@ def main():
             data.pop("result", None)
             return {"ok": True, "data": data}
 
-        def run_trajectory(spec_entry, port):
+        def run_trajectory(spec_entry, port, base_root=None):
             trajectory_id = spec_entry["id"]
             current["trajectory"] = trajectory_id
             workflow = (template.replace("__ADAPTER_PORT__", str(port))
@@ -460,8 +488,8 @@ def main():
                 parent_id, spec, parent, ["chain"], location, Priority.MEDIUM,
                 default_principal(), None, "offline-trace-%s" % uuid.uuid4().hex,
             ))
-            base = root / "trajectories" / trajectory_id
-            base.mkdir()
+            base = (base_root or root) / "trajectories" / trajectory_id
+            base.mkdir(parents=True)
 
             def dump(file_name, payload):
                 (base / file_name).write_text(json.dumps(jsonable_encoder(payload)), "utf-8")
@@ -697,8 +725,88 @@ def main():
            "request lines / paired: %s, fates %s, final with at most 0/1/2 rewrites %s of %d"
            % (pair_line, rewrites["fates"], rewrites["final_within"],
               rewrites["model_trajectories_ran"]))
-    print("CHAIN_OFFLINE_CHECK_OK (%d trajectories, work dir %s)"
-          % (len(specs + model_specs), work))
+    ran = len(specs + model_specs)
+    if args.text_finals:
+        ran += check_text_finals(args, work, token_file, start_adapter, stop_adapters,
+                                 run_trajectory)
+    print("CHAIN_OFFLINE_CHECK_OK (%d trajectories, work dir %s)" % (ran, work))
+
+
+def frame_rows(df):
+    """Rows of a stored pandas to_json text (column -> {row index -> value}), in index order."""
+    frame = json.loads(df)
+    indexes = sorted({int(index) for values in frame.values() for index in values})
+    return [{column: values.get(str(index)) for column, values in frame.items()}
+            for index in indexes]
+
+
+def cut_cell(value):
+    """The view's cut of B.3, done in Python."""
+    if isinstance(value, str) and len(value) > VIEW_CELL_CHARS:
+        return value[:VIEW_CELL_CHARS] + (" [cut: %d characters in all, the first %d shown]"
+                                          % (len(value), VIEW_CELL_CHARS))
+    return value
+
+
+def check_text_finals(args, work, token_file, start_adapter, stop_adapters, run_trajectory):
+    """Release chain8: the four scripted finals in --text-mode view (see the module text)."""
+    finals = Path(args.text_finals).resolve()
+    text_root = work / "chain-text"
+    text_root.mkdir()
+    specs = [{"id": "view-" + short, "case_id": "dev-v02-" + short, "seed": 0,
+              "mode": "scripted", "replies": str(finals / (short + ".json"))}
+             for short in TEXT_FINALS]
+    for file_name in ("plan-text-finals.json", "run-plan.json"):
+        (text_root / file_name).write_text(json.dumps({"trajectories": specs}), "utf-8")
+    try:
+        port = start_adapter("text adapter start", "plan-text-finals.json", "adapter-text.log",
+                             ["--text-mode", "view", "--text-model", ALIAS], {}, base=text_root)
+        for spec_entry in specs:
+            run_trajectory(spec_entry, port, base_root=text_root)
+    finally:
+        stop_adapters()
+    (text_root / "run-state.json").write_text(
+        json.dumps({entry["id"]: {"state": "finished"} for entry in specs}), "utf-8")
+    summary_file = work / "summary-text.json"
+    done = subprocess.run(
+        [sys.executable, str(STACK_DIR / "chain-summary.py"), str(text_root),
+         "--json", str(summary_file)], stdout=subprocess.PIPE, universal_newlines=True)
+    print(done.stdout, end="", flush=True)
+    report("chain-summary.py on the text finals", done.returncode == 0,
+           "exit code %d" % done.returncode)
+    summary = json.loads(summary_file.read_text("utf-8"))
+    views = {view["trajectory_id"]: view for view in summary["trajectories"]}
+    for spec_entry in specs:
+        trajectory_id = spec_entry["id"]
+        view = views.get(trajectory_id) or {}
+        node = view.get("text_node") or {}
+        report("%s ends final with an emitted text node and no problem" % trajectory_id,
+               view.get("outcome") == "final" and not view.get("problems")
+               and node.get("status") == "emitted" and node.get("mode") == "view",
+               "outcome %s, problems %s, text node %s"
+               % (view.get("outcome"), view.get("problems"), node))
+        result = json.loads((text_root / "trajectories" / trajectory_id /
+                             "child-1-result.json").read_text("utf-8"))
+        outputs = result["data"]["result"]["outputs"]["round_1"]
+        leaves = {}
+        for key, values in outputs.items():
+            for op_id in ("s1_r1", "s1_v1"):
+                if key.startswith("leaf_retrieval_round_1_%s_" % op_id) \
+                        and key[len("leaf_retrieval_round_1_%s_" % op_id):].isdigit():
+                    leaves[op_id] = values
+        report("%s: the round's child holds exactly the leaves s1_r1 and s1_v1" % trajectory_id,
+               len(outputs) == 2 and sorted(leaves) == ["s1_r1", "s1_v1"],
+               "outputs %s" % sorted(outputs))
+        root_rows = frame_rows(json.loads(leaves["s1_r1"][0])["table"]["df"])
+        view_rows = frame_rows(json.loads(leaves["s1_v1"][0])["table"]["df"])
+        expected = [{column: cut_cell(value) for column, value in row.items()}
+                    for row in root_rows[:VIEW_ROWS]]
+        cut = sum(1 for row in root_rows[:VIEW_ROWS] for value in row.values()
+                  if isinstance(value, str) and len(value) > VIEW_CELL_CHARS)
+        report("%s: the view is the first min(20, n) rows of s1_r1 with the cut" % trajectory_id,
+               view_rows == expected,
+               "%d root rows, %d view rows, %d cells cut" % (len(root_rows), len(view_rows), cut))
+    return len(specs)
 
 
 if __name__ == "__main__":

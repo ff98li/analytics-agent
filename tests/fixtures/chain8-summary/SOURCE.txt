@@ -1,0 +1,4 @@
+Copied from the merge experiment m3 of release chain8 (design/experiments/merge/m3/runs/m3-pass-a and
+m3-pass-b, summary.json): child_outputs[0] as a child result and parent_round as the parent's round
+outputs, in the layout run_trajectory dumps. FlowMesh and the planner were stand-ins there; the shapes
+of the keys and items are Lumilake v0.1.10's.

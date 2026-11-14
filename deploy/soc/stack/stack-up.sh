@@ -21,6 +21,10 @@ die() { echo "[stack-up] ERROR: $*" >&2; exit 1; }
 # service starts with `uv run --no-sync`: start-up never installs or changes
 # packages, in this tree or in the gateway's and FlowMesh's existing venvs.
 STACK_LUMILAKE_SRC="${STACK_LUMILAKE_SRC:-$HOME/src/Lumilake}"
+# Release chain8: FlowMesh may start from a second tree; it then runs with the
+# default tree's venv interpreter directly (no uv in the second tree).
+STACK_FLOWMESH_SRC="${STACK_FLOWMESH_SRC:-$HOME/src/FlowMesh}"
+log "FLOWMESH_TREE $STACK_FLOWMESH_SRC"
 
 SERVICE_ENV_DIR="$STACK_RUNTIME_DIR/service-env"
 mkdir -p "$SERVICE_ENV_DIR"
@@ -376,6 +380,7 @@ wait_http "http://127.0.0.1:$STACK_GATEWAY_PORT/readyz" || die "gateway did not 
 log "lumid-gateway ready"
 
 assert_port_free_or_owned flowmesh "$STACK_FLOWMESH_PORT"
+flowmesh_second_start_failed=0
 if ! tracked_process_alive flowmesh; then
     is_port_open "$STACK_FLOWMESH_GRPC_PORT" && die "FlowMesh gRPC port $STACK_FLOWMESH_GRPC_PORT belongs to another process/job"
     flowmesh_env_names=()
@@ -388,14 +393,49 @@ if ! tracked_process_alive flowmesh; then
     done < <(compgen -e)
     write_service_env flowmesh "${flowmesh_env_names[@]}"
     flowmesh_env="$SERVICE_ENV_FILE"
+    if [ "$STACK_FLOWMESH_SRC" = "$HOME/src/FlowMesh" ]; then
+        start_tracked_service flowmesh "$STACK_ROOT/logs/flowmesh.log" \
+            env -i "HOME=$HOME" "PATH=$PATH" \
+            "STACK_DEPLOYMENT_ID=$STACK_DEPLOYMENT_ID" "STACK_RUNTIME_DIR=$STACK_RUNTIME_DIR" \
+            bash "$SCRIPT_DIR/run-service.sh" "$flowmesh_env" "$HOME/src/FlowMesh" \
+            env PYTHONPATH=src CUDA_HOME=/usr/local/cuda-12.9 \
+            uv run --no-sync python -m server.main
+    else
+        start_tracked_service flowmesh "$STACK_ROOT/logs/flowmesh.log" \
+            env -i "HOME=$HOME" "PATH=$PATH" \
+            "STACK_DEPLOYMENT_ID=$STACK_DEPLOYMENT_ID" "STACK_RUNTIME_DIR=$STACK_RUNTIME_DIR" \
+            bash "$SCRIPT_DIR/run-service.sh" "$flowmesh_env" "$STACK_FLOWMESH_SRC" \
+            env PYTHONPATH=src CUDA_HOME=/usr/local/cuda-12.9 VIRTUAL_ENV="$HOME/src/FlowMesh/.venv" \
+            PATH="$HOME/src/FlowMesh/.venv/bin:$PATH" \
+            "$HOME/src/FlowMesh/.venv/bin/python" -m server.main || flowmesh_second_start_failed=1
+    fi
+fi
+if [ "$flowmesh_second_start_failed" = 1 ] || ! wait_http "http://127.0.0.1:$STACK_FLOWMESH_PORT/readyz" "$STACK_FLOWMESH_CURL_CONFIG"; then
+    [ "$STACK_FLOWMESH_SRC" != "$HOME/src/FlowMesh" ] || die "FlowMesh did not become ready"
+    # A FlowMesh this run did not start is not replaced.
+    [ -n "${flowmesh_env:-}" ] || die "FlowMesh did not become ready"
+    # The second tree did not become ready: stop it, empty this job's own Redis
+    # of its worker registrations and counters, and start the default tree.
+    [ "$flowmesh_second_start_failed" = 0 ] || log "the second FlowMesh tree did not start"
+    log "FLOWMESH_TREE_FALLBACK"
+    stop_tracked_service flowmesh 60 || true
+    if tracked_process_alive flowmesh; then
+        die "FlowMesh did not become ready"
+    fi
+    redis_flushed=0
+    if redis_cli FLUSHALL >/dev/null 2>&1; then
+        redis_flushed=1
+    fi
+    log "FLOWMESH_TREE_FALLBACK redis_flushed=$redis_flushed"
+    printf '%s\n' "$STACK_FLOWMESH_SRC" >"$STACK_RUNTIME_DIR/flowmesh-tree-fallback"
     start_tracked_service flowmesh "$STACK_ROOT/logs/flowmesh.log" \
         env -i "HOME=$HOME" "PATH=$PATH" \
         "STACK_DEPLOYMENT_ID=$STACK_DEPLOYMENT_ID" "STACK_RUNTIME_DIR=$STACK_RUNTIME_DIR" \
         bash "$SCRIPT_DIR/run-service.sh" "$flowmesh_env" "$HOME/src/FlowMesh" \
         env PYTHONPATH=src CUDA_HOME=/usr/local/cuda-12.9 \
         uv run --no-sync python -m server.main
+    wait_http "http://127.0.0.1:$STACK_FLOWMESH_PORT/readyz" "$STACK_FLOWMESH_CURL_CONFIG" || die "FlowMesh did not become ready"
 fi
-wait_http "http://127.0.0.1:$STACK_FLOWMESH_PORT/readyz" "$STACK_FLOWMESH_CURL_CONFIG" || die "FlowMesh did not become ready"
 log "FlowMesh ready (API key required, native workers managed in-process)"
 
 assert_port_free_or_owned lumilake "$STACK_LUMILAKE_PORT"
@@ -407,7 +447,7 @@ if ! tracked_process_alive lumilake; then
         LUMID_DATA_URL LUMID_DATA_TOKEN S3_DATA_PREFIX S3_ARCHIVE_PREFIX \
         LUMILAKE_DISABLE_DATA_PROFILE LUMILAKE_FLOWMESH_OUTPUT_DESTINATION \
         LUMILAKE_GPU_DEVICES LUMILAKE_CPU_WORKER_GROUP_SIZE \
-        LUMILAKE_GPU_WORKER_GROUP_SIZE LOG_LEVEL
+        LUMILAKE_GPU_WORKER_GROUP_SIZE LOG_LEVEL LUMILAKE_API_TRUSTED_ORIGINS
     lumilake_env="$SERVICE_ENV_FILE"
     start_tracked_service lumilake "$STACK_ROOT/logs/lumilake.log" \
         env -i "HOME=$HOME" "PATH=$PATH" \

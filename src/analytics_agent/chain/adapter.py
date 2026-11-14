@@ -72,15 +72,18 @@ from analytics_agent.chain.sqlcompile import (
     ChainRelation,
     CompileRefused,
     PhysicalBinding,
+    compile_prompt_view,
     compile_relation,
     execution_plan,
 )
 from analytics_agent.chain.step import (
     STEP_BUDGET,
+    TEXT_OPS,
     Materialized,
     step_context,
     validate_step,
 )
+from analytics_agent.chain.textnode import TEXT_MODES, TEXT_NODE_VERSION, plan_text_node
 
 MAX_BODY_BYTES = 1 << 20
 MAX_ROOTS = 16
@@ -330,11 +333,20 @@ class Engine:
         rewrite_start_limit: float = REWRITE_START_LIMIT_SECONDS,
         rewrite_seed: int | None = None,
         monotonic: Any = time.monotonic,
+        text_mode: str = "off",
+        text_model: str | None = None,
+        text_url_base: str | None = None,
     ) -> None:
         if not 0 <= max_rewrites <= MAX_REWRITES:
             raise ValueError(f"max_rewrites must be 0..{MAX_REWRITES}")
         if rewrite_seed is not None and (type(rewrite_seed) is not int or rewrite_seed < 0):
             raise ValueError("rewrite_seed must be a non-negative integer or None")
+        if text_mode not in TEXT_MODES:
+            raise ValueError(f"text_mode must be one of {', '.join(TEXT_MODES)}")
+        if text_mode in ("view", "engine") and not text_model:
+            raise ValueError(f"text_mode {text_mode} needs text_model")
+        if text_mode == "engine" and not text_url_base:
+            raise ValueError("text_mode engine needs text_url_base")
         self.pack = pack
         self.trajectories = trajectories
         self.record_dir = record_dir
@@ -343,6 +355,11 @@ class Engine:
         self.rewrite_start_limit = rewrite_start_limit
         # None: a rewrite is asked with the trajectory's seed, as in chain3.
         self.rewrite_seed = rewrite_seed
+        # Release chain8: off answers as chain7; view and engine add the final
+        # step's text node (analytics_agent.chain.textnode).
+        self.text_mode = text_mode
+        self.text_model = text_model
+        self.text_url_base = text_url_base
         self._clock = clock
         self._monotonic = monotonic
         self._call_started = monotonic()
@@ -681,6 +698,38 @@ class Engine:
             trajectory.relations[relation.table] = ChainRelation(
                 relation.table, list(step.nodes), relation.from_node, validation.schemas
             )
+        if (self.text_mode != "off" and validation.kind == "final"
+                and any(node.op in TEXT_OPS for node in step.nodes)):
+            # The text node's ops come after the roots and never enter
+            # record["execution"], record["compiled"] or record["op_ids"].
+            try:
+                plan = plan_text_node(
+                    step, split, roots,
+                    step_index=step_index,
+                    seed=trajectory.seed,
+                    used_op_ids=list(trajectory.op_ids),
+                    compile_view=lambda node_id: compile_prompt_view(
+                        step.nodes, node_id, validation.schemas,
+                        self.pack.binding, trajectory.relations),
+                    mode=self.text_mode,
+                    model=self.text_model,
+                    url_base=self.text_url_base,
+                    trajectory_id=trajectory.trajectory_id,
+                )
+            except Exception as exc:
+                # A fault here must not fail the planner call: the step is
+                # answered as without a text node.
+                record["text_node"] = {
+                    "version": TEXT_NODE_VERSION, "mode": self.text_mode,
+                    "status": "not_executed", "reason": "TEXT_INTERNAL_ERROR",
+                    "detail": type(exc).__name__, "emitted_op_ids": [],
+                }
+                return {"next": "subgraph", "ops": ops}
+            record["text_node"] = plan.record
+            ops.extend(plan.ops)
+            trajectory.op_ids.extend(plan.record["emitted_op_ids"])
+            if plan.export:
+                return {"next": "subgraph", "ops": ops, "export": plan.export}
         return {"next": "subgraph", "ops": ops}
 
 
@@ -828,6 +877,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rewrite-seed", type=int, default=None, metavar="SEED",
                         help="seed of every rewrite; without it a rewrite is asked with "
                              "the trajectory's seed")
+    parser.add_argument("--text-mode", choices=TEXT_MODES, default="off",
+                        help="the final step's text node: off (as chain7), view (adds the "
+                             "prompt view), engine (adds the view and an LLMChatOp)")
+    parser.add_argument("--text-model", metavar="NAME",
+                        help="model name of the text request (view and engine)")
+    parser.add_argument("--text-url-base", metavar="URL",
+                        help="base of the text request URL (engine); the trajectory id and "
+                             "/engine/v1/chat/completions are appended")
     return parser
 
 
@@ -841,6 +898,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--rewrite-start-limit must not be negative")
     if args.rewrite_seed is not None and args.rewrite_seed < 0:
         parser.error("--rewrite-seed must not be negative")
+    if args.text_mode in ("view", "engine") and not args.text_model:
+        parser.error(f"--text-mode {args.text_mode} needs --text-model")
+    if args.text_mode == "engine" and not args.text_url_base:
+        parser.error("--text-mode engine needs --text-url-base")
     token = args.token_file.read_text(encoding="utf-8").strip()
     if len(token) < 32:
         parser.error("the token file must hold a bearer of at least 32 characters")
@@ -856,7 +917,8 @@ def main(argv: list[str] | None = None) -> int:
     args.record_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     engine = Engine(pack, trajectories, args.record_dir, max_rewrites=args.max_rewrites,
                     rewrite_start_limit=args.rewrite_start_limit,
-                    rewrite_seed=args.rewrite_seed)
+                    rewrite_seed=args.rewrite_seed, text_mode=args.text_mode,
+                    text_model=args.text_model, text_url_base=args.text_url_base)
     server = _Server(engine, token)
     port = server.server_address[1]
     temporary = args.port_file.with_name(args.port_file.name + ".tmp")

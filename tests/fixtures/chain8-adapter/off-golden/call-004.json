@@ -1,0 +1,37 @@
+{
+  "adapter_stop_detail": null,
+  "adapter_stop_reason": "final",
+  "available_nodes": [
+    "Symbols",
+    "s1_selected_articles",
+    "s2_s2",
+    "s3_r1"
+  ],
+  "call": 4,
+  "case_id": "dev-v02-f1-news-lite",
+  "observation": "rows=5\npreview=[{\"symbol\": \"AAPL\", \"publishedDate\": \"2024-11-19 04:01:43\", \"id\": \"91c0fc6bad6f4330b6bf33748dd2cccc\", \"title\": \"Broadcom (AVGO) Price Prediction and Forecast 2025-2030\", \"url\": \"https://247wallst.com/forecasts/2024/11/18/broadcom-avgo-price-prediction-and-forecast-2025-2030/\", \"text\": \"The explosive demand for semiconductors and microchips has grabbed news headlines and led the market higher over the past few years. As the drive towards integrating artificial intelligence (AI) into our everyday lives progresses, there are a handful of mega-cap companies that are capable of meeting that demand. And as much NVIDIA Corp. (NASDAQ: NVDA) may get the lion’s share of attention, it is companies like Broadcom Inc. (NASDAQ: AVGO) that will also be playing a central role in supply. The San Jose, Calif.-based company, which was founded in 1961, has been a major player in the tech space for decades. ...",
+  "received_at": "-",
+  "reply": {
+    "next": "STOP"
+  },
+  "request": {
+    "max_tokens": 8192,
+    "messages": [
+      {
+        "content": "You are the planner for a dynamic analysis workflow. Each round you emit a small acyclic subgraph of ops that advances the goal, or STOP when the accumulated evidence is sufficient.\n\nGOAL: Chain trajectory f1-news-lite-s0. The planner behind driver.api holds the request and its own prompt; this text is not used by it.\n\nPRIOR OBSERVATIONS:\n--- observation 0 ---\nrows=5\npreview=[{\"symbol\": \"AAPL\", \"publishedDate\": \"2024-11-19 04:01:43\", \"id\": \"91c0fc6bad6f4330b6bf33748dd2cccc\", \"title\": \"Broadcom (AVGO) Price Prediction and Forecast 2025-2030\", \"url\": \"https://247wallst.com/forecasts/2024/11/18/broadcom-avgo-price-prediction-and-forecast-2025-2030/\", \"text\": \"The explosive demand for semiconductors and microchips has grabbed news headlines and led the market higher over the past few years. As the drive towards integrating artificial intelligence (AI) into our everyday lives progresses, there are a handful of mega-cap companies that are capable of meeting that demand. And as much NVIDIA Corp. (NASDAQ: NVDA) may get the lion’s share of attention, it is companies like Broadcom Inc. (NASDAQ: AVGO) that will also be playing a central role in supply. The San Jose, Calif.-based company, which was founded in 1961, has been a major player in the tech space for decades. ...\n--- observation 1 ---\nrows=5\npreview=[{\"symbol\": \"AAPL\", \"publishedDate\": \"2024-11-19 04:01:43\", \"id\": \"91c0fc6bad6f4330b6bf33748dd2cccc\", \"title\": \"Broadcom (AVGO) Price Prediction and Forecast 2025-2030\", \"url\": \"https://247wallst.com/forecasts/2024/11/18/broadcom-avgo-price-prediction-and-forecast-2025-2030/\", \"text\": \"The explosive demand for semiconductors and microchips has grabbed news headlines and led the market higher over the past few years. As the drive towards integrating artificial intelligence (AI) into our everyday lives progresses, there are a handful of mega-cap companies that are capable of meeting that demand. And as much NVIDIA Corp. (NASDAQ: NVDA) may get the lion’s share of attention, it is companies like Broadcom Inc. (NASDAQ: AVGO) that will also be playing a central role in supply. The San Jose, Calif.-based company, which was founded in 1961, has been a major player in the tech space for decades. ...\n\nAVAILABLE NODES (existing, immutable, reference by id):\nSymbols, s1_selected_articles, s2_s2, s3_r1\nSymbols is the run's input node, carrying the symbol under analysis; wire it to any op that needs the symbol.\nEvery \"id\" you emit must be NEW and must not be any id already listed in AVAILABLE NODES. To use an existing node, name it in \"inputs\" only — never declare it again as an op. For example, if top_sector_1 already exists, the correct plan is a single op {\"id\": \"peers_in_sector_1\", \"ref\": \"peers_in_sector\", \"inputs\": [\"top_sector_1\"]} — not one that also declares top_sector_1 again.\n\nEmit a structured plan: either {\"next\": \"STOP\"} or {\"next\": \"subgraph\", \"ops\": [...]} where each op is {\"id\": <unique id>, \"op\": <op type>, \"inputs\": [<node ids>], ...fields}. Each op's inputs must reference an existing node id or another op id in the same subgraph, and the subgraph must be acyclic. Available op types: DataOp, DataRetrievalOp, EmbeddingOp, FormatOp, ImageGenerationOp, LLMChatOp, LLMVisionOp, LambdaOp, MessageOp.",
+        "role": "system"
+      },
+      {
+        "content": "Here is the observation from the last round. Based on it, emit the next subgraph, or STOP.\n\nrows=5\npreview=[{\"symbol\": \"AAPL\", \"publishedDate\": \"2024-11-19 04:01:43\", \"id\": \"91c0fc6bad6f4330b6bf33748dd2cccc\", \"title\": \"Broadcom (AVGO) Price Prediction and Forecast 2025-2030\", \"url\": \"https://247wallst.com/forecasts/2024/11/18/broadcom-avgo-price-prediction-and-forecast-2025-2030/\", \"text\": \"The explosive demand for semiconductors and microchips has grabbed news headlines and led the market higher over the past few years. As the drive towards integrating artificial intelligence (AI) into our everyday lives progresses, there are a handful of mega-cap companies that are capable of meeting that demand. And as much NVIDIA Corp. (NASDAQ: NVDA) may get the lion’s share of attention, it is companies like Broadcom Inc. (NASDAQ: AVGO) that will also be playing a central role in supply. The San Jose, Calif.-based company, which was founded in 1961, has been a major player in the tech space for decades. ...",
+        "role": "user"
+      }
+    ],
+    "model": "chain-adapter",
+    "temperature": 0.7
+  },
+  "request_sha256": "645d490379d101251f9aedddbba53b0a90412cf9a89543d7452d967ec342c0ce",
+  "seed": 0,
+  "state": "answered",
+  "step": null,
+  "trajectory_id": "f1-news-lite-s0"
+}

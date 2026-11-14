@@ -1,0 +1,1743 @@
+{
+ "statements": 12,
+ "trajectories": [
+  {
+   "case_id": "chain-scripted-aapl-feb",
+   "steps": [
+    {
+     "candidate": {
+      "continuation": "continue",
+      "disposition": "generate",
+      "materialize": [
+       {
+        "from": "ret",
+        "name": "feb_ohlc"
+       }
+      ],
+      "nodes": [
+       {
+        "inputs": [],
+        "node_id": "bars",
+        "op": "scan",
+        "params": {
+         "columns": [
+          "symbol",
+          "timestamp",
+          "open",
+          "close",
+          "volume"
+         ],
+         "op": "scan",
+         "table": "demo.fact_ohlc_10m"
+        }
+       },
+       {
+        "inputs": [
+         "bars"
+        ],
+        "node_id": "feb",
+        "op": "filter",
+        "params": {
+         "op": "filter",
+         "predicates": [
+          {
+           "column": "symbol",
+           "op": "eq",
+           "value": "AAPL"
+          },
+          {
+           "column": "timestamp",
+           "op": "ge",
+           "value": "2025-02-01T00:00:00Z"
+          },
+          {
+           "column": "timestamp",
+           "op": "lt",
+           "value": "2025-03-01T00:00:00Z"
+          }
+         ]
+        }
+       },
+       {
+        "inputs": [
+         "feb"
+        ],
+        "node_id": "ends",
+        "op": "aggregate",
+        "params": {
+         "group_by": [
+          "symbol"
+         ],
+         "measures": [
+          {
+           "column": "open",
+           "declared_type": "number",
+           "func": "first",
+           "name": "first_open",
+           "order_by": [
+            {
+             "column": "timestamp",
+             "direction": "asc"
+            }
+           ]
+          },
+          {
+           "column": "timestamp",
+           "declared_type": "timestamp",
+           "func": "first",
+           "name": "first_timestamp",
+           "order_by": [
+            {
+             "column": "timestamp",
+             "direction": "asc"
+            }
+           ]
+          },
+          {
+           "column": "close",
+           "declared_type": "number",
+           "func": "last",
+           "name": "last_close",
+           "order_by": [
+            {
+             "column": "timestamp",
+             "direction": "asc"
+            }
+           ]
+          },
+          {
+           "column": "timestamp",
+           "declared_type": "timestamp",
+           "func": "last",
+           "name": "last_timestamp",
+           "order_by": [
+            {
+             "column": "timestamp",
+             "direction": "asc"
+            }
+           ]
+          },
+          {
+           "column": "volume",
+           "declared_type": "integer",
+           "func": "sum",
+           "name": "total_volume"
+          },
+          {
+           "declared_type": "integer",
+           "func": "count",
+           "name": "bars"
+          }
+         ],
+         "op": "aggregate"
+        }
+       },
+       {
+        "inputs": [
+         "ends"
+        ],
+        "node_id": "ret",
+        "op": "derive",
+        "params": {
+         "columns": [
+          {
+           "declared_type": "number",
+           "expr": {
+            "kind": "binary",
+            "operands": [
+             {
+              "kind": "literal",
+              "value": 100,
+              "value_type": "integer"
+             },
+             {
+              "kind": "binary",
+              "operands": [
+               {
+                "kind": "binary",
+                "operands": [
+                 {
+                  "kind": "column",
+                  "name": "last_close"
+                 },
+                 {
+                  "kind": "column",
+                  "name": "first_open"
+                 }
+                ],
+                "operator": "divide"
+               },
+               {
+                "kind": "literal",
+                "value": 1,
+                "value_type": "integer"
+               }
+              ],
+              "operator": "subtract"
+             }
+            ],
+            "operator": "multiply"
+           },
+           "name": "return_percent"
+          }
+         ],
+         "op": "derive"
+        }
+       }
+      ],
+      "outputs": [],
+      "private_scope": "private",
+      "schema_version": "dynamic-chain-step/v1",
+      "unresolved": [],
+      "unsupported": []
+     },
+     "compiled": [
+      {
+       "node_id": "ret",
+       "op_id": "s1_feb_ohlc",
+       "sql": "WITH c1 AS (SELECT CAST(t.\"symbol\" AS text) AS \"symbol\", (t.\"timestamp\" AT TIME ZONE 'UTC') AS \"timestamp\", CAST(t.\"open\" AS double precision) AS \"open\", CAST(t.\"close\" AS double precision) AS \"close\", CAST(t.\"volume\" AS bigint) AS \"volume\" FROM \"demo\".\"fact_ohlc_10m\" AS t),\nc2 AS (SELECT * FROM c1 WHERE \"symbol\" COLLATE \"C\" = 'AAPL' AND \"timestamp\" >= TIMESTAMP '2025-02-01 00:00:00' AND \"timestamp\" < TIMESTAMP '2025-03-01 00:00:00'),\nc3 AS (SELECT \"symbol\" AS \"symbol\", CAST((array_agg(\"open\" ORDER BY \"timestamp\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"open\" ASC NULLS LAST, \"close\" ASC NULLS LAST, \"volume\" ASC NULLS LAST))[1] AS double precision) AS \"first_open\", CAST((array_agg(\"timestamp\" ORDER BY \"timestamp\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"open\" ASC NULLS LAST, \"close\" ASC NULLS LAST, \"volume\" ASC NULLS LAST))[1] AS timestamp) AS \"first_timestamp\", CAST((array_agg(\"close\" ORDER BY \"timestamp\" DESC NULLS FIRST, \"symbol\" COLLATE \"C\" DESC NULLS FIRST, \"open\" DESC NULLS FIRST, \"close\" DESC NULLS FIRST, \"volume\" DESC NULLS FIRST))[1] AS double precision) AS \"last_close\", CAST((array_agg(\"timestamp\" ORDER BY \"timestamp\" DESC NULLS FIRST, \"symbol\" COLLATE \"C\" DESC NULLS FIRST, \"open\" DESC NULLS FIRST, \"close\" DESC NULLS FIRST, \"volume\" DESC NULLS FIRST))[1] AS timestamp) AS \"last_timestamp\", CAST(sum(\"volume\") AS bigint) AS \"total_volume\", CAST(count(*) AS bigint) AS \"bars\" FROM c2 GROUP BY \"symbol\"),\nc4 AS (SELECT \"symbol\" AS \"symbol\", \"first_open\" AS \"first_open\", \"first_timestamp\" AS \"first_timestamp\", \"last_close\" AS \"last_close\", \"last_timestamp\" AS \"last_timestamp\", \"total_volume\" AS \"total_volume\", \"bars\" AS \"bars\", CAST((CAST(100 AS bigint) * ((CAST(\"last_close\" AS double precision) / NULLIF(CAST(\"first_open\" AS double precision), 0)) - CAST(1 AS bigint))) AS double precision) AS \"return_percent\" FROM c3)\nSELECT \"symbol\", \"first_open\", \"first_timestamp\", \"last_close\", \"last_timestamp\", \"total_volume\", \"bars\", \"return_percent\" FROM c4 ORDER BY \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"first_open\" ASC NULLS LAST, \"first_timestamp\" ASC NULLS LAST, \"last_close\" ASC NULLS LAST, \"last_timestamp\" ASC NULLS LAST, \"total_volume\" ASC NULLS LAST, \"bars\" ASC NULLS LAST, \"return_percent\" ASC NULLS LAST LIMIT 1001"
+      }
+     ],
+     "kind": "continue",
+     "step_index": 1
+    },
+    {
+     "candidate": {
+      "continuation": "final",
+      "disposition": "generate",
+      "materialize": [],
+      "nodes": [
+       {
+        "inputs": [],
+        "node_id": "market",
+        "op": "scan",
+        "params": {
+         "op": "scan",
+         "table": "chain.s1_feb_ohlc"
+        }
+       },
+       {
+        "inputs": [],
+        "node_id": "income",
+        "op": "scan",
+        "params": {
+         "columns": [
+          "symbol",
+          "date",
+          "period",
+          "reportedCurrency",
+          "revenue",
+          "netIncome"
+         ],
+         "op": "scan",
+         "table": "demo.fact_financials_std_fmp__fmp_income_statement"
+        }
+       },
+       {
+        "inputs": [
+         "income"
+        ],
+        "node_id": "quarterly",
+        "op": "filter",
+        "params": {
+         "op": "filter",
+         "predicates": [
+          {
+           "column": "symbol",
+           "op": "eq",
+           "value": "AAPL"
+          },
+          {
+           "column": "period",
+           "op": "in",
+           "values": [
+            "Q1",
+            "Q2",
+            "Q3",
+            "Q4"
+           ]
+          }
+         ]
+        }
+       },
+       {
+        "inputs": [
+         "quarterly"
+        ],
+        "node_id": "by_date",
+        "op": "sort",
+        "params": {
+         "keys": [
+          {
+           "column": "date",
+           "direction": "desc"
+          }
+         ],
+         "op": "sort"
+        }
+       },
+       {
+        "inputs": [
+         "by_date"
+        ],
+        "node_id": "latest",
+        "op": "limit",
+        "params": {
+         "count": 1,
+         "op": "limit"
+        }
+       },
+       {
+        "inputs": [
+         "market",
+         "latest"
+        ],
+        "node_id": "joined",
+        "op": "join",
+        "params": {
+         "how": "left",
+         "keys": [
+          {
+           "left_column": "symbol",
+           "right_column": "symbol"
+          }
+         ],
+         "missing_flag": "income_missing",
+         "op": "join",
+         "right_aliases": {
+          "date": "income_date",
+          "symbol": "income_symbol"
+         }
+        }
+       },
+       {
+        "inputs": [],
+        "node_id": "news",
+        "op": "scan",
+        "params": {
+         "columns": [
+          "symbol",
+          "publishedDate",
+          "id",
+          "title",
+          "url",
+          "text"
+         ],
+         "op": "scan",
+         "table": "demo.\"fact_news-metadata\""
+        }
+       },
+       {
+        "inputs": [
+         "news"
+        ],
+        "node_id": "aapl_news",
+        "op": "filter",
+        "params": {
+         "op": "filter",
+         "predicates": [
+          {
+           "column": "symbol",
+           "op": "eq",
+           "value": "AAPL"
+          }
+         ]
+        }
+       },
+       {
+        "inputs": [
+         "aapl_news"
+        ],
+        "node_id": "newest",
+        "op": "sort",
+        "params": {
+         "keys": [
+          {
+           "column": "publishedDate",
+           "direction": "desc"
+          },
+          {
+           "column": "id",
+           "direction": "asc"
+          }
+         ],
+         "op": "sort"
+        }
+       },
+       {
+        "inputs": [
+         "newest"
+        ],
+        "node_id": "top3",
+        "op": "limit",
+        "params": {
+         "count": 3,
+         "op": "limit"
+        }
+       },
+       {
+        "inputs": [
+         "joined",
+         "top3"
+        ],
+        "node_id": "note",
+        "op": "synthesize",
+        "params": {
+         "instruction": "Write a labelled historical snapshot from the February market record, the latest quarterly income statement and the three selected articles, keeping each date as given.",
+         "op": "synthesize",
+         "output_fields": [
+          {
+           "name": "snapshot",
+           "type": "text"
+          },
+          {
+           "name": "sources",
+           "type": "json"
+          }
+         ]
+        }
+       }
+      ],
+      "outputs": [
+       {
+        "field": "return_percent",
+        "from": "joined",
+        "name": "return_percent",
+        "nullable": true
+       },
+       {
+        "field": "snapshot",
+        "from": "note",
+        "name": "snapshot",
+        "nullable": false
+       },
+       {
+        "field": "sources",
+        "from": "note",
+        "name": "sources",
+        "nullable": false
+       }
+      ],
+      "private_scope": "private",
+      "schema_version": "dynamic-chain-step/v1",
+      "unresolved": [],
+      "unsupported": []
+     },
+     "compiled": [
+      {
+       "node_id": "joined",
+       "op_id": "s2_r1",
+       "sql": "WITH c1 AS (SELECT CAST(t.\"symbol\" AS text) AS \"symbol\", (t.\"timestamp\" AT TIME ZONE 'UTC') AS \"timestamp\", CAST(t.\"open\" AS double precision) AS \"open\", CAST(t.\"close\" AS double precision) AS \"close\", CAST(t.\"volume\" AS bigint) AS \"volume\" FROM \"demo\".\"fact_ohlc_10m\" AS t),\nc2 AS (SELECT * FROM c1 WHERE \"symbol\" COLLATE \"C\" = 'AAPL' AND \"timestamp\" >= TIMESTAMP '2025-02-01 00:00:00' AND \"timestamp\" < TIMESTAMP '2025-03-01 00:00:00'),\nc3 AS (SELECT \"symbol\" AS \"symbol\", CAST((array_agg(\"open\" ORDER BY \"timestamp\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"open\" ASC NULLS LAST, \"close\" ASC NULLS LAST, \"volume\" ASC NULLS LAST))[1] AS double precision) AS \"first_open\", CAST((array_agg(\"timestamp\" ORDER BY \"timestamp\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"open\" ASC NULLS LAST, \"close\" ASC NULLS LAST, \"volume\" ASC NULLS LAST))[1] AS timestamp) AS \"first_timestamp\", CAST((array_agg(\"close\" ORDER BY \"timestamp\" DESC NULLS FIRST, \"symbol\" COLLATE \"C\" DESC NULLS FIRST, \"open\" DESC NULLS FIRST, \"close\" DESC NULLS FIRST, \"volume\" DESC NULLS FIRST))[1] AS double precision) AS \"last_close\", CAST((array_agg(\"timestamp\" ORDER BY \"timestamp\" DESC NULLS FIRST, \"symbol\" COLLATE \"C\" DESC NULLS FIRST, \"open\" DESC NULLS FIRST, \"close\" DESC NULLS FIRST, \"volume\" DESC NULLS FIRST))[1] AS timestamp) AS \"last_timestamp\", CAST(sum(\"volume\") AS bigint) AS \"total_volume\", CAST(count(*) AS bigint) AS \"bars\" FROM c2 GROUP BY \"symbol\"),\nc4 AS (SELECT \"symbol\" AS \"symbol\", \"first_open\" AS \"first_open\", \"first_timestamp\" AS \"first_timestamp\", \"last_close\" AS \"last_close\", \"last_timestamp\" AS \"last_timestamp\", \"total_volume\" AS \"total_volume\", \"bars\" AS \"bars\", CAST((CAST(100 AS bigint) * ((CAST(\"last_close\" AS double precision) / NULLIF(CAST(\"first_open\" AS double precision), 0)) - CAST(1 AS bigint))) AS double precision) AS \"return_percent\" FROM c3),\nc5 AS (SELECT \"symbol\" AS \"symbol\", \"first_open\" AS \"first_open\", \"first_timestamp\" AS \"first_timestamp\", \"last_close\" AS \"last_close\", \"last_timestamp\" AS \"last_timestamp\", \"total_volume\" AS \"total_volume\", \"bars\" AS \"bars\", \"return_percent\" AS \"return_percent\" FROM c4),\nc6 AS (SELECT CAST(t.\"symbol\" AS text) AS \"symbol\", CAST(t.\"date\" AS text) AS \"date\", CAST(t.\"period\" AS text) AS \"period\", CAST(t.\"reportedCurrency\" AS text) AS \"reportedCurrency\", CAST(t.\"revenue\" AS double precision) AS \"revenue\", CAST(t.\"netIncome\" AS double precision) AS \"netIncome\" FROM \"demo\".\"fact_financials_std_fmp__fmp_income_statement\" AS t),\nc7 AS (SELECT * FROM c6 WHERE \"symbol\" COLLATE \"C\" = 'AAPL' AND \"period\" COLLATE \"C\" IN ('Q1', 'Q2', 'Q3', 'Q4')),\nc8 AS (SELECT * FROM c7),\nc9 AS (SELECT * FROM c8 ORDER BY \"date\" COLLATE \"C\" DESC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"period\" COLLATE \"C\" ASC NULLS LAST, \"reportedCurrency\" COLLATE \"C\" ASC NULLS LAST, \"revenue\" ASC NULLS LAST, \"netIncome\" ASC NULLS LAST LIMIT 1),\nc10 AS (SELECT l.\"symbol\" AS \"symbol\", l.\"first_open\" AS \"first_open\", l.\"first_timestamp\" AS \"first_timestamp\", l.\"last_close\" AS \"last_close\", l.\"last_timestamp\" AS \"last_timestamp\", l.\"total_volume\" AS \"total_volume\", l.\"bars\" AS \"bars\", l.\"return_percent\" AS \"return_percent\", r.\"symbol\" AS \"income_symbol\", r.\"date\" AS \"income_date\", r.\"period\" AS \"period\", r.\"reportedCurrency\" AS \"reportedCurrency\", r.\"revenue\" AS \"revenue\", r.\"netIncome\" AS \"netIncome\", (r.\"chain_matched\" IS NULL) AS \"income_missing\" FROM c5 AS l LEFT JOIN (SELECT *, TRUE AS \"chain_matched\" FROM c9) AS r ON l.\"symbol\" COLLATE \"C\" = r.\"symbol\" COLLATE \"C\")\nSELECT \"symbol\", \"first_open\", \"first_timestamp\", \"last_close\", \"last_timestamp\", \"total_volume\", \"bars\", \"return_percent\", \"income_symbol\", \"income_date\", \"period\", \"reportedCurrency\", \"revenue\", \"netIncome\", \"income_missing\" FROM c10 ORDER BY \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"first_open\" ASC NULLS LAST, \"first_timestamp\" ASC NULLS LAST, \"last_close\" ASC NULLS LAST, \"last_timestamp\" ASC NULLS LAST, \"total_volume\" ASC NULLS LAST, \"bars\" ASC NULLS LAST, \"return_percent\" ASC NULLS LAST, \"income_symbol\" COLLATE \"C\" ASC NULLS LAST, \"income_date\" COLLATE \"C\" ASC NULLS LAST, \"period\" COLLATE \"C\" ASC NULLS LAST, \"reportedCurrency\" COLLATE \"C\" ASC NULLS LAST, \"revenue\" ASC NULLS LAST, \"netIncome\" ASC NULLS LAST, \"income_missing\" ASC NULLS LAST LIMIT 1001"
+      },
+      {
+       "node_id": "top3",
+       "op_id": "s2_r2",
+       "sql": "WITH c1 AS (SELECT CAST(t.\"symbol\" AS text) AS \"symbol\", CAST(t.\"publishedDate\" AS text) AS \"publishedDate\", CAST(t.\"id\" AS text) AS \"id\", CAST(t.\"title\" AS text) AS \"title\", CAST(t.\"url\" AS text) AS \"url\", CAST(t.\"text\" AS text) AS \"text\" FROM \"demo\".\"fact_news-metadata\" AS t),\nc2 AS (SELECT * FROM c1 WHERE \"symbol\" COLLATE \"C\" = 'AAPL'),\nc3 AS (SELECT * FROM c2),\nc4 AS (SELECT * FROM c3 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 3)\nSELECT \"symbol\", \"publishedDate\", \"id\", \"title\", \"url\", \"text\" FROM c4 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 1001"
+      }
+     ],
+     "kind": "final",
+     "step_index": 2
+    }
+   ],
+   "trajectory_id": "scripted"
+  },
+  {
+   "case_id": "dev-v02-f1-news-lite",
+   "steps": [
+    {
+     "candidate": {
+      "continuation": "continue",
+      "disposition": "generate",
+      "materialize": [
+       {
+        "from": "n4",
+        "name": "selected_articles"
+       }
+      ],
+      "nodes": [
+       {
+        "inputs": [],
+        "node_id": "n1",
+        "op": "scan",
+        "params": {
+         "columns": [
+          "symbol",
+          "publishedDate",
+          "id",
+          "title",
+          "url",
+          "text"
+         ],
+         "op": "scan",
+         "table": "demo.\"fact_news-metadata\""
+        }
+       },
+       {
+        "inputs": [
+         "n1"
+        ],
+        "node_id": "n2",
+        "op": "filter",
+        "params": {
+         "op": "filter",
+         "predicates": [
+          {
+           "column": "symbol",
+           "op": "eq",
+           "value": "AAPL"
+          },
+          {
+           "column": "publishedDate",
+           "op": "ge",
+           "value": "2024-11-18 00:00:00"
+          },
+          {
+           "column": "publishedDate",
+           "op": "lt",
+           "value": "2024-11-20 00:00:00"
+          }
+         ]
+        }
+       },
+       {
+        "inputs": [
+         "n2"
+        ],
+        "node_id": "n3",
+        "op": "sort",
+        "params": {
+         "keys": [
+          {
+           "column": "publishedDate",
+           "direction": "desc"
+          },
+          {
+           "column": "id",
+           "direction": "asc"
+          }
+         ],
+         "op": "sort"
+        }
+       },
+       {
+        "inputs": [
+         "n3"
+        ],
+        "node_id": "n4",
+        "op": "limit",
+        "params": {
+         "count": 5,
+         "op": "limit"
+        }
+       }
+      ],
+      "outputs": [],
+      "private_scope": "private",
+      "unresolved": [],
+      "unsupported": []
+     },
+     "compiled": [
+      {
+       "node_id": "n4",
+       "op_id": "s1_selected_articles",
+       "sql": "WITH c1 AS (SELECT CAST(t.\"symbol\" AS text) AS \"symbol\", CAST(t.\"publishedDate\" AS text) AS \"publishedDate\", CAST(t.\"id\" AS text) AS \"id\", CAST(t.\"title\" AS text) AS \"title\", CAST(t.\"url\" AS text) AS \"url\", CAST(t.\"text\" AS text) AS \"text\" FROM \"demo\".\"fact_news-metadata\" AS t),\nc2 AS (SELECT * FROM c1 WHERE \"symbol\" COLLATE \"C\" = 'AAPL' AND \"publishedDate\" COLLATE \"C\" >= '2024-11-18 00:00:00' AND \"publishedDate\" COLLATE \"C\" < '2024-11-20 00:00:00'),\nc3 AS (SELECT * FROM c2),\nc4 AS (SELECT * FROM c3 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 5)\nSELECT \"symbol\", \"publishedDate\", \"id\", \"title\", \"url\", \"text\" FROM c4 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 1001"
+      }
+     ],
+     "kind": "continue",
+     "step_index": 1
+    },
+    {
+     "candidate": {
+      "continuation": "continue",
+      "disposition": "generate",
+      "materialize": [
+       {
+        "from": "n3",
+        "name": "s2"
+       }
+      ],
+      "nodes": [
+       {
+        "inputs": [],
+        "node_id": "n1",
+        "op": "scan",
+        "params": {
+         "op": "scan",
+         "table": "chain.s1_selected_articles"
+        }
+       },
+       {
+        "inputs": [
+         "n1"
+        ],
+        "node_id": "n2",
+        "op": "sort",
+        "params": {
+         "keys": [
+          {
+           "column": "publishedDate",
+           "direction": "desc"
+          },
+          {
+           "column": "id",
+           "direction": "asc"
+          }
+         ],
+         "op": "sort"
+        }
+       },
+       {
+        "inputs": [
+         "n2"
+        ],
+        "node_id": "n3",
+        "op": "limit",
+        "params": {
+         "count": 5,
+         "op": "limit"
+        }
+       }
+      ],
+      "outputs": [],
+      "private_scope": "private",
+      "unresolved": [],
+      "unsupported": []
+     },
+     "compiled": [
+      {
+       "node_id": "n3",
+       "op_id": "s2_s2",
+       "sql": "WITH c1 AS (SELECT CAST(t.\"symbol\" AS text) AS \"symbol\", CAST(t.\"publishedDate\" AS text) AS \"publishedDate\", CAST(t.\"id\" AS text) AS \"id\", CAST(t.\"title\" AS text) AS \"title\", CAST(t.\"url\" AS text) AS \"url\", CAST(t.\"text\" AS text) AS \"text\" FROM \"demo\".\"fact_news-metadata\" AS t),\nc2 AS (SELECT * FROM c1 WHERE \"symbol\" COLLATE \"C\" = 'AAPL' AND \"publishedDate\" COLLATE \"C\" >= '2024-11-18 00:00:00' AND \"publishedDate\" COLLATE \"C\" < '2024-11-20 00:00:00'),\nc3 AS (SELECT * FROM c2),\nc4 AS (SELECT * FROM c3 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 5),\nc5 AS (SELECT \"symbol\" AS \"symbol\", \"publishedDate\" AS \"publishedDate\", \"id\" AS \"id\", \"title\" AS \"title\", \"url\" AS \"url\", \"text\" AS \"text\" FROM c4),\nc6 AS (SELECT * FROM c5),\nc7 AS (SELECT * FROM c6 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 5)\nSELECT \"symbol\", \"publishedDate\", \"id\", \"title\", \"url\", \"text\" FROM c7 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 1001"
+      }
+     ],
+     "kind": "continue",
+     "step_index": 2
+    },
+    {
+     "candidate": {
+      "continuation": "final",
+      "disposition": "generate",
+      "nodes": [
+       {
+        "inputs": [],
+        "node_id": "n0",
+        "op": "scan",
+        "params": {
+         "op": "scan",
+         "table": "chain.s1_selected_articles"
+        }
+       },
+       {
+        "inputs": [
+         "n0"
+        ],
+        "node_id": "n1",
+        "op": "filter",
+        "params": {
+         "op": "filter",
+         "predicates": [
+          {
+           "column": "publishedDate",
+           "op": "ge",
+           "value": "2024-11-18 00:00:00"
+          },
+          {
+           "column": "publishedDate",
+           "op": "lt",
+           "value": "2024-11-20 00:00:00"
+          }
+         ]
+        }
+       },
+       {
+        "inputs": [
+         "n1"
+        ],
+        "node_id": "n2",
+        "op": "sort",
+        "params": {
+         "keys": [
+          {
+           "column": "publishedDate",
+           "direction": "desc"
+          },
+          {
+           "column": "id",
+           "direction": "asc"
+          }
+         ],
+         "op": "sort"
+        }
+       },
+       {
+        "inputs": [
+         "n2"
+        ],
+        "node_id": "n3",
+        "op": "limit",
+        "params": {
+         "count": 5,
+         "op": "limit"
+        }
+       },
+       {
+        "inputs": [
+         "n3"
+        ],
+        "node_id": "n4",
+        "op": "summarize",
+        "params": {
+         "instruction": "Summarize up to five latest stored AAPL articles in [2024-11-18 00:00:00, 2024-11-20 00:00:00), using the source-naive fixed-format publishedDate contract. Sort publication descending then ID ascending before choosing the five. Use only each selected article's text; do not fall back to summary or headline, retrieve external news, or use images. Return a short summary and the selected IDs, titles, publication times and URLs. Preserve null title/URL values.",
+         "op": "summarize",
+         "output_fields": [
+          {
+           "name": "summary",
+           "type": "text"
+          },
+          {
+           "name": "selection",
+           "type": "json"
+          }
+         ]
+        }
+       }
+      ],
+      "outputs": [
+       {
+        "field": "summary",
+        "from": "n4",
+        "name": "summary",
+        "nullable": false
+       },
+       {
+        "field": "selection",
+        "from": "n4",
+        "name": "selection",
+        "nullable": false
+       }
+      ],
+      "private_scope": "private"
+     },
+     "compiled": [
+      {
+       "node_id": "n3",
+       "op_id": "s3_r1",
+       "sql": "WITH c1 AS (SELECT CAST(t.\"symbol\" AS text) AS \"symbol\", CAST(t.\"publishedDate\" AS text) AS \"publishedDate\", CAST(t.\"id\" AS text) AS \"id\", CAST(t.\"title\" AS text) AS \"title\", CAST(t.\"url\" AS text) AS \"url\", CAST(t.\"text\" AS text) AS \"text\" FROM \"demo\".\"fact_news-metadata\" AS t),\nc2 AS (SELECT * FROM c1 WHERE \"symbol\" COLLATE \"C\" = 'AAPL' AND \"publishedDate\" COLLATE \"C\" >= '2024-11-18 00:00:00' AND \"publishedDate\" COLLATE \"C\" < '2024-11-20 00:00:00'),\nc3 AS (SELECT * FROM c2),\nc4 AS (SELECT * FROM c3 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 5),\nc5 AS (SELECT \"symbol\" AS \"symbol\", \"publishedDate\" AS \"publishedDate\", \"id\" AS \"id\", \"title\" AS \"title\", \"url\" AS \"url\", \"text\" AS \"text\" FROM c4),\nc6 AS (SELECT * FROM c5 WHERE \"publishedDate\" COLLATE \"C\" >= '2024-11-18 00:00:00' AND \"publishedDate\" COLLATE \"C\" < '2024-11-20 00:00:00'),\nc7 AS (SELECT * FROM c6),\nc8 AS (SELECT * FROM c7 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 5)\nSELECT \"symbol\", \"publishedDate\", \"id\", \"title\", \"url\", \"text\" FROM c8 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 1001"
+      }
+     ],
+     "kind": "final",
+     "step_index": 3
+    }
+   ],
+   "trajectory_id": "f1-news-lite-s0"
+  },
+  {
+   "case_id": "dev-v02-f1-news-lite",
+   "steps": [
+    {
+     "candidate": {
+      "continuation": "continue",
+      "disposition": "generate",
+      "materialize": [
+       {
+        "from": "n4",
+        "name": "filtered_articles"
+       }
+      ],
+      "nodes": [
+       {
+        "inputs": [],
+        "node_id": "n1",
+        "op": "scan",
+        "params": {
+         "columns": [
+          "symbol",
+          "publishedDate",
+          "id",
+          "title",
+          "url",
+          "text"
+         ],
+         "op": "scan",
+         "table": "demo.\"fact_news-metadata\""
+        }
+       },
+       {
+        "inputs": [
+         "n1"
+        ],
+        "node_id": "n2",
+        "op": "filter",
+        "params": {
+         "op": "filter",
+         "predicates": [
+          {
+           "column": "symbol",
+           "op": "eq",
+           "value": "AAPL"
+          },
+          {
+           "column": "publishedDate",
+           "op": "between",
+           "values": [
+            "2024-11-18 00:00:00",
+            "2024-11-20 00:00:00"
+           ]
+          }
+         ]
+        }
+       },
+       {
+        "inputs": [
+         "n2"
+        ],
+        "node_id": "n3",
+        "op": "sort",
+        "params": {
+         "keys": [
+          {
+           "column": "publishedDate",
+           "direction": "desc"
+          },
+          {
+           "column": "id",
+           "direction": "asc"
+          }
+         ],
+         "op": "sort"
+        }
+       },
+       {
+        "inputs": [
+         "n3"
+        ],
+        "node_id": "n4",
+        "op": "limit",
+        "params": {
+         "count": 5,
+         "op": "limit"
+        }
+       }
+      ],
+      "outputs": [],
+      "private_scope": "private",
+      "unresolved": [],
+      "unsupported": []
+     },
+     "compiled": [
+      {
+       "node_id": "n4",
+       "op_id": "s1_filtered_articles",
+       "sql": "WITH c1 AS (SELECT CAST(t.\"symbol\" AS text) AS \"symbol\", CAST(t.\"publishedDate\" AS text) AS \"publishedDate\", CAST(t.\"id\" AS text) AS \"id\", CAST(t.\"title\" AS text) AS \"title\", CAST(t.\"url\" AS text) AS \"url\", CAST(t.\"text\" AS text) AS \"text\" FROM \"demo\".\"fact_news-metadata\" AS t),\nc2 AS (SELECT * FROM c1 WHERE \"symbol\" COLLATE \"C\" = 'AAPL' AND \"publishedDate\" COLLATE \"C\" BETWEEN '2024-11-18 00:00:00' AND '2024-11-20 00:00:00'),\nc3 AS (SELECT * FROM c2),\nc4 AS (SELECT * FROM c3 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 5)\nSELECT \"symbol\", \"publishedDate\", \"id\", \"title\", \"url\", \"text\" FROM c4 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 1001"
+      }
+     ],
+     "kind": "continue",
+     "step_index": 1
+    },
+    {
+     "candidate": {
+      "continuation": "continue",
+      "disposition": "generate",
+      "materialize": [
+       {
+        "from": "n3",
+        "name": "s2_sorted_articles"
+       }
+      ],
+      "nodes": [
+       {
+        "inputs": [],
+        "node_id": "n1",
+        "op": "scan",
+        "params": {
+         "op": "scan",
+         "table": "chain.s1_filtered_articles"
+        }
+       },
+       {
+        "inputs": [
+         "n1"
+        ],
+        "node_id": "n2",
+        "op": "sort",
+        "params": {
+         "keys": [
+          {
+           "column": "publishedDate",
+           "direction": "desc"
+          },
+          {
+           "column": "id",
+           "direction": "asc"
+          }
+         ],
+         "op": "sort"
+        }
+       },
+       {
+        "inputs": [
+         "n2"
+        ],
+        "node_id": "n3",
+        "op": "limit",
+        "params": {
+         "count": 5,
+         "op": "limit"
+        }
+       }
+      ],
+      "outputs": [],
+      "private_scope": "private",
+      "unresolved": [],
+      "unsupported": []
+     },
+     "compiled": [
+      {
+       "node_id": "n3",
+       "op_id": "s2_s2_sorted_articles",
+       "sql": "WITH c1 AS (SELECT CAST(t.\"symbol\" AS text) AS \"symbol\", CAST(t.\"publishedDate\" AS text) AS \"publishedDate\", CAST(t.\"id\" AS text) AS \"id\", CAST(t.\"title\" AS text) AS \"title\", CAST(t.\"url\" AS text) AS \"url\", CAST(t.\"text\" AS text) AS \"text\" FROM \"demo\".\"fact_news-metadata\" AS t),\nc2 AS (SELECT * FROM c1 WHERE \"symbol\" COLLATE \"C\" = 'AAPL' AND \"publishedDate\" COLLATE \"C\" BETWEEN '2024-11-18 00:00:00' AND '2024-11-20 00:00:00'),\nc3 AS (SELECT * FROM c2),\nc4 AS (SELECT * FROM c3 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 5),\nc5 AS (SELECT \"symbol\" AS \"symbol\", \"publishedDate\" AS \"publishedDate\", \"id\" AS \"id\", \"title\" AS \"title\", \"url\" AS \"url\", \"text\" AS \"text\" FROM c4),\nc6 AS (SELECT * FROM c5),\nc7 AS (SELECT * FROM c6 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 5)\nSELECT \"symbol\", \"publishedDate\", \"id\", \"title\", \"url\", \"text\" FROM c7 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 1001"
+      }
+     ],
+     "kind": "continue",
+     "step_index": 2
+    },
+    {
+     "candidate": {
+      "continuation": "final",
+      "disposition": "generate",
+      "nodes": [
+       {
+        "inputs": [],
+        "node_id": "n1",
+        "op": "scan",
+        "params": {
+         "op": "scan",
+         "table": "chain.s1_filtered_articles"
+        }
+       },
+       {
+        "inputs": [
+         "n1"
+        ],
+        "node_id": "n2",
+        "op": "sort",
+        "params": {
+         "keys": [
+          {
+           "column": "publishedDate",
+           "direction": "desc"
+          },
+          {
+           "column": "id",
+           "direction": "asc"
+          }
+         ],
+         "op": "sort"
+        }
+       },
+       {
+        "inputs": [
+         "n2"
+        ],
+        "node_id": "n3",
+        "op": "limit",
+        "params": {
+         "count": 5,
+         "op": "limit"
+        }
+       },
+       {
+        "inputs": [
+         "n3"
+        ],
+        "node_id": "n4",
+        "op": "summarize",
+        "params": {
+         "instruction": "Summarize up to five latest stored AAPL articles in [2024-11-18 00:00:00, 2024-11-20 00:00:00), using the source-naive fixed-format publishedDate contract. Sort publication descending then ID ascending before choosing the five. Use only each selected article's text; do not fall back to summary or headline, retrieve external news, or use images. Return a short summary and the selected IDs, titles, publication times and URLs. Preserve null title/URL values. Keep outputs private.",
+         "op": "summarize",
+         "output_fields": [
+          {
+           "name": "summary",
+           "type": "text"
+          },
+          {
+           "name": "selection",
+           "type": "json"
+          }
+         ]
+        }
+       }
+      ],
+      "outputs": [
+       {
+        "field": "summary",
+        "from": "n4",
+        "name": "summary",
+        "nullable": false
+       },
+       {
+        "field": "selection",
+        "from": "n4",
+        "name": "selection",
+        "nullable": false
+       }
+      ],
+      "private_scope": "private",
+      "unresolved": [],
+      "unsupported": []
+     },
+     "compiled": [
+      {
+       "node_id": "n3",
+       "op_id": "s3_r1",
+       "sql": "WITH c1 AS (SELECT CAST(t.\"symbol\" AS text) AS \"symbol\", CAST(t.\"publishedDate\" AS text) AS \"publishedDate\", CAST(t.\"id\" AS text) AS \"id\", CAST(t.\"title\" AS text) AS \"title\", CAST(t.\"url\" AS text) AS \"url\", CAST(t.\"text\" AS text) AS \"text\" FROM \"demo\".\"fact_news-metadata\" AS t),\nc2 AS (SELECT * FROM c1 WHERE \"symbol\" COLLATE \"C\" = 'AAPL' AND \"publishedDate\" COLLATE \"C\" BETWEEN '2024-11-18 00:00:00' AND '2024-11-20 00:00:00'),\nc3 AS (SELECT * FROM c2),\nc4 AS (SELECT * FROM c3 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 5),\nc5 AS (SELECT \"symbol\" AS \"symbol\", \"publishedDate\" AS \"publishedDate\", \"id\" AS \"id\", \"title\" AS \"title\", \"url\" AS \"url\", \"text\" AS \"text\" FROM c4),\nc6 AS (SELECT * FROM c5),\nc7 AS (SELECT * FROM c6 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 5)\nSELECT \"symbol\", \"publishedDate\", \"id\", \"title\", \"url\", \"text\" FROM c7 ORDER BY \"publishedDate\" COLLATE \"C\" DESC NULLS LAST, \"id\" COLLATE \"C\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"title\" COLLATE \"C\" ASC NULLS LAST, \"url\" COLLATE \"C\" ASC NULLS LAST, \"text\" COLLATE \"C\" ASC NULLS LAST LIMIT 1001"
+      }
+     ],
+     "kind": "final",
+     "step_index": 3
+    }
+   ],
+   "trajectory_id": "f1-news-lite-s1"
+  },
+  {
+   "case_id": "dev-v02-f2-pair-aapl-nvda",
+   "steps": [
+    {
+     "candidate": {
+      "continuation": "continue",
+      "disposition": "generate",
+      "materialize": [
+       {
+        "from": "n6",
+        "name": "n6"
+       }
+      ],
+      "nodes": [
+       {
+        "inputs": [],
+        "node_id": "n1",
+        "op": "scan",
+        "params": {
+         "columns": [
+          "symbol",
+          "timestamp",
+          "open",
+          "close",
+          "volume"
+         ],
+         "op": "scan",
+         "table": "demo.fact_ohlc_10m"
+        }
+       },
+       {
+        "inputs": [
+         "n1"
+        ],
+        "node_id": "n2",
+        "op": "filter",
+        "params": {
+         "op": "filter",
+         "predicates": [
+          {
+           "column": "timestamp",
+           "op": "ge",
+           "value": "2025-03-01T00:00:00Z"
+          },
+          {
+           "column": "timestamp",
+           "op": "lt",
+           "value": "2025-04-01T00:00:00Z"
+          }
+         ]
+        }
+       },
+       {
+        "inputs": [
+         "n2"
+        ],
+        "node_id": "n3",
+        "op": "filter",
+        "params": {
+         "op": "filter",
+         "predicates": [
+          {
+           "column": "symbol",
+           "op": "in",
+           "values": [
+            "AAPL",
+            "NVDA"
+           ]
+          }
+         ]
+        }
+       },
+       {
+        "inputs": [
+         "n3"
+        ],
+        "node_id": "n4",
+        "op": "aggregate",
+        "params": {
+         "group_by": [
+          "symbol"
+         ],
+         "measures": [
+          {
+           "column": "open",
+           "declared_type": "number",
+           "func": "first",
+           "name": "first_open",
+           "order_by": [
+            {
+             "column": "timestamp",
+             "direction": "asc"
+            }
+           ]
+          },
+          {
+           "column": "timestamp",
+           "declared_type": "timestamp",
+           "func": "first",
+           "name": "first_open_ts",
+           "order_by": [
+            {
+             "column": "timestamp",
+             "direction": "asc"
+            }
+           ]
+          },
+          {
+           "column": "close",
+           "declared_type": "number",
+           "func": "last",
+           "name": "last_close",
+           "order_by": [
+            {
+             "column": "timestamp",
+             "direction": "desc"
+            }
+           ]
+          },
+          {
+           "column": "timestamp",
+           "declared_type": "timestamp",
+           "func": "last",
+           "name": "last_close_ts",
+           "order_by": [
+            {
+             "column": "timestamp",
+             "direction": "desc"
+            }
+           ]
+          },
+          {
+           "column": "volume",
+           "declared_type": "integer",
+           "func": "sum",
+           "name": "sum_volume"
+          }
+         ],
+         "op": "aggregate"
+        }
+       },
+       {
+        "inputs": [
+         "n4"
+        ],
+        "node_id": "n5",
+        "op": "derive",
+        "params": {
+         "columns": [
+          {
+           "declared_type": "number",
+           "expr": {
+            "kind": "binary",
+            "operands": [
+             {
+              "kind": "binary",
+              "operands": [
+               {
+                "kind": "literal",
+                "value": 1,
+                "value_type": "number"
+               },
+               {
+                "kind": "binary",
+                "operands": [
+                 {
+                  "kind": "column",
+                  "name": "last_close"
+                 },
+                 {
+                  "kind": "column",
+                  "name": "first_open"
+                 }
+                ],
+                "operator": "divide"
+               }
+              ],
+              "operator": "subtract"
+             },
+             {
+              "kind": "literal",
+              "value": 100,
+              "value_type": "number"
+             }
+            ],
+            "operator": "multiply"
+           },
+           "name": "return_percent"
+          }
+         ],
+         "op": "derive"
+        }
+       },
+       {
+        "inputs": [
+         "n5"
+        ],
+        "node_id": "n6",
+        "op": "derive",
+        "params": {
+         "columns": [
+          {
+           "declared_type": "number",
+           "expr": {
+            "kind": "binary",
+            "operands": [
+             {
+              "kind": "column",
+              "name": "return_percent"
+             },
+             {
+              "kind": "literal",
+              "value": 100,
+              "value_type": "number"
+             }
+            ],
+            "operator": "subtract"
+           },
+           "name": "nvda_minus_aapl_pp"
+          }
+         ],
+         "op": "derive"
+        }
+       }
+      ],
+      "outputs": [],
+      "private_scope": "local",
+      "unresolved": [],
+      "unsupported": []
+     },
+     "compiled": [
+      {
+       "node_id": "n6",
+       "op_id": "s1_n6",
+       "sql": "WITH c1 AS (SELECT CAST(t.\"symbol\" AS text) AS \"symbol\", (t.\"timestamp\" AT TIME ZONE 'UTC') AS \"timestamp\", CAST(t.\"open\" AS double precision) AS \"open\", CAST(t.\"close\" AS double precision) AS \"close\", CAST(t.\"volume\" AS bigint) AS \"volume\" FROM \"demo\".\"fact_ohlc_10m\" AS t),\nc2 AS (SELECT * FROM c1 WHERE \"timestamp\" >= TIMESTAMP '2025-03-01 00:00:00' AND \"timestamp\" < TIMESTAMP '2025-04-01 00:00:00'),\nc3 AS (SELECT * FROM c2 WHERE \"symbol\" COLLATE \"C\" IN ('AAPL', 'NVDA')),\nc4 AS (SELECT \"symbol\" AS \"symbol\", CAST((array_agg(\"open\" ORDER BY \"timestamp\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"open\" ASC NULLS LAST, \"close\" ASC NULLS LAST, \"volume\" ASC NULLS LAST))[1] AS double precision) AS \"first_open\", CAST((array_agg(\"timestamp\" ORDER BY \"timestamp\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"open\" ASC NULLS LAST, \"close\" ASC NULLS LAST, \"volume\" ASC NULLS LAST))[1] AS timestamp) AS \"first_open_ts\", CAST((array_agg(\"close\" ORDER BY \"timestamp\" ASC NULLS FIRST, \"symbol\" COLLATE \"C\" DESC NULLS FIRST, \"open\" DESC NULLS FIRST, \"close\" DESC NULLS FIRST, \"volume\" DESC NULLS FIRST))[1] AS double precision) AS \"last_close\", CAST((array_agg(\"timestamp\" ORDER BY \"timestamp\" ASC NULLS FIRST, \"symbol\" COLLATE \"C\" DESC NULLS FIRST, \"open\" DESC NULLS FIRST, \"close\" DESC NULLS FIRST, \"volume\" DESC NULLS FIRST))[1] AS timestamp) AS \"last_close_ts\", CAST(sum(\"volume\") AS bigint) AS \"sum_volume\" FROM c3 GROUP BY \"symbol\"),\nc5 AS (SELECT \"symbol\" AS \"symbol\", \"first_open\" AS \"first_open\", \"first_open_ts\" AS \"first_open_ts\", \"last_close\" AS \"last_close\", \"last_close_ts\" AS \"last_close_ts\", \"sum_volume\" AS \"sum_volume\", CAST(((CAST(1 AS double precision) - (CAST(\"last_close\" AS double precision) / NULLIF(CAST(\"first_open\" AS double precision), 0))) * CAST(100 AS double precision)) AS double precision) AS \"return_percent\" FROM c4),\nc6 AS (SELECT \"symbol\" AS \"symbol\", \"first_open\" AS \"first_open\", \"first_open_ts\" AS \"first_open_ts\", \"last_close\" AS \"last_close\", \"last_close_ts\" AS \"last_close_ts\", \"sum_volume\" AS \"sum_volume\", \"return_percent\" AS \"return_percent\", CAST((\"return_percent\" - CAST(100 AS double precision)) AS double precision) AS \"nvda_minus_aapl_pp\" FROM c5)\nSELECT \"symbol\", \"first_open\", \"first_open_ts\", \"last_close\", \"last_close_ts\", \"sum_volume\", \"return_percent\", \"nvda_minus_aapl_pp\" FROM c6 ORDER BY \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"first_open\" ASC NULLS LAST, \"first_open_ts\" ASC NULLS LAST, \"last_close\" ASC NULLS LAST, \"last_close_ts\" ASC NULLS LAST, \"sum_volume\" ASC NULLS LAST, \"return_percent\" ASC NULLS LAST, \"nvda_minus_aapl_pp\" ASC NULLS LAST LIMIT 1001"
+      }
+     ],
+     "kind": "continue",
+     "step_index": 1
+    },
+    {
+     "candidate": {
+      "continuation": "continue",
+      "disposition": "generate",
+      "materialize": [
+       {
+        "from": "n4",
+        "name": "s2_n4"
+       }
+      ],
+      "nodes": [
+       {
+        "inputs": [],
+        "node_id": "n1",
+        "op": "scan",
+        "params": {
+         "op": "scan",
+         "table": "chain.s1_n6"
+        }
+       },
+       {
+        "inputs": [
+         "n1"
+        ],
+        "node_id": "n2",
+        "op": "project",
+        "params": {
+         "columns": [
+          "symbol",
+          "first_open",
+          "first_open_ts",
+          "last_close",
+          "last_close_ts",
+          "sum_volume"
+         ],
+         "op": "project",
+         "rename": {}
+        }
+       },
+       {
+        "inputs": [
+         "n2"
+        ],
+        "node_id": "n3",
+        "op": "derive",
+        "params": {
+         "columns": [
+          {
+           "declared_type": "number",
+           "expr": {
+            "kind": "binary",
+            "operands": [
+             {
+              "kind": "binary",
+              "operands": [
+               {
+                "kind": "column",
+                "name": "last_close"
+               },
+               {
+                "kind": "column",
+                "name": "first_open"
+               }
+              ],
+              "operator": "divide"
+             },
+             {
+              "kind": "literal",
+              "value": 1,
+              "value_type": "integer"
+             }
+            ],
+            "operator": "subtract"
+           },
+           "name": "return_percent"
+          }
+         ],
+         "op": "derive"
+        }
+       },
+       {
+        "inputs": [
+         "n3"
+        ],
+        "node_id": "n4",
+        "op": "derive",
+        "params": {
+         "columns": [
+          {
+           "declared_type": "number",
+           "expr": {
+            "kind": "binary",
+            "operands": [
+             {
+              "kind": "column",
+              "name": "return_percent"
+             },
+             {
+              "kind": "column",
+              "name": "return_percent"
+             }
+            ],
+            "operator": "subtract"
+           },
+           "name": "nvda_minus_aapl_pp"
+          }
+         ],
+         "op": "derive"
+        }
+       }
+      ],
+      "outputs": [],
+      "private_scope": "local",
+      "unresolved": [],
+      "unsupported": []
+     },
+     "compiled": [
+      {
+       "node_id": "n4",
+       "op_id": "s2_s2_n4",
+       "sql": "WITH c1 AS (SELECT CAST(t.\"symbol\" AS text) AS \"symbol\", (t.\"timestamp\" AT TIME ZONE 'UTC') AS \"timestamp\", CAST(t.\"open\" AS double precision) AS \"open\", CAST(t.\"close\" AS double precision) AS \"close\", CAST(t.\"volume\" AS bigint) AS \"volume\" FROM \"demo\".\"fact_ohlc_10m\" AS t),\nc2 AS (SELECT * FROM c1 WHERE \"timestamp\" >= TIMESTAMP '2025-03-01 00:00:00' AND \"timestamp\" < TIMESTAMP '2025-04-01 00:00:00'),\nc3 AS (SELECT * FROM c2 WHERE \"symbol\" COLLATE \"C\" IN ('AAPL', 'NVDA')),\nc4 AS (SELECT \"symbol\" AS \"symbol\", CAST((array_agg(\"open\" ORDER BY \"timestamp\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"open\" ASC NULLS LAST, \"close\" ASC NULLS LAST, \"volume\" ASC NULLS LAST))[1] AS double precision) AS \"first_open\", CAST((array_agg(\"timestamp\" ORDER BY \"timestamp\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"open\" ASC NULLS LAST, \"close\" ASC NULLS LAST, \"volume\" ASC NULLS LAST))[1] AS timestamp) AS \"first_open_ts\", CAST((array_agg(\"close\" ORDER BY \"timestamp\" ASC NULLS FIRST, \"symbol\" COLLATE \"C\" DESC NULLS FIRST, \"open\" DESC NULLS FIRST, \"close\" DESC NULLS FIRST, \"volume\" DESC NULLS FIRST))[1] AS double precision) AS \"last_close\", CAST((array_agg(\"timestamp\" ORDER BY \"timestamp\" ASC NULLS FIRST, \"symbol\" COLLATE \"C\" DESC NULLS FIRST, \"open\" DESC NULLS FIRST, \"close\" DESC NULLS FIRST, \"volume\" DESC NULLS FIRST))[1] AS timestamp) AS \"last_close_ts\", CAST(sum(\"volume\") AS bigint) AS \"sum_volume\" FROM c3 GROUP BY \"symbol\"),\nc5 AS (SELECT \"symbol\" AS \"symbol\", \"first_open\" AS \"first_open\", \"first_open_ts\" AS \"first_open_ts\", \"last_close\" AS \"last_close\", \"last_close_ts\" AS \"last_close_ts\", \"sum_volume\" AS \"sum_volume\", CAST(((CAST(1 AS double precision) - (CAST(\"last_close\" AS double precision) / NULLIF(CAST(\"first_open\" AS double precision), 0))) * CAST(100 AS double precision)) AS double precision) AS \"return_percent\" FROM c4),\nc6 AS (SELECT \"symbol\" AS \"symbol\", \"first_open\" AS \"first_open\", \"first_open_ts\" AS \"first_open_ts\", \"last_close\" AS \"last_close\", \"last_close_ts\" AS \"last_close_ts\", \"sum_volume\" AS \"sum_volume\", \"return_percent\" AS \"return_percent\", CAST((\"return_percent\" - CAST(100 AS double precision)) AS double precision) AS \"nvda_minus_aapl_pp\" FROM c5),\nc7 AS (SELECT \"symbol\" AS \"symbol\", \"first_open\" AS \"first_open\", \"first_open_ts\" AS \"first_open_ts\", \"last_close\" AS \"last_close\", \"last_close_ts\" AS \"last_close_ts\", \"sum_volume\" AS \"sum_volume\", \"return_percent\" AS \"return_percent\", \"nvda_minus_aapl_pp\" AS \"nvda_minus_aapl_pp\" FROM c6),\nc8 AS (SELECT \"symbol\" AS \"symbol\", \"first_open\" AS \"first_open\", \"first_open_ts\" AS \"first_open_ts\", \"last_close\" AS \"last_close\", \"last_close_ts\" AS \"last_close_ts\", \"sum_volume\" AS \"sum_volume\" FROM c7),\nc9 AS (SELECT \"symbol\" AS \"symbol\", \"first_open\" AS \"first_open\", \"first_open_ts\" AS \"first_open_ts\", \"last_close\" AS \"last_close\", \"last_close_ts\" AS \"last_close_ts\", \"sum_volume\" AS \"sum_volume\", CAST(((CAST(\"last_close\" AS double precision) / NULLIF(CAST(\"first_open\" AS double precision), 0)) - CAST(1 AS bigint)) AS double precision) AS \"return_percent\" FROM c8),\nc10 AS (SELECT \"symbol\" AS \"symbol\", \"first_open\" AS \"first_open\", \"first_open_ts\" AS \"first_open_ts\", \"last_close\" AS \"last_close\", \"last_close_ts\" AS \"last_close_ts\", \"sum_volume\" AS \"sum_volume\", \"return_percent\" AS \"return_percent\", CAST((\"return_percent\" - \"return_percent\") AS double precision) AS \"nvda_minus_aapl_pp\" FROM c9)\nSELECT \"symbol\", \"first_open\", \"first_open_ts\", \"last_close\", \"last_close_ts\", \"sum_volume\", \"return_percent\", \"nvda_minus_aapl_pp\" FROM c10 ORDER BY \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"first_open\" ASC NULLS LAST, \"first_open_ts\" ASC NULLS LAST, \"last_close\" ASC NULLS LAST, \"last_close_ts\" ASC NULLS LAST, \"sum_volume\" ASC NULLS LAST, \"return_percent\" ASC NULLS LAST, \"nvda_minus_aapl_pp\" ASC NULLS LAST LIMIT 1001"
+      }
+     ],
+     "kind": "continue",
+     "step_index": 2
+    },
+    {
+     "candidate": {
+      "continuation": "final",
+      "disposition": "generate",
+      "nodes": [
+       {
+        "inputs": [
+         "n2"
+        ],
+        "node_id": "n3",
+        "op": "derive",
+        "params": {
+         "columns": [
+          {
+           "declared_type": "number",
+           "expr": {
+            "kind": "binary",
+            "operands": [
+             {
+              "kind": "column",
+              "name": "return_percent"
+             },
+             {
+              "kind": "column",
+              "name": "return_percent"
+             }
+            ],
+            "operator": "subtract"
+           },
+           "name": "nvda_minus_aapl_pp"
+          }
+         ],
+         "op": "derive"
+        }
+       }
+      ],
+      "outputs": [
+       {
+        "field": "nvda_minus_aapl_pp",
+        "from": "n3",
+        "name": "result",
+        "nullable": false
+       }
+      ],
+      "private_scope": "local",
+      "unresolved": [],
+      "unsupported": []
+     },
+     "compiled": [],
+     "kind": "final",
+     "step_index": 3
+    }
+   ],
+   "trajectory_id": "f2-pair-aapl-nvda-s0"
+  },
+  {
+   "case_id": "dev-v02-f2-pair-aapl-nvda",
+   "steps": [
+    {
+     "candidate": {
+      "continuation": "continue",
+      "disposition": "generate",
+      "materialize": [
+       {
+        "from": "n4",
+        "name": "n4"
+       }
+      ],
+      "nodes": [
+       {
+        "inputs": [],
+        "node_id": "n1",
+        "op": "scan",
+        "params": {
+         "columns": [
+          "symbol",
+          "timestamp",
+          "open",
+          "close",
+          "volume"
+         ],
+         "op": "scan",
+         "table": "demo.fact_ohlc_10m"
+        }
+       },
+       {
+        "inputs": [
+         "n1"
+        ],
+        "node_id": "n2",
+        "op": "filter",
+        "params": {
+         "op": "filter",
+         "predicates": [
+          {
+           "column": "timestamp",
+           "op": "ge",
+           "value": "2025-03-01T00:00:00Z"
+          },
+          {
+           "column": "timestamp",
+           "op": "lt",
+           "value": "2025-04-01T00:00:00Z"
+          }
+         ]
+        }
+       },
+       {
+        "inputs": [
+         "n2"
+        ],
+        "node_id": "n3",
+        "op": "filter",
+        "params": {
+         "op": "filter",
+         "predicates": [
+          {
+           "column": "symbol",
+           "op": "in",
+           "values": [
+            "AAPL",
+            "NVDA"
+           ]
+          }
+         ]
+        }
+       },
+       {
+        "inputs": [
+         "n3"
+        ],
+        "node_id": "n4",
+        "op": "aggregate",
+        "params": {
+         "group_by": [
+          "symbol"
+         ],
+         "measures": [
+          {
+           "column": "open",
+           "declared_type": "number",
+           "func": "first",
+           "name": "first_open",
+           "order_by": [
+            {
+             "column": "timestamp",
+             "direction": "asc"
+            }
+           ]
+          },
+          {
+           "column": "timestamp",
+           "declared_type": "timestamp",
+           "func": "first",
+           "name": "first_open_ts",
+           "order_by": [
+            {
+             "column": "timestamp",
+             "direction": "asc"
+            }
+           ]
+          },
+          {
+           "column": "close",
+           "declared_type": "number",
+           "func": "last",
+           "name": "last_close",
+           "order_by": [
+            {
+             "column": "timestamp",
+             "direction": "desc"
+            }
+           ]
+          },
+          {
+           "column": "timestamp",
+           "declared_type": "timestamp",
+           "func": "last",
+           "name": "last_close_ts",
+           "order_by": [
+            {
+             "column": "timestamp",
+             "direction": "desc"
+            }
+           ]
+          },
+          {
+           "column": "volume",
+           "declared_type": "integer",
+           "func": "sum",
+           "name": "sum_volume"
+          }
+         ],
+         "op": "aggregate"
+        }
+       }
+      ],
+      "outputs": [],
+      "private_scope": "local",
+      "unresolved": [],
+      "unsupported": []
+     },
+     "compiled": [
+      {
+       "node_id": "n4",
+       "op_id": "s1_n4",
+       "sql": "WITH c1 AS (SELECT CAST(t.\"symbol\" AS text) AS \"symbol\", (t.\"timestamp\" AT TIME ZONE 'UTC') AS \"timestamp\", CAST(t.\"open\" AS double precision) AS \"open\", CAST(t.\"close\" AS double precision) AS \"close\", CAST(t.\"volume\" AS bigint) AS \"volume\" FROM \"demo\".\"fact_ohlc_10m\" AS t),\nc2 AS (SELECT * FROM c1 WHERE \"timestamp\" >= TIMESTAMP '2025-03-01 00:00:00' AND \"timestamp\" < TIMESTAMP '2025-04-01 00:00:00'),\nc3 AS (SELECT * FROM c2 WHERE \"symbol\" COLLATE \"C\" IN ('AAPL', 'NVDA')),\nc4 AS (SELECT \"symbol\" AS \"symbol\", CAST((array_agg(\"open\" ORDER BY \"timestamp\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"open\" ASC NULLS LAST, \"close\" ASC NULLS LAST, \"volume\" ASC NULLS LAST))[1] AS double precision) AS \"first_open\", CAST((array_agg(\"timestamp\" ORDER BY \"timestamp\" ASC NULLS LAST, \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"open\" ASC NULLS LAST, \"close\" ASC NULLS LAST, \"volume\" ASC NULLS LAST))[1] AS timestamp) AS \"first_open_ts\", CAST((array_agg(\"close\" ORDER BY \"timestamp\" ASC NULLS FIRST, \"symbol\" COLLATE \"C\" DESC NULLS FIRST, \"open\" DESC NULLS FIRST, \"close\" DESC NULLS FIRST, \"volume\" DESC NULLS FIRST))[1] AS double precision) AS \"last_close\", CAST((array_agg(\"timestamp\" ORDER BY \"timestamp\" ASC NULLS FIRST, \"symbol\" COLLATE \"C\" DESC NULLS FIRST, \"open\" DESC NULLS FIRST, \"close\" DESC NULLS FIRST, \"volume\" DESC NULLS FIRST))[1] AS timestamp) AS \"last_close_ts\", CAST(sum(\"volume\") AS bigint) AS \"sum_volume\" FROM c3 GROUP BY \"symbol\")\nSELECT \"symbol\", \"first_open\", \"first_open_ts\", \"last_close\", \"last_close_ts\", \"sum_volume\" FROM c4 ORDER BY \"symbol\" COLLATE \"C\" ASC NULLS LAST, \"first_open\" ASC NULLS LAST, \"first_open_ts\" ASC NULLS LAST, \"last_close\" ASC NULLS LAST, \"last_close_ts\" ASC NULLS LAST, \"sum_volume\" ASC NULLS LAST LIMIT 1001"
+      }
+     ],
+     "kind": "continue",
+     "step_index": 1
+    },
+    {
+     "candidate": {
+      "continuation": "continue",
+      "disposition": "generate",
+      "materialize": [
+       {
+        "from": "n4",
+        "name": "s2_n4"
+       }
+      ],
+      "nodes": [
+       {
+        "inputs": [],
+        "node_id": "n1",
+        "op": "scan",
+        "params": {
+         "op": "scan",
+         "table": "chain.s1_n4"
+        }
+       },
+       {
+        "inputs": [
+         "n1"
+        ],
+        "node_id": "n2",
+        "op": "filter",
+        "params": {
+         "op": "filter",
+         "predicates": [
+          {
+           "column": "symbol",
+           "op": "in",
+           "values": [
+            "AAPL",
+            "NVDA"
+           ]
+          },
+          {
+           "column": "first_open_ts",
+           "op": "ge",
+           "value": "2025-03-01T00:00:00Z"
+          },
+          {
+           "column": "first_open_ts",
+           "op": "lt",
+           "value": "2025-04-01T00:00:00Z"
+          }
+         ]
+        }
+       },
+       {
+        "inputs": [
+         "n2"
+        ],
+        "node_id": "n3",
+        "op": "derive",
+        "params": {
+         "columns": [
+          {
+           "declared_type": "number",
+           "expr": {
+            "kind": "binary",
+            "operands": [
+             {
+              "kind": "column",
+              "name": "last_close"
+             },
+             {
+              "kind": "column",
+              "name": "first_open"
+             }
+            ],
+            "operator": "divide"
+           },
+           "name": "return_percent"
+          },
+          {
+           "declared_type": "number",
+           "expr": {
+            "kind": "binary",
+            "operands": [
+             {
+              "kind": "column",
+              "name": "return_percent"
+             },
+             {
+              "kind": "literal",
+              "value": 100,
+              "value_type": "integer"
+             }
+            ],
+            "operator": "multiply"
+           },
+           "name": "return_percent_100"
+          }
+         ],
+         "op": "derive"
+        }
+       },
+       {
+        "inputs": [
+         "n3"
+        ],
+        "node_id": "n4",
+        "op": "derive",
+        "params": {
+         "columns": [
+          {
+           "declared_type": "number",
+           "expr": {
+            "kind": "binary",
+            "operands": [
+             {
+              "kind": "coalesce",
+              "operands": [
+               {
+                "kind": "column",
+                "name": "return_percent_100"
+               },
+               {
+                "kind": "literal",
+                "value": 0,
+                "value_type": "number"
+               }
+              ]
+             },
+             {
+              "kind": "coalesce",
+              "operands": [
+               {
+                "kind": "column",
+                "name": "return_percent_100"
+               },
+               {
+                "kind": "literal",
+                "value": 0,
+                "value_type": "number"
+               }
+              ]
+             }
+            ],
+            "operator": "subtract"
+           },
+           "name": "nvda_minus_aapl_pp"
+          }
+         ],
+         "op": "derive"
+        }
+       }
+      ],
+      "outputs": [],
+      "private_scope": "local",
+      "unresolved": [],
+      "unsupported": []
+     },
+     "compiled": [],
+     "kind": "continue",
+     "step_index": 2
+    }
+   ],
+   "trajectory_id": "f2-pair-aapl-nvda-s1"
+  }
+ ]
+}

@@ -119,13 +119,32 @@ of the spec, and 4 when --reference holds, for every relation the trajectory
 emitted, the Air's rows (<op id>.jsonl) and the statement they came from
 (<op id>.sql), which must equal the statement the adapter compiled.
 
+Release chain8 (its DESIGN.md, A.3). Nothing below changes the output on
+records without a text node:
+- --vllm-log PATH reads that request log (an absolute path; a relative one
+  exits 2) instead of <root>/vllm/vllm.log; --vllm-pairing not-decidable
+  pairs nothing and records that the pass's window could not be cut.
+- A "Received request" line is a planner line (complete fields max_tokens=8192
+  and json_object=True), a text line (max_tokens=1024, no json_object=True) or
+  unclassified. Only planner lines are paired. The other two counts are kept
+  in vllm_pairing when --vllm-log is given, when one of them is not zero or
+  when a trajectory has a text node, and printed on one line when one is not
+  zero.
+- A final step may carry step.text_node: its prompt view (s<k>_v1, a second
+  leaf in mode view, an export in mode engine) and its text op (s<k>_t1, a
+  leaf {"output": text} in mode engine) are kept apart from the relations, so
+  rows, over_cap and emitted_ops hold the step's roots only, as before. The
+  leaf check expects those extra leaves; the trajectory gets a key text_node.
+
 Usage: chain-summary.py <chain evidence dir> [--check-scripted [TRAJECTORY]]
                         [--reference <dir with <op_id>.jsonl>] [--json <out>]
+                        [--vllm-log <absolute path>] [--vllm-pairing not-decidable]
 Standard library only (Python 3.8+).
 """
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -167,6 +186,10 @@ FATE_TEXT = {
     "refused_other_first_code": "refused again, other first code",
     "other": "other",
 }
+# chain8: the planner asks with 8192 tokens and JSON output, the text node
+# with 1024 tokens and free text.
+PLANNER_MAX_TOKENS = 8192
+TEXT_MAX_TOKENS = 1024
 
 
 def load(path):
@@ -212,24 +235,37 @@ def frame_rows(table):
 
 
 def user_op_id(key):
-    """Lumilake stores a leaf under retrieval_round_<n>_<op id>_<digits>."""
-    match = re.match(r"^retrieval_round_\d+_(.+)_\d+$", key)
+    """Lumilake stores a leaf under retrieval_round_<n>_<op id>_<digits>, and a
+    text op's output (chain8) under llm_round_<n>_<op id>_<digits>."""
+    match = re.match(r"^retrieval_round_\d+_(.+)_\d+$", key) \
+        or re.match(r"^llm_round_\d+_(.+)_\d+$", key)
     return match.group(1) if match else key
 
 
-def round_tables(parent_result):
-    """[{op_id: rows}] per executed round, from the parent's round.results."""
+def round_parts(parent_result, view_ids=()):
+    """(plans, tables, texts, views) from the parent's round.results.
+
+    tables: [{op_id: rows}] per executed round, the relations only. texts:
+    [{op_id: [text] or None}] per round, the llm_round_ keys (chain8; None
+    when a value is not a string). views: [{op_id: rows}] per round, the
+    retrieval keys whose op id is a step's prompt view (chain8).
+    """
     outputs = data_of(parent_result).get("result", {})
     outputs = outputs.get("outputs", {}) if isinstance(outputs, dict) else {}
     rounds = outputs.get("round", {}) if isinstance(outputs, dict) else {}
     results = rounds.get("results") if isinstance(rounds, dict) else None
     plans = rounds.get("plan") if isinstance(rounds, dict) else None
-    tables = []
+    tables, texts, views = [], [], []
     for entry in results or []:
-        per_op = {}
+        per_op, per_text, per_view = {}, {}, {}
         if isinstance(entry, dict):
             for key, values in entry.items():
                 op_id = user_op_id(key)
+                if key.startswith("llm_round_"):
+                    per_text[op_id] = (
+                        list(values) if isinstance(values, list)
+                        and all(isinstance(value, str) for value in values) else None)
+                    continue
                 rows = None
                 if isinstance(values, list) and values:
                     rows = []
@@ -239,35 +275,89 @@ def round_tables(parent_result):
                             rows = None
                             break
                         rows.extend(part)
-                per_op[op_id] = rows
+                (per_view if op_id in view_ids else per_op)[op_id] = rows
         tables.append(per_op)
-    return plans if isinstance(plans, list) else None, tables
+        texts.append(per_text)
+        views.append(per_view)
+    return plans if isinstance(plans, list) else None, tables, texts, views
 
 
-def child_tables(child_result):
-    """{op_id: rows} of one child job's own result (its archived leaf items)."""
+def round_tables(parent_result):
+    """[{op_id: rows}] per executed round, from the parent's round.results."""
+    plans, tables, _texts, _views = round_parts(parent_result)
+    return plans, tables
+
+
+def leaf_item(value):
+    """One archived leaf value as an object; None when it cannot be read."""
+    try:
+        item = json.loads(value) if isinstance(value, str) else value
+    except ValueError:
+        return None
+    return item if isinstance(item, dict) else None
+
+
+def child_parts(child_result, view_ids=()):
+    """The outputs of one child job's own result, sorted by what they hold.
+
+    tables  {op_id: rows} of the relations (leaf_retrieval_ keys), as before;
+    views   {op_id: rows} of the leaf_retrieval_ keys whose op id is a prompt
+            view (chain8, mode view);
+    exports {op_id: rows} of the export_retrieval_ keys (chain8, mode engine);
+    texts   {op_id: [text] or None} of the leaf_llm_ keys, each item
+            {"output": text} (chain8, mode engine);
+    dfs     {op_id: [table.df string]} of the views and the exports.
+    Rows are None when an item cannot be read.
+    """
     outputs = data_of(child_result).get("result", {})
     outputs = outputs.get("outputs", {}) if isinstance(outputs, dict) else {}
-    per_op = {}
+    parts = {"tables": {}, "views": {}, "exports": {}, "texts": {}, "dfs": {}}
     for graph_outputs in outputs.values() if isinstance(outputs, dict) else []:
         if not isinstance(graph_outputs, dict):
             continue
         for name, values in graph_outputs.items():
-            if not name.startswith("leaf_"):
+            if name.startswith("leaf_llm_"):
+                texts = []
+                for value in values if isinstance(values, list) and values else [None]:
+                    item = leaf_item(value)
+                    if item is None or not isinstance(item.get("output"), str):
+                        texts = None
+                        break
+                    texts.append(item["output"])
+                parts["texts"][user_op_id(name[len("leaf_"):])] = texts
+                continue
+            if name.startswith("leaf_"):
+                op_id = user_op_id(name[len("leaf_"):])
+                kind = "views" if op_id in view_ids else "tables"
+            elif name.startswith("export_"):
+                op_id = user_op_id(name[len("export_"):])
+                kind = "exports"
+            else:
                 continue
             rows = []
+            dfs = []
             for value in values if isinstance(values, list) else [None]:
-                try:
-                    item = json.loads(value) if isinstance(value, str) else value
-                except ValueError:
-                    item = None
-                part = frame_rows(item.get("table")) if isinstance(item, dict) else None
+                item = leaf_item(value)
+                table = item.get("table") if item is not None else None
+                part = frame_rows(table)
                 if part is None:
                     rows = None
                     break
                 rows.extend(part)
-            per_op[user_op_id(name[len("leaf_"):])] = rows
-    return per_op
+                dfs.append(table["df"])
+            parts[kind][op_id] = rows
+            if kind != "tables":
+                parts["dfs"][op_id] = dfs if rows is not None else None
+    return parts
+
+
+def child_tables(child_result):
+    """{op_id: rows} of one child job's own result (its archived leaf items)."""
+    return child_parts(child_result)["tables"]
+
+
+def sha256_text(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def count_or_none(value):
@@ -521,15 +611,26 @@ def trajectory_view(root, spec, runner):
     trajectory_id = spec["id"]
     base = os.path.join(root, "trajectories", trajectory_id)
     summary, calls = adapter_view(os.path.join(root, "adapter", trajectory_id))
+    # chain8: the text node of a final step, by step index.
+    text_nodes = {}
+    for call in calls:
+        step = call.get("step")
+        if isinstance(step, dict) and isinstance(step.get("text_node"), dict):
+            text_nodes[step.get("step_index")] = step["text_node"]
+    view_ids = set(node.get("view_op_id") for node in text_nodes.values()
+                   if isinstance(node.get("view_op_id"), str))
     parent = data_of(load(os.path.join(base, "parent-record.json")))
     parent_result = load(os.path.join(base, "parent-result.json"))
-    plans, tables = round_tables(parent_result)
+    plans, tables, parent_texts, _parent_views = round_parts(parent_result, view_ids)
     children = []
     child_rows = []
+    child_extra = []
     index = 1
     while os.path.exists(os.path.join(base, "child-%d-record.json" % index)):
         children.append(data_of(load(os.path.join(base, "child-%d-record.json" % index))))
-        child_rows.append(child_tables(load(os.path.join(base, "child-%d-result.json" % index))))
+        parts = child_parts(load(os.path.join(base, "child-%d-result.json" % index)), view_ids)
+        child_rows.append(parts["tables"])
+        child_extra.append(parts)
         index += 1
 
     # A step is marked observed on the following call, so that flag is read
@@ -669,12 +770,35 @@ def trajectory_view(root, spec, runner):
             if child.get("status") != "completed" or position >= len(emitted):
                 continue
             stored = child_rows[position]
-            if sorted(stored) != sorted(emitted[position]["op_ids"]):
+            extra = child_extra[position]
+            # chain8: an emitted text node adds its view leaf (mode view) or its
+            # text leaf with the view among the exports (mode engine).
+            leaves = sorted(list(stored) + list(extra["views"]) + list(extra["texts"]))
+            expected = list(emitted[position]["op_ids"])
+            node = text_nodes.get(emitted[position]["step_index"])
+            if isinstance(node, dict) and node.get("status") == "emitted":
+                if node.get("mode") == "view":
+                    expected.append(node.get("view_op_id"))
+                elif node.get("mode") == "engine":
+                    expected.append(node.get("text_op_id"))
+                    if node.get("view_op_id") not in extra["exports"]:
+                        problems.append("round %d does not export the view %s" % (
+                            position + 1, node.get("view_op_id")))
+            if leaves != sorted(str(op) for op in expected):
                 problems.append("round %d stored %s, step %s emitted %s" % (
-                    position + 1, sorted(stored), emitted[position]["step_index"],
-                    sorted(emitted[position]["op_ids"])))
+                    position + 1, leaves, emitted[position]["step_index"],
+                    sorted(str(op) for op in expected)))
             if any(values is None for values in stored.values()):
                 problems.append("round %d has an unreadable relation" % (position + 1))
+            for op_id, texts in sorted(extra["texts"].items()):
+                if texts is None:
+                    problems.append("round %d has an unreadable text output %s"
+                                    % (position + 1, op_id))
+        for position, per_text in enumerate(parent_texts):
+            for op_id, texts in sorted(per_text.items()):
+                if texts is None:
+                    problems.append("round %d of the parent has an unreadable text output %s"
+                                    % (position + 1, op_id))
         if plans is not None and parent_status == "completed":
             replies = [call.get("reply") for call in calls]
             for position, plan in enumerate(plans):
@@ -697,7 +821,7 @@ def trajectory_view(root, spec, runner):
         failed_child = {"status": last.get("status"),
                         "zero_rows": "require_non_empty_rows" in json.dumps(last)}
 
-    return {
+    view = {
         "trajectory_id": trajectory_id,
         "case_id": spec.get("case_id"),
         "seed": spec.get("seed"),
@@ -721,6 +845,44 @@ def trajectory_view(root, spec, runner):
         "max_rewrites": max_rewrites,
         "rewrites_needed": rewrites_needed(steps),
         "rewrite_seed": rewrite_seed,
+    }
+    # chain8: present only when a call carries a text node.
+    if text_nodes:
+        view["text_node"] = text_node_view(text_nodes, emitted, child_extra)
+    return view
+
+
+def text_node_view(text_nodes, emitted, child_extra):
+    """The trajectory's text node (the last one recorded) with what was stored.
+
+    view_rows counts the stored view's rows (the leaf in mode view, else the
+    export), never the record's view_row_limit; None when no view is stored.
+    """
+    # Call files are read in order, so the last key is the latest step.
+    step_index = list(text_nodes)[-1]
+    node = text_nodes[step_index]
+    view_op, text_op = node.get("view_op_id"), node.get("text_op_id")
+    extra = None
+    for position, step in enumerate(emitted):
+        if step["step_index"] == step_index and position < len(child_extra):
+            extra = child_extra[position]
+    rows, dfs, texts = None, None, None
+    if extra is not None:
+        for kind in ("views", "exports"):
+            if view_op in extra[kind] and extra[kind][view_op] is not None:
+                rows, dfs = extra[kind][view_op], extra["dfs"].get(view_op)
+                break
+        texts = extra["texts"].get(text_op)
+    return {
+        "status": node.get("status"),
+        "reason": node.get("reason"),
+        "mode": node.get("mode"),
+        "step_index": step_index,
+        "view_op_id": view_op,
+        "text_op_id": text_op,
+        "view_rows": None if rows is None else len(rows),
+        "view_df_sha256": sha256_text(dfs[0]) if dfs and len(dfs) == 1 else None,
+        "engine_text_sha256": sha256_text(texts[0]) if texts and len(texts) == 1 else None,
     }
 
 
@@ -915,6 +1077,24 @@ def line_seed(line):
     return int(match.group(1)) if match else None
 
 
+def line_class(line):
+    """"planner", "text" or "unclassified" for one "Received request" line.
+
+    Fields count only when complete, as for the seed: max_tokens=<digits> and
+    json_object=True each followed by a comma or a closing bracket.
+    """
+    params = line.split("SamplingParams(", 1)
+    params = params[1] if len(params) == 2 else ""
+    match = re.search(r"\bmax_tokens=(\d+)(?=[,)])", params)
+    max_tokens = int(match.group(1)) if match else None
+    json_object = re.search(r"\bjson_object=True(?=[,)])", params) is not None
+    if max_tokens == PLANNER_MAX_TOKENS and json_object:
+        return "planner"
+    if max_tokens == TEXT_MAX_TOKENS and not json_object:
+        return "text"
+    return "unclassified"
+
+
 def pair_vllm_requests(views, stamps, seeds=None):
     """Pair model calls with request-log lines in order; see the module text.
 
@@ -1023,9 +1203,14 @@ def render(views, extra):
         prompt = sum(attempt["prompt_tokens"] or 0 for attempt in attempts)
         completion = sum(attempt["completion_tokens"] or 0 for attempt in attempts)
         seconds = sum(attempt["latency_ms"] or 0 for attempt in attempts) / 1000.0
-        lines.append("%-12s %-28s seed %s  %-20s steps %s  rows %s  tokens %d+%d  model %.1fs%s" % (
+        # chain8: the text node, only when the trajectory has one.
+        node = view.get("text_node")
+        text = "" if node is None else "  text node %s %s%s view_rows %s" % (
+            node["mode"], node["status"], "" if node["reason"] is None else
+            "[%s]" % node["reason"], "-" if node["view_rows"] is None else node["view_rows"])
+        lines.append("%-12s %-28s seed %s  %-20s steps %s  rows %s  tokens %d+%d  model %.1fs%s%s" % (
             view["trajectory_id"], view["case_id"], view["seed"], view["outcome"],
-            " | ".join(steps) or "-", rows or "-", prompt, completion, seconds,
+            " | ".join(steps) or "-", rows or "-", prompt, completion, seconds, text,
             ("  PROBLEMS: " + "; ".join(view["problems"])) if view["problems"] else ""))
     for key, value in extra.items():
         lines.append("%s: %s" % (key, value))
@@ -1154,7 +1339,17 @@ def main():
                         help="check criteria 3-5 on this trajectory (default: scripted)")
     parser.add_argument("--reference", help="directory with <op_id>.jsonl reference rows")
     parser.add_argument("--json", help="write the full summary here")
+    parser.add_argument("--vllm-log", default=None,
+                        help="absolute path of the vLLM request log "
+                             "(default <root>/vllm/vllm.log)")
+    parser.add_argument("--vllm-pairing", choices=("not-decidable",), default=None,
+                        help="pair nothing: the pass's log window could not be cut")
     args = parser.parse_args()
+    # chain-run runs this from the batch's directory, so a relative path would
+    # name another file than the one meant.
+    if args.vllm_log is not None and not os.path.isabs(args.vllm_log):
+        print("--vllm-log must be an absolute path: %r" % args.vllm_log, file=sys.stderr)
+        return 2
 
     # A record that is not an object reads as an empty one.
     plan = load(os.path.join(args.root, "run-plan.json"))
@@ -1165,24 +1360,42 @@ def main():
     views = [trajectory_view(args.root, spec, runner) for spec in specs]
 
     extra = {}
-    vllm_log = os.path.join(args.root, "vllm", "vllm.log")
+    vllm_log = args.vllm_log or os.path.join(args.root, "vllm", "vllm.log")
     stamps = []
     seeds = []
+    other_lines = {"text": 0, "unclassified": 0}
     log_present = os.path.exists(vllm_log)
-    if log_present:
+    if log_present and not args.vllm_pairing:
         # One "Received request" line per request, stamped "MM-DD HH:MM:SS" by
         # the node's clock, which also stamps the adapter's received_at. Its
-        # seed is kept next to its stamp for the check of chain4.
+        # seed is kept next to its stamp for the check of chain4. Only planner
+        # lines are paired (chain8); the others are counted.
         with open(vllm_log, encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 if "Received request" in line:
+                    kind = line_class(line)
+                    if kind != "planner":
+                        other_lines[kind] += 1
+                        continue
                     match = re.search(r"(\d\d-\d\d \d\d:\d\d:\d\d)", line)
                     stamps.append(match.group(1) if match else "")
                     seeds.append(line_seed(line))
-    # Without a log every call that must have a line is reported as lacking it.
-    pairing = pair_vllm_requests(views, stamps, seeds)
-    pairing["log_present"] = log_present
-    if log_present or pairing["model_calls"]:
+    if args.vllm_pairing:
+        # The pass's window could not be cut: nothing can be paired.
+        pairing = {"status": "not_decidable", "reason": "window"}
+    else:
+        # Without a log every call that must have a line is reported as lacking it.
+        pairing = pair_vllm_requests(views, stamps, seeds)
+        pairing["log_present"] = log_present
+        # Kept out of the records of chain7 and before, whose summary must not change.
+        if args.vllm_log is not None or any(other_lines.values()) \
+                or any("text_node" in view for view in views):
+            pairing["text_request_lines"] = other_lines["text"]
+            pairing["unclassified_request_lines"] = other_lines["unclassified"]
+    if args.vllm_pairing:
+        extra["vllm request lines / paired with an adapter call"] = \
+            "not decidable (the log window of this pass could not be cut)"
+    elif log_present or pairing["model_calls"]:
         clean = not pairing["unpaired_lines"] and not pairing["calls_missing_a_line"] \
             and (log_present or not pairing["model_calls"])
         extra["vllm request lines / paired with an adapter call"] = "%d / %d%s%s" % (
@@ -1192,6 +1405,9 @@ def main():
             else "  MISMATCH (lines without a call: %s; calls without a line: %d)" % (
                 ", ".join(stamp or "?" for stamp in pairing["unpaired_lines"]) or "none",
                 pairing["calls_missing_a_line"]))
+    if any(other_lines.values()):
+        extra["vllm request lines not paired here (text / unclassified)"] = "%d / %d" % (
+            other_lines["text"], other_lines["unclassified"])
     counts = reply_counts(views)
     # Printed whenever the plan has model trajectories, also before any ran.
     if any(view["mode"] == "model" for view in views):

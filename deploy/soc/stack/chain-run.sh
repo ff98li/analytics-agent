@@ -17,6 +17,12 @@
 # exits 1. Evidence goes to logs/chain; a redacted copy goes to the job's log
 # archive after the scripted phase and after every trajectory. This script
 # deletes nothing: its scratch files stay in the job's private runtime directory.
+#
+# Release chain8: with STACK_CHAIN_TEXT_NODE=1 the model trajectories run as
+# arm A (pass-a and four scripted finals, the final's prompt view as a second
+# leaf, then our own text request) and arm B (the same with the engine's text
+# node, then our own request again), through a recording proxy; the functions
+# are in chain-text-lib.sh. Without the switch the run is chain7's.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,6 +30,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/stack-env.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/process-lib.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/chain-text-lib.sh"
 
 log() { echo "[chain-run] $(date +%H:%M:%S) $*"; }
 
@@ -69,6 +77,7 @@ vllm_curl_config="$STACK_CURL_CONFIG_DIR/chain-vllm.conf"
 service_env_dir="$STACK_RUNTIME_DIR/service-env"
 mkdir -p "$chain_dir/trajectories" "$chain_dir/vllm" "$service_env_dir"
 chmod 700 "$chain_dir" "$chain_dir/trajectories" "$chain_dir/vllm" "$service_env_dir"
+text_vars
 
 # -- helpers -----------------------------------------------------------------
 
@@ -99,7 +108,7 @@ safe_job_id() {
 
 set_state() {
     # Usage: set_state TRAJECTORY STATE [KEY VALUE]...
-    python3 - "$chain_dir/run-state.json" "$@" <<'PY'
+    python3 - "$run_dir/run-state.json" "$@" <<'PY'
 import json
 import os
 import sys
@@ -122,14 +131,16 @@ PY
 }
 
 redact_copy() {
-    # Usage: redact_copy in-place|archive. Both secrets are replaced by
+    # Usage: redact_copy in-place|archive. Every secret (the adapter token, the
+    # vLLM key and, in chain8, the proxy's bearer) is replaced by
     # <redacted>. "archive" writes a redacted copy of logs/chain into the job's
     # log archive and leaves the evidence untouched, so it is safe while the
     # services still append to their logs; "in-place" rewrites the evidence
     # itself and is used once, after both services have stopped, because the
     # job's cleanup copies the whole logs directory. A secret file that exists
     # but cannot be read, or any file that cannot be handled, fails the call.
-    python3 - "$1" "$chain_dir" "$archive_dir" "$adapter_token_file" "$vllm_key_file" <<'PY'
+    python3 - "$1" "$chain_dir" "$archive_dir" "$adapter_token_file" "$vllm_key_file" \
+        "$text_bearer_file" <<'PY'
 import os
 import sys
 
@@ -227,7 +238,9 @@ finish_evidence() {
 on_exit() {
     local rc=$?
     stop_adapter
+    stop_text_proxy
     stop_vllm
+    secret_scan
     finish_evidence || rc=1
     [ "$stop_failed" -eq 0 ] || { log "CHAIN_SERVICE_STOP_FAILED"; rc=1; }
     exit "$rc"
@@ -368,12 +381,13 @@ start_adapter() {
     local plan="$1" tries
     shift
     # One port file per start, so a stale one is never read and none is deleted.
-    adapter_port_file="$STACK_RUNTIME_DIR/chain-adapter.$(basename "$plan" .json).port"
+    # The pass tag keeps the names of chain8's later passes apart.
+    adapter_port_file="$STACK_RUNTIME_DIR/chain-adapter.${pass_tag}$(basename "$plan" .json).port"
     [ ! -e "$adapter_port_file" ] || { log "port file already exists: $adapter_port_file"; return 1; }
-    start_clean_service chain-adapter "$chain_dir/adapter.log" "$adapter_env" "$chain_src" \
+    start_clean_service chain-adapter "$run_dir/adapter.log" "$adapter_env" "$chain_src" \
         "$chain_python" -m analytics_agent.chain.adapter \
         --pack-dir "$chain_pack" --trajectories "$plan" \
-        --record-dir "$chain_dir/adapter" --token-file "$adapter_token_file" \
+        --record-dir "$run_dir/adapter" --token-file "$adapter_token_file" \
         --port-file "$adapter_port_file" "$@" || return 1
     for tries in $(seq 1 240); do
         [ -s "$adapter_port_file" ] && break
@@ -388,15 +402,15 @@ start_adapter() {
 run_trajectory() {
     # Usage: run_trajectory ID DEADLINE_EPOCH; returns 0 when the parent job
     # reached a terminal status before the deadline.
-    local id="$1" deadline="$2" base="$chain_dir/trajectories/$1" request code parent_id \
+    local id="$1" deadline="$2" base="$run_dir/trajectories/$1" request code parent_id \
         parent_status="" status index child_id started started_local
     mkdir -p "$base"
     started="$(date +%s)"
     started_local="$(date '+%m-%d %H:%M:%S')"
     current_trajectory="$id"
-    request="$STACK_RUNTIME_DIR/chain-$id.$$.request.json"
+    request="$STACK_RUNTIME_DIR/chain-${pass_tag}$id.$$.request.json"
     python3 - "$SCRIPT_DIR/chain-trajectory.yaml" "$adapter_token_file" "$adapter_port" "$id" \
-        "$request" "$base/workflow.yaml" "$base/submit-request.json" <<'PY' || return 1
+        "$request" "$base/workflow.yaml" "$base/submit-request.json" <<'PY' || { log "$id: could not build the request"; current_trajectory=""; return 1; }
 import json
 import sys
 
@@ -557,6 +571,29 @@ for name, payload in (("local-http.json", config), ("serving-manifest.json", man
 PY
 }
 
+run_model_pass() {
+    # Usage: run_model_pass PLAN_PATH DEADLINE; the model trajectories on one
+    # adapter (chain7's phase 3 loop). The caller stops the adapter. text_args
+    # is empty except in chain8's pass-a and pass-b.
+    if start_adapter "$1" \
+        --local-http-config "$chain_dir/vllm/local-http.json" \
+        --serving-manifest "$chain_dir/vllm/serving-manifest.json" \
+        ${text_args[@]+"${text_args[@]}"} \
+        --max-rewrites 4 --rewrite-start-limit "$rewrite_start_limit_seconds" \
+        --rewrite-seed "$rewrite_seed"; then
+        for id in $model_ids; do
+            if [ "$(date +%s)" -ge "$2" ]; then
+                log "model budget used up; $id and the rest stay not_started"
+                break
+            fi
+            run_trajectory "$id" "$2" || true
+            archive_copy
+        done
+    else
+        log "adapter did not start for the model trajectories"
+    fi
+}
+
 # -- run -----------------------------------------------------------------------
 
 pipeline_rc=0
@@ -564,6 +601,9 @@ python3 -c 'import secrets; print(secrets.token_hex(32))' >"$adapter_token_file"
 chmod 600 "$adapter_token_file"
 model_ids="$(write_plans)" || { log "could not write the run plan"; exit 1; }
 wc -c <"$STACK_ROOT/logs/lumilake.log" | tr -d ' ' >"$chain_dir/lumilake-log-start-offset" 2>/dev/null || true
+if [ "$text_node" = 1 ]; then
+    text_setup || text_ready=0
+fi
 
 log "phase 1: data"
 if restore_data && check_data; then
@@ -600,35 +640,121 @@ if start_vllm; then
         "PYTHONDONTWRITEBYTECODE=1" "LANG=${LANG:-C.UTF-8}" "LC_ALL=${LC_ALL:-C.UTF-8}" \
         "CP5105_SOC_LOCAL_KEY=$(cat "$vllm_key_file")"
     adapter_env="$SERVICE_ENV_FILE"
-    if start_adapter "$chain_dir/plan-model.json" \
-        --local-http-config "$chain_dir/vllm/local-http.json" \
-        --serving-manifest "$chain_dir/vllm/serving-manifest.json" \
-        --max-rewrites 4 --rewrite-start-limit "$rewrite_start_limit_seconds" \
-        --rewrite-seed "$rewrite_seed"; then
-        for id in $model_ids; do
-            if [ "$(date +%s)" -ge "$model_deadline" ]; then
-                log "model budget used up; $id and the rest stay not_started"
-                break
-            fi
-            run_trajectory "$id" "$model_deadline" || true
-            archive_copy
-        done
-    else
-        log "adapter did not start for the model trajectories"
+    # chain8 phase 4 (after adapter_env is taken: the proxy writes its own env file).
+    if [ "$text_ready" = 1 ]; then
+        text_preflight
+        if ! start_text_proxy; then
+            text_ready=0
+            [ -n "$text_skip_reason" ] || text_skip_reason=proxy
+        fi
     fi
+    # The two paths are decided here, once: with text_pass_a=0 the rest is chain7's.
+    if [ "$text_ready" = 1 ]; then
+        text_pass_a=1
+    elif [ -n "$text_skip_reason" ]; then
+        log "CHAIN8_TEXT_SKIPPED $text_skip_reason"
+    fi
+    if [ "$text_pass_a" = 1 ]; then
+        run_dir="$chain_dir"
+        pass_tag=""
+        mark_offset pass-a-start
+        set_text_args view
+    fi
+    run_model_pass "$chain_dir/plan-model.json" "$model_deadline"
     stop_adapter
+    [ "$text_pass_a" != 1 ] || mark_offset pass-a-end
 else
+    if [ "$text_ready" = 1 ]; then
+        text_ready=0
+        [ -n "$text_skip_reason" ] || text_skip_reason=vllm
+    fi
     printf '{"ready": false}\n' >"$chain_dir/vllm/ready.json"
     log "CHAIN_VLLM_NOT_READY; question 2 has no answer in this run"
+    [ -z "$text_skip_reason" ] || log "CHAIN8_TEXT_SKIPPED $text_skip_reason"
 fi
-stop_vllm
 
-start_offset="$(cat "$chain_dir/lumilake-log-start-offset" 2>/dev/null || echo 0)"
-case "$start_offset" in ''|*[!0-9]*) start_offset=0 ;; esac
-tail -c "+$((start_offset + 1))" "$STACK_ROOT/logs/lumilake.log" >"$chain_dir/lumilake-window.log" 2>/dev/null || true
-"$chain_python" "$SCRIPT_DIR/chain-summary.py" "$chain_dir" --json "$chain_dir/summary.json" \
-    >"$chain_dir/summary.txt" 2>&1 || true
-cat "$chain_dir/summary.txt"
+if [ "$text_pass_a" = 1 ]; then
+    # finals-a: the four scripted finals in view mode, no model request.
+    if [ "$stop_failed" -ne 0 ]; then
+        finals_a_skip=adapter
+    elif [ "$(date +%s)" -ge "$start_limit_finals_a" ]; then
+        finals_a_skip=time
+    else
+        run_dir="$finals_a_dir"
+        pass_tag=finals-a.
+        set_text_args view
+        run_finals finals-a "$finals_a_dir" "$hard_stop_finals_a"
+    fi
+    [ -z "$finals_a_skip" ] || log "CHAIN8_FINALS_A_SKIPPED $finals_a_skip"
+    mark_offset finals-a-end
+
+    # Our own text request for arm A: the first send of every prompt.
+    run_own_step pass-a "$chain_dir" "$hard_stop_own_a"
+    run_own_step finals-a "$finals_a_dir" "$hard_stop_own_a"
+    mark_offset own-a-end
+
+    close_arm_a
+
+    # pass-b: the model trajectories again, the engine sends the text request.
+    mark_offset pass-b-start
+    if ! proxy_alive; then
+        pass_b_skip=proxy
+    elif [ "$stop_failed" -ne 0 ]; then
+        pass_b_skip=adapter
+    elif [ "$(date +%s)" -ge "$start_limit_b" ]; then
+        pass_b_skip=time
+    else
+        run_dir="$passb_dir"
+        pass_tag=pass-b.
+        set_text_args engine pass-b
+        deadline_b=$(( $(date +%s) + 2400 ))
+        [ "$deadline_b" -le "$hard_stop_b" ] || deadline_b="$hard_stop_b"
+        run_model_pass "$passb_dir/plan-model.json" "$deadline_b"
+        stop_adapter
+    fi
+    [ -z "$pass_b_skip" ] || log "CHAIN8_PASS_B_SKIPPED $pass_b_skip"
+    mark_offset pass-b-end
+
+    run_own_step pass-b "$passb_dir" "$hard_stop_own_b1"
+    mark_offset own-b1-end
+
+    # finals-b: the four scripted finals, the engine sends the text request.
+    if ! proxy_alive; then
+        finals_b_skip=proxy
+    elif [ "$stop_failed" -ne 0 ]; then
+        finals_b_skip=adapter
+    elif [ "$(date +%s)" -ge "$start_limit_finals_b" ]; then
+        finals_b_skip=time
+    else
+        run_dir="$finals_b_dir"
+        pass_tag=finals-b.
+        set_text_args engine finals-b
+        run_finals finals-b "$finals_b_dir" "$hard_stop_finals_b"
+    fi
+    [ -z "$finals_b_skip" ] || log "CHAIN8_FINALS_B_SKIPPED $finals_b_skip"
+    mark_offset finals-b-end
+
+    run_own_step finals-b "$finals_b_dir" "$hard_stop_own_b2"
+    mark_offset own-b2-end
+
+    close_arm_b
+
+    stop_text_proxy
+    stop_vllm
+    "$chain_python" "$SCRIPT_DIR/chain-text-summary.py" "$chain_dir" \
+        --json "$chain_dir/text-summary.json" >"$chain_dir/text-summary.txt" 2>&1 || true
+    cat "$chain_dir/text-summary.txt"
+else
+    stop_text_proxy
+    stop_vllm
+
+    start_offset="$(cat "$chain_dir/lumilake-log-start-offset" 2>/dev/null || echo 0)"
+    case "$start_offset" in ''|*[!0-9]*) start_offset=0 ;; esac
+    tail -c "+$((start_offset + 1))" "$STACK_ROOT/logs/lumilake.log" >"$chain_dir/lumilake-window.log" 2>/dev/null || true
+    "$chain_python" "$SCRIPT_DIR/chain-summary.py" "$chain_dir" --json "$chain_dir/summary.json" \
+        >"$chain_dir/summary.txt" 2>&1 || true
+    cat "$chain_dir/summary.txt"
+fi
 if [ "$pipeline_rc" -eq 0 ]; then
     log "CHAIN_PIPELINE_OK"
 else

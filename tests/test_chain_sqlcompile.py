@@ -9,15 +9,21 @@ from __future__ import annotations
 
 import copy
 import datetime
+import json
 import math
 import os
+from pathlib import Path
 
 import pytest
 
 from analytics_agent.chain.sqlcompile import (
     ROW_CAP,
+    VIEW_CELL_CHARS,
+    VIEW_ROWS,
+    VIEW_SOURCE_CTE,
     ChainRelation,
     CompileRefused,
+    compile_prompt_view,
     compile_relation,
     execution_plan,
     quote_identifier,
@@ -407,3 +413,88 @@ def test_pg_chain_scan_recomputes_the_earlier_relation() -> None:
     rows = run_sql(compiled(again, "m", pack=pack, case=pack.cases["chain-scripted-aapl-feb"],
                             chain=chain, context=context).sql)
     assert rows == [{"symbol": "AAPL", "bars": 1794}]
+
+
+# -- release chain8: the prompt view -----------------------------------------
+
+CHAIN8_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "chain8-adapter"
+
+
+def chain7_statements():
+    """chain7's 12 compiled statements, each recompiled from its recorded
+    candidate in the context and with the chain relations its earlier steps
+    made: (trajectory, op id, recorded, compiled relation, view)."""
+
+    pack = require_pack()
+    fixture = json.loads((CHAIN8_FIXTURES / "chain7-compiled.json").read_text("utf-8"))
+    found = []
+    for entry in fixture["trajectories"]:
+        case = pack.cases[entry["case_id"]]
+        materialized, relations = [], {}
+        for step in entry["steps"]:
+            if not step["compiled"]:
+                continue  # a refused step emitted nothing and made no relation
+            result = validate_step(step["candidate"], case,
+                                   step_context(pack.context, materialized),
+                                   step_index=step["step_index"])
+            assert result.valid, (entry["trajectory_id"], step["step_index"])
+            for recorded in step["compiled"]:
+                args = (result.step.nodes, recorded["node_id"], result.schemas, pack.binding,
+                        relations)
+                found.append((entry["trajectory_id"], recorded["op_id"], recorded,
+                              compile_relation(*args), compile_prompt_view(*args)))
+            if result.kind == "continue":
+                relation = result.materialized
+                materialized.append(relation)
+                relations[relation.table] = ChainRelation(
+                    relation.table, list(result.step.nodes), relation.from_node, result.schemas)
+    assert len(found) == fixture["statements"] == 12
+    return found
+
+
+def test_compile_relation_equals_chain7_recorded_sql() -> None:
+    for trajectory_id, op_id, recorded, relation, _view in chain7_statements():
+        assert relation.sql == recorded["sql"], (trajectory_id, op_id)
+
+
+def test_prompt_view_equals_the_contract_template() -> None:
+    plan = json.loads((CHAIN8_FIXTURES / "plan-pass-a.json").read_text("utf-8"))
+    (view_op,) = [op for op in plan["ops"] if op["id"] == "s3_v1"]
+    (found,) = [item for item in chain7_statements()
+                if item[0] == "f1-news-lite-s0" and item[1] == "s3_r1"]
+    _, _, _, relation, view = found
+    assert view.sql_template == view_op["data_spec"]["template"]
+    assert view.sql.startswith(f"WITH {VIEW_SOURCE_CTE} AS (\n{relation.sql}\n)\nSELECT ")
+    assert view.sql.endswith(f" LIMIT {VIEW_ROWS}")
+    assert (view.root, view.columns, view.order, view.ctes) == (
+        relation.root, relation.columns, relation.order, relation.ctes)
+    assert VIEW_CELL_CHARS == 2000 and VIEW_ROWS == 20
+
+
+def test_prompt_view_cuts_text_cells_only_and_keeps_braces_out_of_the_sql() -> None:
+    pack = require_pack()
+    nodes = feb_bars() + [node("few", "limit", ["feb"], count=3),
+                          node("odd", "filter", ["few"], predicates=[
+                              {"column": "symbol", "op": "ne", "value": ODD_TEXT}])]
+    result = validate_step(continue_step(nodes, "odd"), operator_case(pack), pack.context,
+                           step_index=1)
+    assert result.valid
+    view = compile_prompt_view(result.step.nodes, "odd", result.schemas, pack.binding)
+    assert 'CASE WHEN char_length(chain_view_source."symbol") > 2000' in view.sql
+    assert 'chain_view_source."open" AS "open"' in view.sql
+    assert "{x}" in view.sql and "{{x}}" in view.sql_template
+    assert view.sql_template.replace("{{", "{").replace("}}", "}") == view.sql
+
+
+def view_cut(value):
+    if isinstance(value, str) and len(value) > VIEW_CELL_CHARS:
+        return (value[:VIEW_CELL_CHARS] + f" [cut: {len(value)} characters in all, the first "
+                f"{VIEW_CELL_CHARS} shown]")
+    return value
+
+
+def test_pg_prompt_view_is_the_first_rows_of_the_final() -> None:
+    for trajectory_id, op_id, _recorded, relation, view in chain7_statements():
+        rows = run_sql(relation.sql)
+        expected = [{k: view_cut(v) for k, v in row.items()} for row in rows[:VIEW_ROWS]]
+        assert run_sql(view.sql) == expected, (trajectory_id, op_id)

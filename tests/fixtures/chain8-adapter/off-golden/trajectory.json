@@ -1,0 +1,57 @@
+{
+  "adapter_stop_detail": null,
+  "adapter_stop_reason": "final",
+  "case_id": "dev-v02-f1-news-lite",
+  "compiler_version": "dynamic-sqlcompile/v1",
+  "max_rewrites": 4,
+  "mode": "model",
+  "planner_calls": 4,
+  "prompt_version": "dynamic-chain-planner/v2",
+  "repair_version": "dynamic-chain-repair/v2",
+  "rewrite_seed": 67,
+  "rewrite_start_limit_seconds": 540.0,
+  "seed": 0,
+  "step_budget": 3,
+  "steps": [
+    {
+      "attempts": 1,
+      "issue_codes": [],
+      "kind": "continue",
+      "observed": true,
+      "observed_rows": 5,
+      "op_ids": [
+        "s1_selected_articles"
+      ],
+      "outcome": "emitted",
+      "rewrite_stop": null,
+      "step_index": 1
+    },
+    {
+      "attempts": 3,
+      "issue_codes": [],
+      "kind": "continue",
+      "observed": true,
+      "observed_rows": 5,
+      "op_ids": [
+        "s2_s2"
+      ],
+      "outcome": "emitted",
+      "rewrite_stop": null,
+      "step_index": 2
+    },
+    {
+      "attempts": 2,
+      "issue_codes": [],
+      "kind": "final",
+      "observed": true,
+      "observed_rows": 5,
+      "op_ids": [
+        "s3_r1"
+      ],
+      "outcome": "emitted",
+      "rewrite_stop": null,
+      "step_index": 3
+    }
+  ],
+  "trajectory_id": "f1-news-lite-s0"
+}

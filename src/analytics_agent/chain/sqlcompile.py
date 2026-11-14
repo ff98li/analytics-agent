@@ -37,6 +37,11 @@ COMPILER_VERSION = "dynamic-sqlcompile/v1"
 ROW_CAP = 1000
 MAX_IDENTIFIER_BYTES = 63
 READ_ONLY_LEADERS = ("SELECT", "WITH")
+# The prompt view of a final relation (release chain8): at most this many rows,
+# text cells cut to this many characters, the final statement in this CTE.
+VIEW_ROWS = 20
+VIEW_CELL_CHARS = 2000
+VIEW_SOURCE_CTE = "chain_view_source"
 
 _SQL_TYPE = {
     "text": "text",
@@ -506,6 +511,62 @@ def compile_relation(
     )
 
 
+def compile_prompt_view(
+    nodes: list[PlanNode],
+    root: str,
+    schemas: dict[str, list[DerivedColumn]],
+    binding: PhysicalBinding,
+    chain: dict[str, ChainRelation] | None = None,
+) -> CompiledRelation:
+    """The prompt view of a final relation (release chain8): its first
+    ``VIEW_ROWS`` rows in its own order, text cells cut to ``VIEW_CELL_CHARS``.
+
+    The final statement stays unchanged inside one CTE.  The view sorts by the
+    same terms, qualified with the CTE name so that PostgreSQL reads the input
+    columns and never the cut output aliases; so the view is the first rows of
+    the final relation in its order.
+    """
+
+    final = compile_relation(nodes, root, schemas, binding, chain)
+    by_id = {node.node_id: node for node in nodes}
+    columns = schemas[root]
+    root_node = by_id[root]
+    keys: Sequence[Any] = []
+    if root_node.op == "sort":
+        keys = root_node.params.keys
+    elif root_node.op == "limit" and by_id[root_node.inputs[0]].op == "sort":
+        keys = by_id[root_node.inputs[0]].params.keys
+    source = VIEW_SOURCE_CTE
+    parts = []
+    for column in columns:
+        name = quote_identifier(column.name)
+        cell = f"{source}.{name}"
+        if column.type == "text":
+            parts.append(
+                f"CASE WHEN char_length({cell}) > {VIEW_CELL_CHARS} "
+                f"THEN left({cell}, {VIEW_CELL_CHARS}) || ' [cut: ' || char_length({cell}) "
+                f"|| ' characters in all, the first {VIEW_CELL_CHARS} shown]' "
+                f"ELSE {cell} END AS {name}"
+            )
+        else:
+            parts.append(f"{cell} AS {name}")
+    # Every order term starts with the quoted column name.
+    terms = [f"{source}.{term}" for term in _order_terms(keys, columns)]
+    sql = (
+        f"WITH {source} AS (\n{final.sql}\n)\n"
+        f"SELECT {', '.join(parts)} FROM {source} "
+        f"ORDER BY {', '.join(terms)} LIMIT {VIEW_ROWS}"
+    )
+    return CompiledRelation(
+        root=root,
+        sql=sql,
+        sql_template=sql.replace("{", "{{").replace("}", "}}"),
+        columns=final.columns,
+        order=final.order,
+        ctes=final.ctes,
+    )
+
+
 def execution_plan(
     nodes: list[PlanNode], outputs: list[PlanOutput]
 ) -> dict[str, list[str]]:
@@ -552,6 +613,10 @@ __all__ = [
     "PhysicalBinding",
     "PhysicalTable",
     "ROW_CAP",
+    "VIEW_CELL_CHARS",
+    "VIEW_ROWS",
+    "VIEW_SOURCE_CTE",
+    "compile_prompt_view",
     "compile_relation",
     "execution_plan",
     "quote_identifier",

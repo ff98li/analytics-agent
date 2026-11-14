@@ -1218,8 +1218,11 @@ def _script_flags() -> tuple[list[str], list[str], list[str], dict[str, str]]:
     command = re.search(r"-m analytics_agent\.chain\.adapter(.*?)\"\$@\"",
                         _joined(body), re.S).group(1)
     fixed = shlex.split(command)
-    model = re.search(r'start_adapter "\$chain_dir/plan-model\.json"(.*?); then',
+    # Chain8: the model phase is run_model_pass, which starts the adapter on
+    # its first argument and adds text_args, empty unless the text node runs.
+    model = re.search(r'start_adapter "\$1"(.*?); then',
                       _joined(script), re.S).group(1)
+    model = model.replace('${text_args[@]+"${text_args[@]}"}', " ")
     scripted = re.search(r'start_adapter "\$chain_dir/plan-scripted\.json"(.*?); then',
                          _joined(script), re.S).group(1)
     return fixed, shlex.split(model), shlex.split(scripted), variables

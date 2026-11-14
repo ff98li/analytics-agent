@@ -98,6 +98,14 @@ cleanup() {
 
     bash "$STACK_DIR/stack-down.sh" --stores-only || cleanup_rc=1
 
+    # The text node's bearer is the stack's control-plane key and rides in task
+    # specs; whatever a service wrote of it, or of the chain's two other
+    # secrets, into a log is replaced before the logs are archived. This never
+    # changes the exit code.
+    if [ "${STACK_CHAIN_TEXT_NODE:-0}" = 1 ]; then
+        python3 "$STACK_DIR/chain-redact-logs.py" "$STACK_ROOT/logs" "$STACK_RUNTIME_DIR/chain-text-bearer.token" "$STACK_RUNTIME_DIR/chain-vllm.key" "$STACK_RUNTIME_DIR/chain-adapter.token" || echo "[cleanup] the log redaction did not finish" >&2
+    fi
+
     archive="$STACK_LOG_ARCHIVE_ROOT/stack-logs-${SLURM_JOB_ID:-manual}-$(hostname)"
     mkdir -p "$archive"
     chmod 700 "$archive"
@@ -148,13 +156,13 @@ if [ "${STACK_TEST_MODE:-${STACK_ONESHOT:-0}}" = "1" ]; then
     fi
     if [ "${STACK_CHAIN_RUN:-0}" = "1" ]; then
         echo "=== STACK_TEST_MODE: release chain1 (data, scripted trajectory, model trajectories) ==="
-        # chain-run.sh bounds its own phases and ends its model phase 43
-        # minutes after the job started; this limit only guards against a
-        # hang, and leaves it three minutes to stop its services. Its exit
+        # chain-run.sh bounds its own phases and
+        # ends its last step 73 minutes after the job started; this limit only
+        # guards against a hang, and leaves it time to stop its services. Its exit
         # code is decided by the data and the scripted trajectory (and by its
         # own services stopping), and a non-zero one fails the job after the
         # usual EXIT cleanup.
-        timeout --signal=TERM --kill-after=180 3000 bash "$STACK_DIR/chain-run.sh"
+        timeout --signal=TERM --kill-after=180 4800 bash "$STACK_DIR/chain-run.sh"
     fi
     if [ "${STACK_TEST_RESTORE:-1}" = "1" ]; then
         echo "=== STACK_TEST_MODE: quiesced checkpoint + in-allocation restore rehearsal ==="

@@ -135,7 +135,7 @@ fi
 # executed rounds and never retries the planner; the run script takes the
 # model key from a 0600 env file and puts no secret on a command line, checks
 # the dump before restoring it, and restores only the four context tables.
-grep -Fq 'timeout --signal=TERM --kill-after=180 3000 bash "$STACK_DIR/chain-run.sh"' \
+grep -Fq 'timeout --signal=TERM --kill-after=180 4800 bash "$STACK_DIR/chain-run.sh"' \
     "$SCRIPT_DIR/slurm-stack.sbatch"
 grep -Fq 'if [ "${STACK_CHAIN_RUN:-0}" = "1" ]; then' "$SCRIPT_DIR/slurm-stack.sbatch"
 grep -Fq 'authorization: Bearer __ADAPTER_TOKEN__' "$SCRIPT_DIR/chain-trajectory.yaml"
@@ -210,6 +210,81 @@ planner_timeout="$(sed -n 's/^ *timeout_sec: \([0-9][0-9]*\)\.0$/\1/p' "$SCRIPT_
 [ "$model_call_deadline" = 300 ]
 [ "$planner_timeout" = 900 ]
 [ $((rewrite_start_limit + model_call_deadline)) -lt "$planner_timeout" ]
+
+# chain8: the text node's job steps sit behind STACK_CHAIN_TEXT_NODE; the new
+# functions live in chain-text-lib.sh, which defines functions only and holds
+# no deleting command and no stop that could change the exit code.
+pin_failed() { echo "pin failed: $*" >&2; exit 1; }
+first_line_with() { grep -nF -- "$1" "$2" | head -n 1 | cut -d: -f1; }
+sed -n '/^    write_service_env lumilake/,/lumilake_env="\$SERVICE_ENV_FILE"/p' "$SCRIPT_DIR/stack-up.sh" |
+    grep -Fq 'LUMILAKE_API_TRUSTED_ORIGINS' || pin_failed "stack-up.sh: trusted origins outside the Lumilake allowlist"
+grep -Fq 'STACK_FLOWMESH_SRC="${STACK_FLOWMESH_SRC:-$HOME/src/FlowMesh}"' "$SCRIPT_DIR/stack-up.sh" ||
+    pin_failed "stack-up.sh: STACK_FLOWMESH_SRC default"
+grep -Fq 'FLOWMESH_TREE_FALLBACK' "$SCRIPT_DIR/stack-up.sh" || pin_failed "stack-up.sh: FLOWMESH_TREE_FALLBACK"
+grep -Fq '"$HOME/src/FlowMesh/.venv/bin/python" -m server.main' "$SCRIPT_DIR/stack-up.sh" ||
+    pin_failed "stack-up.sh: the second tree's start with the venv interpreter"
+[ "$(grep -c 'redis_cli FLUSHALL' "$SCRIPT_DIR/stack-up.sh")" = 1 ] || pin_failed "stack-up.sh: one Redis flush"
+[ "$(first_line_with 'redis_cli FLUSHALL' "$SCRIPT_DIR/stack-up.sh")" -gt \
+    "$(first_line_with 'FLOWMESH_TREE_FALLBACK' "$SCRIPT_DIR/stack-up.sh")" ] ||
+    pin_failed "stack-up.sh: the Redis flush before the fallback"
+for chain8_pin in 'STACK_CHAIN_PROXY_PORT="${STACK_CHAIN_PROXY_PORT:-19180}"' 'LUMILAKE_API_TRUSTED_ORIGINS='; do
+    [ "$(grep -cF -- "$chain8_pin" "$SCRIPT_DIR/stack-env.sh")" = 1 ] ||
+        pin_failed "stack-env.sh: $chain8_pin not exactly once"
+    [ "$(first_line_with "$chain8_pin" "$SCRIPT_DIR/stack-env.sh")" -gt \
+        "$(first_line_with 'STACK_CHAIN_TEXT_NODE' "$SCRIPT_DIR/stack-env.sh")" ] ||
+        pin_failed "stack-env.sh: $chain8_pin not behind STACK_CHAIN_TEXT_NODE"
+done
+grep -Fq 'source "$SCRIPT_DIR/chain-text-lib.sh"' "$SCRIPT_DIR/chain-run.sh" || pin_failed "chain-run.sh: sources the lib"
+grep -Fq '${text_args[@]+"${text_args[@]}"} \' "$SCRIPT_DIR/chain-run.sh" ||
+    pin_failed "chain-run.sh: text flags in run_model_pass"
+[ "$(grep -c '^[[:space:]]*text_vars[[:space:]]*$' "$SCRIPT_DIR/chain-run.sh")" = 1 ] ||
+    pin_failed "chain-run.sh: text_vars not called exactly once"
+[ "$(grep -n '^[[:space:]]*text_vars[[:space:]]*$' "$SCRIPT_DIR/chain-run.sh" | cut -d: -f1)" -gt \
+    "$(first_line_with 'chmod 700 "$chain_dir"' "$SCRIPT_DIR/chain-run.sh")" ] ||
+    pin_failed "chain-run.sh: text_vars before the chain directory exists"
+chain8_lib="$SCRIPT_DIR/chain-text-lib.sh"
+for chain8_pin in '--text-mode view' '--text-mode engine'; do
+    [ "$(grep -cF -- "$chain8_pin" "$chain8_lib")" = 1 ] || pin_failed "chain-text-lib.sh: $chain8_pin not exactly once"
+    sed -n '/^set_text_args() {$/,/^}$/p' "$chain8_lib" | grep -Fq -- "$chain8_pin" ||
+        pin_failed "chain-text-lib.sh: $chain8_pin outside set_text_args"
+done
+for chain8_pin in 'start_clean_service chain-text-proxy' '--upstream-timeout 170' 'chain-own-step.py' \
+    'CHAIN8_PROXY_STOP_FAILED'; do
+    grep -Fq -- "$chain8_pin" "$chain8_lib" || pin_failed "chain-text-lib.sh: $chain8_pin missing"
+done
+if grep -n 'stop_failed=1' "$chain8_lib"; then pin_failed "chain-text-lib.sh sets stop_failed"; fi
+if grep -En -- '--api-key|set -x' "$chain8_lib"; then
+    pin_failed "chain-text-lib.sh puts a credential on a command line or traces"
+fi
+if grep -En '(^|[^A-Za-z_])(rm|rmdir|unlink|mv)[[:space:]]' "$chain8_lib" | grep -v '^[0-9]*:[[:space:]]*#'; then
+    pin_failed "chain-text-lib.sh removes or moves a file"
+fi
+awk '
+    depth == 0 && /^[A-Za-z_][A-Za-z0-9_]*\(\) \{$/ { depth = 1; next }
+    depth == 1 && /^\}$/ { depth = 0; next }
+    depth == 0 && !/^[[:space:]]*(#.*)?$/ { print FILENAME ":" FNR ": " $0; bad = 1 }
+    END { exit bad }
+' "$chain8_lib" || pin_failed "chain-text-lib.sh has a line outside a function body"
+# chain8: the cleanup redacts the service logs, only on the text node, after
+# the stores stop and before the logs are copied, and never changes cleanup_rc.
+chain8_sbatch="$SCRIPT_DIR/slurm-stack.sbatch"
+[ "$(grep -c 'chain-redact-logs.py' "$chain8_sbatch")" = 1 ] ||
+    pin_failed "slurm-stack.sbatch: chain-redact-logs.py not called exactly once"
+chain8_redact_line="$(first_line_with 'chain-redact-logs.py' "$chain8_sbatch")"
+[ "${chain8_redact_line:-0}" -gt "$(first_line_with '--stores-only' "$chain8_sbatch")" ] ||
+    pin_failed "slurm-stack.sbatch: the log redaction before the stores stop"
+[ "${chain8_redact_line:-0}" -lt "$(first_line_with 'cp -a "$STACK_ROOT/logs/.' "$chain8_sbatch")" ] ||
+    pin_failed "slurm-stack.sbatch: the log redaction after the logs are copied"
+if awk -v start="${chain8_redact_line:-0}" '
+    NR >= start && going != 2 { statement = statement $0; going = /\\$/ ? 1 : 2 }
+    END { exit statement ~ /cleanup_rc/ ? 0 : 1 }
+' "$chain8_sbatch"; then
+    pin_failed "slurm-stack.sbatch: the log redaction can change cleanup_rc"
+fi
+awk -v start="${chain8_redact_line:-0}" '
+    NR < start && !/^[[:space:]]*(#.*)?$/ { previous = $0 }
+    NR == start { exit previous ~ /^[[:space:]]*if \[ "\$\{STACK_CHAIN_TEXT_NODE:-0\}" = 1 \]; then$/ ? 0 : 1 }
+' "$chain8_sbatch" || pin_failed "slurm-stack.sbatch: the log redaction not behind a STACK_CHAIN_TEXT_NODE test"
 
 # chain-summary.py: an evidence directory without records gives every
 # trajectory an outcome and fails the scripted check.
@@ -368,5 +443,14 @@ if [ -r "/proc/$$/stat" ]; then
     stop_tracked_service supervised 2 >/dev/null
     [ ! -e "$STACK_PID_DIR/supervised.pid" ]
 fi
+
+# chain8: the proxy answers before the engine's api task times out (170 < 180).
+# These two files belong to other parts of the release, so this pin comes last.
+proxy_timeout="$(sed -n 's/^UPSTREAM_TIMEOUT_DEFAULT = \([0-9][0-9]*\)$/\1/p' "$SCRIPT_DIR/chain-text-proxy.py" 2>/dev/null || true)"
+text_timeout="$(sed -n 's/^TEXT_TIMEOUT_SECONDS = \([0-9][0-9]*\)\.0$/\1/p' \
+    "$SCRIPT_DIR/../../../src/analytics_agent/chain/textnode.py" 2>/dev/null || true)"
+[ "$proxy_timeout" = 170 ] || pin_failed "chain-text-proxy.py: UPSTREAM_TIMEOUT_DEFAULT = 170"
+[ "$text_timeout" = 180 ] || pin_failed "textnode.py: TEXT_TIMEOUT_SECONDS = 180.0"
+[ "$proxy_timeout" -lt "$text_timeout" ] || pin_failed "proxy timeout not below the text node's"
 
 echo "STACK_SCRIPT_SELF_TEST_OK"
