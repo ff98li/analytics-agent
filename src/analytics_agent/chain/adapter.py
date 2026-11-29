@@ -39,7 +39,12 @@ per trajectory (analytics_agent.chain.memory.open_and_choose), closes the store
 and writes the choices to <record dir>/memory.json.  Every step of a trajectory
 with an example then carries one line ``worked_example: ...`` in its user
 message, which a rewrite of the step resends unchanged; the call and trajectory
-records say which block stood in which request.
+records say which block stood in which request.  On line L the five
+``--memory-ranker*`` options name a ranking process instead of the store's own
+ranking: ``open_and_choose`` then makes one call of it per privacy scope, and
+``memory.json`` records the process and its calls.  They are all or none, only
+with ``--memory on``, and absent when no ranker is asked for (the parser
+namespace of a command line without them is the one of 5b08376).
 """
 
 from __future__ import annotations
@@ -946,6 +951,20 @@ def build_parser() -> argparse.ArgumentParser:
                              "on: one worked example per trajectory from --memory-store")
     parser.add_argument("--memory-store", type=Path, metavar="FILE",
                         help="the SQLite memory store read at start-up (memory on only)")
+    # Release chain9, line L: a ranking process names the pool's ranking instead
+    # of the store.  default=SUPPRESS keeps vars(args) of a command line without
+    # a ranker byte-identical to 5b08376's (design 3.6); read them with getattr.
+    parser.add_argument("--memory-ranker", metavar="NAME", default=argparse.SUPPRESS,
+                        help="name of the ranking process (memory on only; with the four below)")
+    parser.add_argument("--memory-ranker-python", metavar="FILE", default=argparse.SUPPRESS,
+                        help="the interpreter that runs the ranking script")
+    parser.add_argument("--memory-ranker-script", metavar="FILE", default=argparse.SUPPRESS,
+                        help="the ranking script, one file")
+    parser.add_argument("--memory-ranker-workdir", metavar="DIR", default=argparse.SUPPRESS,
+                        help="a directory the ranking process may write into")
+    parser.add_argument("--memory-ranker-option", metavar="KEY=VALUE", action="append",
+                        default=argparse.SUPPRESS,
+                        help="an option for the ranking script, repeatable")
     return parser
 
 
@@ -967,6 +986,39 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--memory on needs --memory-store")
     if args.memory != "on" and args.memory_store is not None:
         parser.error("--memory-store needs --memory on")
+    # The ranking process (release chain9, line L).  These five options are all
+    # or none, and only with --memory on; absent, no attribute exists at all.
+    ranker_name = getattr(args, "memory_ranker", None)
+    ranker_python = getattr(args, "memory_ranker_python", None)
+    ranker_script = getattr(args, "memory_ranker_script", None)
+    ranker_workdir = getattr(args, "memory_ranker_workdir", None)
+    ranker_options = getattr(args, "memory_ranker_option", None)
+    ranker_given = [value is not None for value in
+                    (ranker_name, ranker_python, ranker_script, ranker_workdir)]
+    if any(ranker_given) and not all(ranker_given):
+        parser.error("--memory-ranker, --memory-ranker-python, --memory-ranker-script and "
+                     "--memory-ranker-workdir go together")
+    if ranker_name is not None and args.memory != "on":
+        parser.error("--memory-ranker needs --memory on")
+    if ranker_options is not None and ranker_name is None:
+        parser.error("--memory-ranker-option needs --memory-ranker")
+    ranker = None
+    if ranker_name is not None:
+        from analytics_agent.chain.memory import RankerSpec
+
+        option_values: dict[str, str] = {}
+        for text in ranker_options or []:
+            key, separator, value = text.partition("=")
+            if not separator or not key:
+                parser.error(f"--memory-ranker-option {text!r} is not KEY=VALUE")
+            if key in option_values:
+                parser.error(f"--memory-ranker-option {key} given twice")
+            option_values[key] = value
+        try:
+            ranker = RankerSpec(ranker_name, ranker_python, ranker_script,
+                                option_values, ranker_workdir)
+        except ValueError as exc:
+            parser.error(f"--memory-ranker invalid: {exc}")
     token = args.token_file.read_text(encoding="utf-8").strip()
     if len(token) < 32:
         parser.error("the token file must hold a bearer of at least 32 characters")
@@ -990,7 +1042,8 @@ def main(argv: list[str] | None = None) -> int:
         start = open_and_choose(
             args.memory_store, context=pack.context, pack_cases=pack.cases,
             pack_dir=args.pack_dir,
-            cases_by_trajectory={tid: t.case for tid, t in trajectories.items()})
+            cases_by_trajectory={tid: t.case for tid, t in trajectories.items()},
+            ranker=ranker)
         write_memory_start(args.record_dir, start)
         for line in start.lines():
             print(line, flush=True)

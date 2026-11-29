@@ -57,14 +57,17 @@ Release chain9: with --memory-store FILE (a pool store chain-memory.py
 build-pool made) one trajectory more, memory, runs the scripted case as a model
 trajectory on a fourth adapter process started with the model phase's flags
 plus --memory on --memory-store FILE, with a fake endpoint and request log of
-its own (see check_memory). Without the option the output is unchanged.
+its own (see check_memory). On line L, each --memory-ranker-arg ARG is
+appended to that fourth adapter's command line. Without the option the output
+is unchanged.
 
 Usage (Lumilake v0.1.10 venv; PGPASSFILE set for the database):
     <lumilake>/.venv/bin/python deploy/soc/stack/chain-offline-check.py \
         --lumilake-src <lumilake> --agent-src <analytics-agent>/src \
         --agent-python <python with pydantic and psycopg> \
         --pack-dir <chain pack> --dsn "host=127.0.0.1 port=... dbname=... user=..." \
-        [--text-finals <deploy/soc/stack/chain-finals>] [--memory-store <pool.sqlite>]
+        [--text-finals <deploy/soc/stack/chain-finals>] [--memory-store <pool.sqlite>] \
+        [--memory-ranker-arg <ARG> ...]
 """
 
 import argparse
@@ -276,6 +279,9 @@ def main():
                         help="a pool store built by chain-memory.py build-pool: also run the "
                              "scripted case as a model trajectory with --memory on (release "
                              "chain9)")
+    parser.add_argument("--memory-ranker-arg", action="append", default=[], metavar="ARG",
+                        help="an argument appended to the memory adapter's command line (release "
+                             "chain9, line L: the ranking process), repeatable")
     args = parser.parse_args()
 
     os.environ.setdefault("S3_ARCHIVE_PREFIX", "offline-check-archive")
@@ -894,7 +900,8 @@ def check_memory(args, work, start_adapter, stop_adapters, run_trajectory, scrip
             "memory adapter start", "plan-memory.json", "adapter-memory.log",
             ["--local-http-config", str(mem_root / "vllm" / "local-http.json"),
              "--serving-manifest", str(mem_root / "vllm" / "serving-manifest.json")]
-            + REWRITE_FLAGS + ["--memory", "on", "--memory-store", str(store)],
+            + REWRITE_FLAGS + ["--memory", "on", "--memory-store", str(store)]
+            + list(args.memory_ranker_arg),
             {"CP5105_SOC_LOCAL_KEY": model_key}, base=mem_root)
         run_trajectory(spec_entry, port, base_root=mem_root)
     finally:

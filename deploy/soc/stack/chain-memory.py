@@ -16,6 +16,8 @@ carries the tree.
 Usage:
   chain-memory.py build-pool [--agent-src DIR] --pack-dir DIR --demonstrations FILE
                              --freeze FILE --store PATH --record PATH [--expect 4]
+                             [--ranker NAME --ranker-python FILE --ranker-script FILE
+                              --ranker-workdir DIR [--ranker-option KEY=VALUE ...]]
   chain-memory.py archive [--agent-src DIR] --arm {on,off} --run-dir DIR --pack-dir DIR
                           --store PATH --export PATH --record PATH --run-label LABEL
                           [--summary FILE] [--created-at ISO]
@@ -45,6 +47,15 @@ def build_parser():
     pool.add_argument("--store", required=True)
     pool.add_argument("--record", required=True)
     pool.add_argument("--expect", type=int, default=4)
+    pool.add_argument("--ranker", metavar="NAME",
+                      help="the ranking process's name; with the four options below")
+    pool.add_argument("--ranker-python", metavar="FILE",
+                      help="the interpreter that runs the ranking script")
+    pool.add_argument("--ranker-script", metavar="FILE", help="the ranking script, one file")
+    pool.add_argument("--ranker-workdir", metavar="DIR",
+                      help="a directory the ranking process may write into")
+    pool.add_argument("--ranker-option", metavar="KEY=VALUE", action="append", default=[],
+                      help="an option for the ranking script, repeatable")
 
     archive = commands.add_parser("archive", help="one episode per trajectory of a run")
     archive.add_argument("--agent-src", help="src directory of the working tree")
@@ -83,9 +94,33 @@ def main(argv=None):
         return 2
 
     if args.command == "build-pool":
+        ranker = None
+        ranker_values = (args.ranker, args.ranker_python, args.ranker_script,
+                         args.ranker_workdir)
+        ranker_given = [value is not None for value in ranker_values]
+        if any(ranker_given) and not all(ranker_given):
+            parser.error("--ranker, --ranker-python, --ranker-script and "
+                         "--ranker-workdir go together")
+        if args.ranker_option and args.ranker is None:
+            parser.error("--ranker-option needs --ranker")
+        if args.ranker is not None:
+            options = {}
+            for text in args.ranker_option or []:
+                key, separator, value = text.partition("=")
+                if not separator or not key:
+                    parser.error("--ranker-option %r is not KEY=VALUE" % text)
+                if key in options:
+                    parser.error("--ranker-option %s given twice" % key)
+                options[key] = value
+            try:
+                ranker = memory.RankerSpec(args.ranker, args.ranker_python, args.ranker_script,
+                                           options, args.ranker_workdir)
+            except ValueError as exc:
+                parser.error("--ranker invalid: %s" % exc)
         try:
             ok, record, lines = memory.build_store(
-                args.demonstrations, args.freeze, args.pack_dir, args.store, args.expect)
+                args.demonstrations, args.freeze, args.pack_dir, args.store, args.expect,
+                ranker)
         except Exception as exc:  # build_store reports its own failures; this is a fault
             ok, record = False, {"version": memory.POOL_RECORD_VERSION, "ok": False,
                                  "reason": "INTERNAL %s" % type(exc).__name__}

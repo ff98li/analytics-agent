@@ -4,6 +4,12 @@
 # chain-text-lib.sh, so nothing here may run or read a variable at load time.
 # The switch is STACK_CHAIN_MEMORY=1; any other value, or none, is off, and
 # then every function returns at once without a file, a line or a command.
+# Release chain9, line L: STACK_CHAIN_MEMORY_RANKER names a ranking process
+# instead of the store's ranking. STACK_CHAIN_MEMORY_RANKER_PYTHON is then
+# required, STACK_CHAIN_MEMORY_RANKER_SCRIPT defaults to
+# $SCRIPT_DIR/chain-rank-<name>.py, and STACK_CHAIN_MEMORY_RANKER_OPTIONS holds
+# space-separated KEY=VALUE tokens with no white space inside a token. With the
+# ranker switch unset every function prints, runs and writes nothing new.
 # Every step is fail-soft: no function exits the run, changes pipeline_rc or
 # stop_failed, or writes outside $chain_dir/memory; a failure is a marker line.
 # No function here prints a secret. Every variable a function sets for itself
@@ -17,6 +23,10 @@ memory_setup() {
     # CHAIN9_MEMORY_SETUP_OK only when the build exits 0 and its record says so;
     # else CHAIN9_MEMORY_SKIPPED <reason> and the model phase runs without memory.
     local pack="$SCRIPT_DIR/chain-memory-pack" dir="$chain_dir/memory" store rc reason="" summary=""
+    local ranker="${STACK_CHAIN_MEMORY_RANKER:-}"
+    local ranker_python="${STACK_CHAIN_MEMORY_RANKER_PYTHON:-}"
+    local ranker_script="" ranker_options="${STACK_CHAIN_MEMORY_RANKER_OPTIONS:-}"
+    local ranker_args=() option="" value=""
     store="$dir/pool.sqlite"
     memory_ready=0
     [ "${STACK_CHAIN_MEMORY:-}" = 1 ] || return 0
@@ -32,11 +42,50 @@ memory_setup() {
             *[[:space:]]*|*[\*\?\[]*) reason=unsafe_path ;;
         esac
     fi
+    if [ -z "$reason" ] && [ -n "$ranker" ]; then
+        # The ranking process's own checks: its paths and options are handed to
+        # the adapter unquoted, and its workdirs live under $dir.
+        ranker_script="${STACK_CHAIN_MEMORY_RANKER_SCRIPT:-$SCRIPT_DIR/chain-rank-$ranker.py}"
+        for value in "$ranker" "$ranker_python" "$ranker_script" \
+                     "$dir/ranker-build" "$dir/ranker"; do
+            case "$value" in
+                *[[:space:]]*|*[\*\?\[]*) reason="${reason:-ranker_unsafe_path}" ;;
+            esac
+        done
+        if [ -z "$ranker_python" ] || [ ! -f "$ranker_python" ] || [ ! -r "$ranker_python" ]; then
+            reason="${reason:-ranker_python}"
+        fi
+        if [ ! -f "$ranker_script" ] || [ ! -r "$ranker_script" ]; then
+            reason="${reason:-ranker_script}"
+        fi
+        case "$ranker_options" in
+            *[\*\?\[]*) reason="${reason:-ranker_option}" ;;
+        esac
+        for option in $ranker_options; do
+            case "$option" in
+                *=*) [ -n "${option%%=*}" ] || reason="${reason:-ranker_option}" ;;
+                *) reason="${reason:-ranker_option}" ;;
+            esac
+        done
+        if [ -z "$reason" ] && ! { mkdir -p "$dir/ranker-build" "$dir/ranker" \
+                && chmod 700 "$dir/ranker-build" "$dir/ranker"; }; then
+            reason=ranker_dir
+        fi
+    fi
     if [ -z "$reason" ]; then
+        if [ -n "$ranker" ]; then
+            ranker_args=(--ranker "$ranker" --ranker-python "$ranker_python"
+                         --ranker-script "$ranker_script"
+                         --ranker-workdir "$dir/ranker-build")
+            for option in $ranker_options; do
+                ranker_args+=(--ranker-option "$option")
+            done
+        fi
         timeout 120 "$chain_python" "$SCRIPT_DIR/chain-memory.py" build-pool \
             --agent-src "$chain_src/src" --pack-dir "$chain_pack" \
             --demonstrations "$pack/demonstrations.json" --freeze "$pack/FREEZE.txt" \
-            --store "$store" --record "$dir/pool.json" >>"$dir/build-pool.log" 2>&1
+            --store "$store" --record "$dir/pool.json" \
+            "${ranker_args[@]+"${ranker_args[@]}"}" >>"$dir/build-pool.log" 2>&1
         rc=$?
         case "$rc" in
             0)
@@ -76,9 +125,20 @@ print("demos=%d content_sha256=%s" % (demos, content))' "$dir/pool.json" 2>/dev/
 memory_args() {
     # The model phase's two adapter options, or nothing. chain-run.sh puts the
     # output unquoted on the adapter's command line, so it prints nothing else.
+    # With STACK_CHAIN_MEMORY_RANKER set (memory_ready then means its build
+    # passed) it also prints that process's options, one word each.
+    local ranker="${STACK_CHAIN_MEMORY_RANKER:-}"
+    local ranker_python="${STACK_CHAIN_MEMORY_RANKER_PYTHON:-}"
+    local ranker_script="" ranker_options="${STACK_CHAIN_MEMORY_RANKER_OPTIONS:-}" option=""
     [ "${STACK_CHAIN_MEMORY:-}" = 1 ] || return 0
     [ "${memory_ready:-0}" = 1 ] || return 0
     printf '%s\n' "--memory on --memory-store $chain_dir/memory/pool.sqlite"
+    [ -n "$ranker" ] || return 0
+    ranker_script="${STACK_CHAIN_MEMORY_RANKER_SCRIPT:-$SCRIPT_DIR/chain-rank-$ranker.py}"
+    printf '%s\n' "--memory-ranker $ranker --memory-ranker-python $ranker_python --memory-ranker-script $ranker_script --memory-ranker-workdir $chain_dir/memory/ranker"
+    for option in $ranker_options; do
+        printf '%s\n' "--memory-ranker-option $option"
+    done
 }
 
 memory_archive() {

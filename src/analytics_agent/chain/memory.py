@@ -12,6 +12,12 @@ adapter:
 - start-up retrieval (``open_and_choose``): the store is opened, read once per
   trajectory and closed before the adapter serves; every failure ends in "no
   example" with the reason recorded, never in an exception;
+- the ranking process (``RankerSpec``, ``run_ranker``): one call per privacy
+  scope of a standalone script that ranks the eligible episodes for the
+  requests on standard input and answers their scores (protocol
+  ``chain9-rank/v1``); ``open_and_choose`` and ``build_store`` use it instead
+  of the store's ranking when one is given, and a failed call is "no example",
+  never a fallback to the store;
 - the block (``render_block``, ``block_for_step``): one JSON line under the key
   ``worked_example`` of the step's user message, at most
   ``MEMORY_BLOCK_MAX_BYTES`` added bytes, never shortened;
@@ -28,9 +34,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
+import subprocess
 import sys
+import time
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -52,6 +61,13 @@ MEMORY_BLOCK_MAX_BYTES = 3000
 MEMORY_TENANT = "cp5105-chain"
 MEMORY_RETRIEVE_LIMIT = 100
 RANKING_KEPT = 4
+# The ranking process of release chain9: one file, one call per scope.
+RANK_PROTOCOL_VERSION = "chain9-rank/v1"
+RANKER_TIMEOUT_SECONDS = 60
+RANKER_OUTPUT_MAX_BYTES = 1048576
+RANKER_BACKEND_MAX_BYTES = 4000
+RANKER_DETAIL_KEYS = 8
+RANKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 DEMO_KIND = "chain-demonstration"
 DEMO_ATTRIBUTES_VERSION = "chain9-demonstration/v1"
 DEMO_COLLECTION_SCHEMA = "chain-demonstration-collection/v1"
@@ -572,6 +588,285 @@ def demonstration_from_episode(
                          structure if isinstance(structure, str) else None, steps), None
 
 
+# -- the ranking process (chain9-rank/v1) --------------------------------------------
+
+@dataclass(frozen=True)
+class RankerSpec:
+    """One ranking process: the interpreter, the script, its options and a
+    directory it may write into.  The name is the ``--memory-ranker`` value."""
+
+    name: str
+    python: str
+    script: str
+    options: Mapping[str, str]
+    workdir: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not RANKER_NAME_RE.fullmatch(self.name):
+            raise ValueError("ranker name")
+        for field_name in ("python", "script", "workdir"):
+            value = getattr(self, field_name)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"ranker {field_name}")
+        if not isinstance(self.options, Mapping):
+            raise ValueError("ranker options")
+        for key, value in self.options.items():
+            if not isinstance(key, str) or not key or not isinstance(value, str):
+                raise ValueError("ranker option")
+
+
+@dataclass(frozen=True)
+class RankerAnswer:
+    """A validated answer of the protocol: per query id the items as
+    (episode id, score or None, detail or None), and the backend object."""
+
+    rankings: Mapping[str, tuple[tuple[str, float | None, Mapping[str, float] | None], ...]]
+    backend: Mapping[str, Any]
+    seconds: float
+
+
+def ranker_environment(workdir: Path | str) -> dict[str, str]:
+    """The environment of 4.4, and nothing of the caller's, for the ranking process."""
+
+    work = str(workdir)
+    proxy = "http://127.0.0.1:9"
+    return {
+        "PATH": "/usr/bin:/bin",
+        "HOME": work,
+        "TMPDIR": f"{work}/tmp",
+        "LANG": "C",
+        "MEM0_TELEMETRY": "false",
+        "MEM0_DIR": f"{work}/mem0",
+        "HF_HOME": f"{work}/hf",
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+        "LANGSMITH_TRACING": "false",
+        "LANGSMITH_TRACING_V2": "false",
+        "LANGCHAIN_TRACING": "false",
+        "LANGCHAIN_TRACING_V2": "false",
+        "DO_NOT_TRACK": "1",
+        "TOKENIZERS_PARALLELISM": "false",
+        "OMP_NUM_THREADS": "1",
+        "HTTP_PROXY": proxy,
+        "http_proxy": proxy,
+        "HTTPS_PROXY": proxy,
+        "https_proxy": proxy,
+        "ALL_PROXY": proxy,
+        "all_proxy": proxy,
+        "NO_PROXY": "",
+        "no_proxy": "",
+    }
+
+
+def _write_ranker_stderr(workdir: Path, number: int, data: bytes | None) -> None:
+    try:
+        path = Path(workdir) / f"ranker-{number}.stderr"
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:
+            handle.write(data or b"")
+    except Exception:
+        pass
+
+
+def _utf8_text(value: Any) -> bool:
+    """A string a UTF-8 record can hold; a lone surrogate from an escape cannot."""
+
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _rank_number(value: Any) -> bool:
+    """A JSON number the records can keep and the score lines can print: an int
+    or float whose float value is finite (a 401-digit integer is not)."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return False
+    return math.isfinite(number)
+
+
+def _ranker_backend_ok(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, str):
+        return _utf8_text(value)
+    return _rank_number(value)
+
+
+def _ranker_program(value: str) -> str:
+    """An interpreter or script path made absolute against the caller's
+    directory; a bare name (no separator) is left for the child's PATH lookup.
+    The ranking process runs in its own working directory, so a relative path
+    must not be resolved from there."""
+
+    if not value:
+        return value
+    if os.path.isabs(value):
+        return value
+    if os.sep in value:
+        return os.path.join(os.getcwd(), value)
+    return value
+
+
+def _check_ranker_answer(payload: Mapping[str, Any], items: Sequence[tuple[str, str]],
+                         queries: Sequence[tuple[str, str]], seconds: float
+                         ) -> tuple[RankerAnswer | None, str | None]:
+    """Check an answer against 4.3 in full; the answer or the failure reason.
+    Never raises: a shape the checks cannot read is BAD_SHAPE."""
+
+    try:
+        if payload.get("version") != RANK_PROTOCOL_VERSION:
+            return None, "BAD_VERSION"
+        item_ids = [item_id for item_id, _text in items]
+        item_set = set(item_ids)
+        query_ids = [query_id for query_id, _text in queries]
+        query_set = set(query_ids)
+        raw_rankings = payload.get("rankings")
+        if not isinstance(raw_rankings, Mapping):
+            return None, "BAD_SHAPE"
+        if set(raw_rankings) != query_set:
+            return None, "QUERY_IDS"
+        rankings: dict[str, tuple[tuple[str, float | None, Mapping[str, float] | None], ...]] = {}
+        for query_id in query_ids:
+            entries = raw_rankings[query_id]
+            if not isinstance(entries, list):
+                return None, "BAD_SHAPE"
+            parsed: list[tuple[str, float | None, Mapping[str, float] | None]] = []
+            for entry in entries:
+                if not isinstance(entry, Mapping) or set(entry) - {"id", "score", "detail"}:
+                    return None, "BAD_SHAPE"
+                if "id" not in entry or "score" not in entry:
+                    return None, "BAD_SHAPE"
+                episode_id = entry["id"]
+                if not isinstance(episode_id, str):
+                    return None, "BAD_SHAPE"
+                score = entry["score"]
+                if score is not None and not _rank_number(score):
+                    return None, "BAD_SCORE"
+                detail = None
+                if "detail" in entry:
+                    # An explicit null is not an absent detail: the key was given
+                    # and its shape is checked like any other value.
+                    detail = entry["detail"]
+                    if not isinstance(detail, Mapping) or len(detail) > RANKER_DETAIL_KEYS:
+                        return None, "BAD_SHAPE"
+                    for key, value in detail.items():
+                        if not _utf8_text(key) or not _rank_number(value):
+                            return None, "BAD_SHAPE"
+                    detail = dict(detail)
+                parsed.append((episode_id, score, detail))
+            ranking_ids = [episode_id for episode_id, _score, _detail in parsed]
+            if len(ranking_ids) != len(item_ids) or set(ranking_ids) != item_set:
+                return None, "ITEM_IDS"
+            rankings[query_id] = tuple(parsed)
+        backend = payload.get("backend")
+        if not isinstance(backend, Mapping):
+            return None, "BAD_BACKEND"
+        for key, value in backend.items():
+            if not _utf8_text(key) or not _ranker_backend_ok(value):
+                return None, "BAD_BACKEND"
+        try:
+            compact = json.dumps(dict(backend), ensure_ascii=False, separators=(",", ":"),
+                                 allow_nan=False)
+            size = len(compact.encode("utf-8"))
+        except Exception:
+            return None, "BAD_BACKEND"
+        if size > RANKER_BACKEND_MAX_BYTES:
+            return None, "BAD_BACKEND"
+        return RankerAnswer(rankings, dict(backend), seconds), None
+    except Exception:
+        return None, "BAD_SHAPE"
+
+
+def run_ranker(spec: RankerSpec, items: Sequence[tuple[str, str]],
+               queries: Sequence[tuple[str, str]], *, number: int | None = None
+               ) -> tuple[RankerAnswer | None, str | None, float]:
+    """Run the ranking process once.  Returns the answer or one failure reason,
+    and the seconds the call took; it never raises.  The reason is one of
+    SPAWN, TIMEOUT, EXIT_<code>, OUTPUT_TOO_LARGE, NOT_JSON, BAD_SHAPE,
+    BAD_VERSION, QUERY_IDS, ITEM_IDS, BAD_SCORE, BAD_BACKEND.  The process's
+    standard error goes to workdir/ranker-<n>.stderr: n is ``number`` when the
+    caller knows its start (open_and_choose and build_store pass the call's
+    place from 1); without it the files already there are counted."""
+
+    try:
+        workdir = Path(spec.workdir).resolve()
+        workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(workdir, 0o700)
+        (workdir / "tmp").mkdir(mode=0o700, exist_ok=True)
+        os.chmod(workdir / "tmp", 0o700)
+        request = {
+            "version": RANK_PROTOCOL_VERSION,
+            "items": [{"id": item_id, "text": text} for item_id, text in items],
+            "queries": [{"id": query_id, "text": text} for query_id, text in queries],
+            "options": dict(spec.options),
+        }
+        stdin = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except Exception:
+        return None, "SPAWN", 0.0
+    if number is None:
+        try:
+            number = 1 + len(list(workdir.glob("ranker-*.stderr")))
+        except Exception:
+            number = 1
+    started = time.monotonic()
+    try:
+        completed = subprocess.run(
+            [_ranker_program(spec.python), "-I", "-X", "utf8", "-B",
+             _ranker_program(spec.script)],
+            input=stdin, cwd=str(workdir), env=ranker_environment(workdir),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=RANKER_TIMEOUT_SECONDS,
+            check=False)
+    except subprocess.TimeoutExpired as exc:
+        seconds = time.monotonic() - started
+        _write_ranker_stderr(workdir, number,
+                             exc.stderr if isinstance(exc.stderr, (bytes, bytearray)) else None)
+        return None, "TIMEOUT", seconds
+    except Exception:
+        return None, "SPAWN", time.monotonic() - started
+    seconds = time.monotonic() - started
+    _write_ranker_stderr(workdir, number, completed.stderr)
+    if completed.returncode != 0:
+        return None, f"EXIT_{completed.returncode}", seconds
+    stdout = completed.stdout if isinstance(completed.stdout, (bytes, bytearray)) else b""
+    if len(stdout) > RANKER_OUTPUT_MAX_BYTES:
+        return None, "OUTPUT_TOO_LARGE", seconds
+    try:
+        payload = json.loads(bytes(stdout).decode("utf-8"))
+    except Exception:
+        return None, "NOT_JSON", seconds
+    if not isinstance(payload, Mapping):
+        return None, "BAD_SHAPE", seconds
+    answer, reason = _check_ranker_answer(payload, items, queries, seconds)
+    return answer, reason, seconds
+
+
+def ranker_record(spec: RankerSpec, calls: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The ``ranker`` key of memory.json and pool.json, with its calls."""
+
+    try:
+        script_sha256 = _sha256_file(Path(_ranker_program(spec.script)))
+    except Exception:
+        script_sha256 = None
+    return {
+        "name": spec.name,
+        "protocol": RANK_PROTOCOL_VERSION,
+        "python": spec.python,
+        "script": spec.script,
+        "script_sha256": script_sha256,
+        "options": dict(spec.options),
+        "calls": [dict(call) for call in calls],
+    }
+
+
 # -- choices -------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -585,7 +880,8 @@ class MemoryChoice:
     union: int | None = None
     candidates: int = 0
     filtered: tuple[tuple[str, str], ...] = ()
-    ranking: tuple[tuple[str, int, int, float], ...] = ()
+    ranking: tuple[tuple[str, int | None, int | None, float], ...] = ()
+    details: tuple[tuple[str, Mapping[str, float]], ...] = ()
 
     @classmethod
     def missing(cls, trajectory_id: str) -> "MemoryChoice":
@@ -597,6 +893,14 @@ class MemoryChoice:
 
     def record(self) -> dict[str, Any]:
         demo = self.demonstration
+        detail_by_id = dict(self.details)
+        ranking = []
+        for episode_id, matched, union, score in self.ranking:
+            entry: dict[str, Any] = {"episode_id": episode_id, "matched": matched,
+                                     "union": union, "score": score}
+            if episode_id in detail_by_id:
+                entry["detail"] = dict(detail_by_id[episode_id])
+            ranking.append(entry)
         return {
             "version": MEMORY_VERSION,
             "status": self.status,
@@ -608,8 +912,7 @@ class MemoryChoice:
             "steps_in_example": len(demo.steps) if demo is not None else None,
             "candidates": self.candidates,
             "filtered": [{"episode_id": e, "reason": r} for e, r in self.filtered],
-            "ranking": [{"episode_id": e, "matched": m, "union": u, "score": s}
-                        for e, m, u, s in self.ranking],
+            "ranking": ranking,
         }
 
 
@@ -624,9 +927,10 @@ class MemoryStart:
     context_sha256: str | None
     choices: Mapping[str, MemoryChoice] = field(default_factory=dict)
     version: str = MEMORY_VERSION
+    ranker: Mapping[str, Any] | None = None
 
     def record(self) -> dict[str, Any]:
-        return {
+        value = {
             "version": self.version,
             "store_path": self.store_path,
             "store_status": self.store_status,
@@ -637,6 +941,10 @@ class MemoryStart:
             "context_sha256": self.context_sha256,
             "choices": {tid: choice.record() for tid, choice in self.choices.items()},
         }
+        # The key appears only when a ranking process was given (design 3.6).
+        if self.ranker is not None:
+            value["ranker"] = dict(self.ranker)
+        return value
 
     def lines(self) -> list[str]:
         if self.store_status == "read":
@@ -651,12 +959,28 @@ class MemoryStart:
         else:
             head = f"chain-adapter memory on: store {self.store_status} ({self.store_reason})"
         lines = [head]
+        ranker_name = None if self.ranker is None else str(self.ranker.get("name"))
+        if self.ranker is not None:
+            for call in self.ranker.get("calls") or ():
+                if call.get("status") == "ok":
+                    lines.append(
+                        f"chain-adapter memory: ranker {ranker_name} ok, {call.get('items')} items, "
+                        f"{call.get('queries')} queries, {float(call.get('seconds') or 0.0):.3f} s")
+                else:
+                    lines.append(f"chain-adapter memory: ranker {ranker_name} failed "
+                                 f"({call.get('reason')})")
         for tid, choice in self.choices.items():
             if choice.status == "chosen" and choice.demonstration is not None:
-                lines.append(
-                    f"chain-adapter memory: {tid} example {choice.demonstration.demo_id} "
-                    f"(score {choice.score:.6f}, {choice.matched} of {choice.union} tokens, "
-                    f"{choice.candidates} candidates, {len(choice.filtered)} filtered)")
+                if ranker_name is None:
+                    lines.append(
+                        f"chain-adapter memory: {tid} example {choice.demonstration.demo_id} "
+                        f"(score {choice.score:.6f}, {choice.matched} of {choice.union} tokens, "
+                        f"{choice.candidates} candidates, {len(choice.filtered)} filtered)")
+                else:
+                    lines.append(
+                        f"chain-adapter memory: {tid} example {choice.demonstration.demo_id} "
+                        f"(score {choice.score:.6f} by {ranker_name}, "
+                        f"{choice.candidates} candidates, {len(choice.filtered)} filtered)")
             else:
                 lines.append(f"chain-adapter memory: {tid} no example ({choice.reason})")
         return lines
@@ -664,12 +988,42 @@ class MemoryStart:
 
 def _choose(store: Any, trajectory_id: str, case: GenerationInput, *, context: ContextPackage,
             pack_case_ids: Any, pack_requests: Sequence[str], context_hash: str,
-            filter_query_text: str) -> MemoryChoice:
+            filter_query_text: str,
+            ranked: Sequence[tuple[Any, float | None, Mapping[str, float] | None]] | None = None,
+            ) -> MemoryChoice:
     """One retrieval and the chain filter; exceptions other than the two named
-    steps propagate to the caller, which records MEMORY_INTERNAL_ERROR."""
+    steps propagate to the caller, which records MEMORY_INTERNAL_ERROR.
+
+    ``ranked`` is a ranking process's answer for this trajectory: the eligible
+    episodes as (episode, score or None, detail or None) in the answer's order.
+    With it the store is not read and ``matched`` and ``union`` stay None."""
 
     from analytics_agent.learning import MemoryQuery
     from analytics_agent.learning.sqlite_store import tokenize
+
+    if ranked is not None:
+        scored = [(episode, score) for episode, score, _detail in ranked if score is not None]
+        scored.sort(key=lambda pair: (-pair[1], pair[0].episode_id))
+        kept = scored[:RANKING_KEPT]
+        ranking = tuple((episode.episode_id, None, None, score) for episode, score in kept)
+        detail_by_id = {episode.episode_id: detail for episode, _score, detail in ranked
+                        if detail is not None}
+        details = tuple((episode.episode_id, detail_by_id[episode.episode_id])
+                        for episode, _score in kept if episode.episode_id in detail_by_id)
+        if not scored:
+            return MemoryChoice.none(trajectory_id, "NO_MATCH", ranking=ranking)
+        filtered: list[tuple[str, str]] = []
+        for episode, score in scored:
+            demo, reason = demonstration_from_episode(
+                episode, pack_case_ids=pack_case_ids, pack_requests=pack_requests,
+                context_hash=context_hash, query_text=filter_query_text)
+            if demo is None:
+                filtered.append((episode.episode_id, str(reason)))
+                continue
+            return MemoryChoice(trajectory_id, "chosen", None, demo, score, None, None,
+                                len(scored), tuple(filtered), ranking, details)
+        return MemoryChoice.none(trajectory_id, "NO_DEMONSTRATION", candidates=len(scored),
+                                 filtered=tuple(filtered), ranking=ranking, details=details)
 
     try:
         query = MemoryQuery(query_text=case.request, tenant_id=MEMORY_TENANT,
@@ -716,12 +1070,18 @@ def open_and_choose(
     pack_cases: Mapping[str, GenerationInput],
     pack_dir: Path | str,
     cases_by_trajectory: Mapping[str, GenerationInput],
+    ranker: RankerSpec | None = None,
 ) -> MemoryStart:
     """Open the store, choose at most one demonstration per trajectory (in the
-    mapping's order), close the store.  Never raises: every failure gives each
-    trajectory still open "no example" with the reason."""
+    mapping's order), close the store.  With a ranker the choice comes from one
+    call of the ranking process per privacy scope, in sorted scope order, and
+    the store is read for its eligible episodes only; a failed call gives every
+    trajectory of its scope "no example" with RANKER_FAILED:<reason>.
+    Never raises: every failure gives each trajectory still open "no example"
+    with the reason."""
 
     trajectory_ids = list(cases_by_trajectory)
+    calls: list[dict[str, Any]] = []
 
     def finish(status: str, reason: str, *, before: str | None = None,
                after: str | None = None, context_hash: str | None = None,
@@ -732,8 +1092,9 @@ def open_and_choose(
             if tid not in chosen:
                 chosen[tid] = MemoryChoice.none(tid, reason)
         ordered = {tid: chosen[tid] for tid in trajectory_ids}
+        record = None if ranker is None else ranker_record(ranker, calls)
         return MemoryStart(str(store_path), status, reason, before, after, in_scope,
-                           context_hash, ordered)
+                           context_hash, ordered, ranker=record)
 
     try:
         path = Path(store_path)
@@ -767,6 +1128,7 @@ def open_and_choose(
         pack_case_ids = frozenset(pack_cases)
         pack_requests = [case.request for case in pack_cases.values()]
         try:
+            scopes: list[str] = []
             try:
                 scopes = sorted({privacy_scope(case) for case in cases_by_trajectory.values()})
                 in_scope = sum(store.count_episodes(
@@ -775,16 +1137,62 @@ def open_and_choose(
             except Exception as exc:
                 in_scope = None
                 store_reason = f"STORE_COUNT_FAILED:{type(exc).__name__}"
-            for tid in trajectory_ids:
-                try:
-                    choices[tid] = _choose(
-                        store, tid, cases_by_trajectory[tid], context=context,
-                        pack_case_ids=pack_case_ids, pack_requests=pack_requests,
-                        context_hash=context_hash,
-                        filter_query_text=cases_by_trajectory[tid].request)
-                except Exception as exc:
-                    choices[tid] = MemoryChoice.none(
-                        tid, f"MEMORY_INTERNAL_ERROR:{type(exc).__name__}")
+            if ranker is None:
+                for tid in trajectory_ids:
+                    try:
+                        choices[tid] = _choose(
+                            store, tid, cases_by_trajectory[tid], context=context,
+                            pack_case_ids=pack_case_ids, pack_requests=pack_requests,
+                            context_hash=context_hash,
+                            filter_query_text=cases_by_trajectory[tid].request)
+                    except Exception as exc:
+                        choices[tid] = MemoryChoice.none(
+                            tid, f"MEMORY_INTERNAL_ERROR:{type(exc).__name__}")
+            else:
+                ranked: dict[str, tuple[tuple[Any, float | None,
+                                              Mapping[str, float] | None], ...]] = {}
+                episodes: dict[str, Any] = {}
+                for scope in scopes:
+                    tids = [tid for tid in trajectory_ids
+                            if privacy_scope(cases_by_trajectory[tid]) == scope]
+                    eligible = eligible_episodes(path, context=context, scope=scope)
+                    for episode in eligible:
+                        episodes[episode.episode_id] = episode
+                    items = [(episode.episode_id, episode.retrieval_text)
+                             for episode in eligible]
+                    queries = [(tid, cases_by_trajectory[tid].request) for tid in tids]
+                    answer, reason, seconds = run_ranker(ranker, items, queries,
+                                                          number=len(calls) + 1)
+                    calls.append({
+                        "scope": scope,
+                        "status": "ok" if answer is not None else "failed",
+                        "reason": reason,
+                        "seconds": seconds,
+                        "items": len(items),
+                        "queries": len(queries),
+                        "backend": None if answer is None else dict(answer.backend),
+                    })
+                    if answer is None:
+                        for tid in tids:
+                            choices[tid] = MemoryChoice.none(tid, f"RANKER_FAILED:{reason}")
+                    else:
+                        for tid in tids:
+                            ranked[tid] = tuple(
+                                (episodes[item_id], score, detail)
+                                for item_id, score, detail in answer.rankings[tid])
+                for tid in trajectory_ids:
+                    if tid in choices:
+                        continue
+                    try:
+                        choices[tid] = _choose(
+                            store, tid, cases_by_trajectory[tid], context=context,
+                            pack_case_ids=pack_case_ids, pack_requests=pack_requests,
+                            context_hash=context_hash,
+                            filter_query_text=cases_by_trajectory[tid].request,
+                            ranked=ranked[tid])
+                    except Exception as exc:
+                        choices[tid] = MemoryChoice.none(
+                            tid, f"MEMORY_INTERNAL_ERROR:{type(exc).__name__}")
         finally:
             try:
                 store.close()
@@ -797,7 +1205,7 @@ def open_and_choose(
         start = finish("read", "MEMORY_INTERNAL_ERROR:Unknown", before=before, after=after,
                        context_hash=context_hash, in_scope=in_scope, choices=choices)
         return MemoryStart(start.store_path, "read", store_reason, before, after, in_scope,
-                           context_hash, start.choices)
+                           context_hash, start.choices, ranker=start.ranker)
     except Exception as exc:
         return finish("failed", f"MEMORY_INTERNAL_ERROR:{type(exc).__name__}")
 
@@ -899,12 +1307,32 @@ def store_payloads(store_path: Path, where: str = "", params: tuple = ()) -> lis
     return [(str(a), str(b)) for a, b in rows]
 
 
+def eligible_episodes(store_path: Path, *, context: ContextPackage,
+                      scope: str | None = None) -> list[Any]:
+    """The episodes ``SQLiteMemoryStore.retrieve`` may score, in episode_id order.
+
+    The conditions are the store's: tenant, catalog version, disposition
+    generate, split train, retrieval eligible, and the privacy scope when one is
+    given.  Unlike ``retrieve`` it does not drop episodes that share no token
+    with a query: a ranking process ranks all of them and answers null."""
+
+    from analytics_agent.learning import LearningEpisode
+
+    clauses = ["tenant_id = ?", "catalog_version = ?", "disposition = ?",
+               "split = 'train'", "retrieval_eligible = 1"]
+    params: list[Any] = [MEMORY_TENANT, catalog_version(context), "generate"]
+    if scope is not None:
+        clauses.insert(1, "privacy_scope = ?")
+        params.insert(1, scope)
+    rows = store_payloads(store_path, " AND ".join(clauses), tuple(params))
+    return [LearningEpisode.from_dict(json.loads(payload)) for _episode_id, payload in rows]
+
+
 def episodes_sha256(store_path: Path) -> str:
     """sha256 over the episodes' payload_json in episode_id order, one per line.
 
     It depends on the stored content only, not on the file's bytes (SQLite's
     header records the library version), so it compares between machines."""
-
     return _sha256_text("\n".join(payload for _, payload in store_payloads(store_path)))
 
 
@@ -989,12 +1417,14 @@ def build_store(
     pack_dir: Path | str,
     store_path: Path | str,
     expect: int = 4,
+    ranker: RankerSpec | None = None,
 ) -> tuple[bool, dict[str, Any], list[str]]:
     """The pool build: check the demonstrations data, write the store, read it
     back and query every development request.  Returns (ok, record, marker
     lines); on the first failure the record has ok false, one
     ``MEMORY_STORE_FAIL`` line ends the lines, and only files this call
-    created are removed."""
+    created are removed.  With a ranker the self-retrieval check and the table
+    of development requests are made through one call of the ranking process."""
 
     demonstrations_path, freeze_path = Path(demonstrations_path), Path(freeze_path)
     pack_dir, store_path = Path(pack_dir), Path(store_path)
@@ -1009,6 +1439,10 @@ def build_store(
         "self_retrieval": {}, "blocks": {}, "dev_queries": {},
         "episodes_sha256": None, "content_sha256": None, "store_sha256": None,
     }
+    ranker_calls: list[dict[str, Any]] = []
+    if ranker is not None:
+        record["ranker"] = ranker_record(ranker, ranker_calls)
+    ranked: dict[str, tuple[tuple[Any, float | None, Mapping[str, float] | None], ...]] = {}
 
     def fail(reason: str, detail: str | None = None) -> tuple[bool, dict[str, Any], list[str]]:
         text = reason if not detail else f"{reason} {detail}"
@@ -1177,6 +1611,44 @@ def build_store(
     except Exception as exc:
         return fail("STORE_WRITE", type(exc).__name__)
 
+    # 5b. With a ranker: one call for the self-retrieval check and the table of
+    # development requests together.  Two calls of 60 seconds would meet the
+    # timeout 120 around build-pool, and a failure would read as a timeout
+    # instead of a ranking reason.  The one call is a scope's ranking, so the
+    # demonstrations and the development cases must share that privacy scope;
+    # otherwise the build refuses instead of recording an example that the
+    # adapter's own per-scope retrieval could never choose.
+    if ranker is not None:
+        scopes = sorted({privacy_scope(cases[entry["demo_id"]]) for entry in entries}
+                        | {privacy_scope(case) for case in pack.dev_cases})
+        if len(scopes) != 1:
+            return fail("RANKER_SCOPE", ",".join(scopes))
+        try:
+            eligible = eligible_episodes(temporary, context=pack.context, scope=scopes[0])
+        except Exception as exc:
+            return fail("RANKER_EPISODES", type(exc).__name__)
+        episodes_by_id = {episode.episode_id: episode for episode in eligible}
+        items = [(episode.episode_id, episode.retrieval_text) for episode in eligible]
+        queries = ([(entry["demo_id"], cases[entry["demo_id"]].request) for entry in entries]
+                   + [(case.case_id, case.request) for case in pack.dev_cases])
+        answer, reason, seconds = run_ranker(ranker, items, queries,
+                                             number=len(ranker_calls) + 1)
+        ranker_calls.append({
+            "scope": scopes[0],
+            "status": "ok" if answer is not None else "failed",
+            "reason": reason,
+            "seconds": seconds,
+            "items": len(items),
+            "queries": len(queries),
+            "backend": None if answer is None else dict(answer.backend),
+        })
+        record["ranker"] = ranker_record(ranker, ranker_calls)
+        if answer is None:
+            return fail(f"RANKER_FAILED:{reason}")
+        for query_id, ranking in answer.rankings.items():
+            ranked[query_id] = tuple((episodes_by_id[item_id], score, detail)
+                                     for item_id, score, detail in ranking)
+
     # 6. Self-retrieval through the store and the chain filter.
     pack_case_ids = frozenset(pack.cases)
     pack_requests = [case.request for case in pack.cases.values()]
@@ -1192,7 +1664,8 @@ def build_store(
                 choice = _choose(store, demo_id, cases[demo_id], context=pack.context,
                                  pack_case_ids=pack_case_ids, pack_requests=pack_requests,
                                  context_hash=pack.context_sha256,
-                                 filter_query_text=_SELF_QUERY_SENTINEL)
+                                 filter_query_text=_SELF_QUERY_SENTINEL,
+                                 ranked=None if ranker is None else ranked[demo_id])
             except Exception as exc:
                 return fail("SELF_RETRIEVAL", f"{demo_id} {type(exc).__name__}")
             if (choice.status != "chosen" or choice.demonstration is None
@@ -1262,14 +1735,29 @@ def build_store(
     except Exception as exc:
         return fail("STORE_RENAME", type(exc).__name__)
 
-    # 10. Every development request, through the adapter's own path.
-    start = open_and_choose(store_path, context=pack.context, pack_cases=pack.cases,
-                            pack_dir=pack_dir,
-                            cases_by_trajectory={case.case_id: case for case in pack.dev_cases})
-    if start.store_status != "read":
-        return fail("DEV_QUERY", f"store {start.store_reason}")
+    # 10. Every development request, through the adapter's own path.  With a
+    # ranker the table reads the answer of 5b's one call; the store is not
+    # queried a second time.
+    if ranker is None:
+        start = open_and_choose(
+            store_path, context=pack.context, pack_cases=pack.cases, pack_dir=pack_dir,
+            cases_by_trajectory={case.case_id: case for case in pack.dev_cases})
+        if start.store_status != "read":
+            return fail("DEV_QUERY", f"store {start.store_reason}")
+        dev_choices = start.choices
+    else:
+        dev_choices = {}
+        for case in pack.dev_cases:
+            try:
+                dev_choices[case.case_id] = _choose(
+                    None, case.case_id, case, context=pack.context,
+                    pack_case_ids=pack_case_ids, pack_requests=pack_requests,
+                    context_hash=pack.context_sha256,
+                    filter_query_text=case.request, ranked=ranked[case.case_id])
+            except Exception as exc:
+                return fail("DEV_QUERY", f"{case.case_id} {type(exc).__name__}")
     demo_ids = set(record["episode_ids"])
-    for case_id, choice in start.choices.items():
+    for case_id, choice in dev_choices.items():
         named = [entry[0] for entry in choice.ranking] + [entry[0] for entry in choice.filtered]
         if any(episode_id not in demo_ids for episode_id in named):
             return fail("DEV_QUERY", case_id)

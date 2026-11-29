@@ -376,3 +376,204 @@ def test_archive_with_a_summary(tmp_path: Path) -> None:
     exported = [json.loads(line) for line in
                 (tmp_path / "b" / "episodes.jsonl").read_text("utf-8").splitlines()]
     assert all(e["attributes"]["summary"] is None for e in exported)
+
+
+# -- the ranking process on build-pool's command line (release chain9, line L) -----
+
+RANKER_FIXTURE = FIXTURES / "fake-ranker.py"
+SELF_SCORES = ("scores=demo-v01-zza-july-swing:demo-v01-zza-july-swing:1.0,"
+               "demo-v01-zzb-pair-bars:demo-v01-zzb-pair-bars:1.0")
+
+
+def with_ranker(tmp_path: Path, *options: str) -> list[str]:
+    args = ["--ranker", "fake", "--ranker-python", sys.executable,
+            "--ranker-script", str(RANKER_FIXTURE),
+            "--ranker-workdir", str(tmp_path / "ranker")]
+    for option in options:
+        args += ["--ranker-option", option]
+    return args
+
+
+def build_pool_with(tmp_path: Path, *extra: str) -> tuple[subprocess.CompletedProcess, Path, Path]:
+    collection = json.loads((FIXTURES / "demonstrations.json").read_text("utf-8"))
+    data, freeze = collection_files(tmp_path, collection)
+    store, record = tmp_path / "pool.sqlite", tmp_path / "pool.json"
+    result = run("build-pool", "--pack-dir", str(PACK_DIR), "--demonstrations", str(data),
+                 "--freeze", str(freeze), "--store", str(store), "--record", str(record),
+                 "--expect", "2", *extra, cwd=tmp_path)
+    return result, store, record
+
+
+def test_build_pool_with_a_ranker(tmp_path: Path) -> None:
+    require_pack()
+    result, store, record = build_pool_with(tmp_path, *with_ranker(tmp_path, SELF_SCORES))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert lines(result, "MEMORY_STORE_SELF ") == [
+        "MEMORY_STORE_SELF demo-v01-zza-july-swing rank=1 score=1.000",
+        "MEMORY_STORE_SELF demo-v01-zzb-pair-bars rank=1 score=1.000"]
+    written = json.loads(record.read_text("utf-8"))
+    ranker_record = written["ranker"]
+    (call,) = ranker_record["calls"]
+    assert (call["status"], call["reason"], call["items"], call["queries"]) == (
+        "ok", None, 2, 6)
+    assert call["backend"]["name"] == "fake"
+    assert written["self_retrieval"] == {"demo-v01-zza-july-swing": 1,
+                                        "demo-v01-zzb-pair-bars": 1}
+    assert all(value["matched"] is None and value["union"] is None
+               for value in written["dev_queries"].values())
+    assert len(lines(result, "MEMORY_STORE_DEV ")) == 4
+    assert store.exists()
+
+
+def test_build_pool_without_a_ranker_has_no_ranker_key(tmp_path: Path) -> None:
+    require_pack()
+    result, _store, record = build_pool_with(tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ranker" not in json.loads(record.read_text("utf-8"))
+
+
+def test_build_pool_with_a_failing_ranker(tmp_path: Path) -> None:
+    require_pack()
+    result, store, record = build_pool_with(tmp_path, *with_ranker(tmp_path, "mode=exit3"))
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert lines(result, "MEMORY_STORE_FAIL ") == ["MEMORY_STORE_FAIL RANKER_FAILED:EXIT_3"]
+    written = json.loads(record.read_text("utf-8"))
+    assert written["ok"] is False
+    assert written["ranker"]["calls"][0]["status"] == "failed"
+    assert not store.exists()
+
+
+@pytest.mark.parametrize("extra", [
+    ["--ranker", "fake"],
+    ["--ranker-python", sys.executable],
+    ["--ranker", "fake", "--ranker-python", sys.executable],
+    ["--ranker-option", "mode=ok"],
+], ids=["name-only", "python-only", "two-of-four", "option-only"])
+def test_build_pool_ranker_arguments_are_all_or_none(tmp_path: Path, extra: list[str]) -> None:
+    require_pack()
+    result, store, _record = build_pool_with(tmp_path, *extra)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert not store.exists()
+
+
+def test_build_pool_refuses_a_malformed_ranker_option(tmp_path: Path) -> None:
+    require_pack()
+    result, store, _record = build_pool_with(tmp_path, *with_ranker(tmp_path, "nonsense"))
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert not store.exists()
+
+
+def test_build_pool_refuses_an_invalid_ranker_name(tmp_path: Path) -> None:
+    require_pack()
+    args = with_ranker(tmp_path, "mode=ok")
+    args[args.index("fake")] = "Fake"
+    result, store, _record = build_pool_with(tmp_path, *args)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert not store.exists()
+
+
+# -- chain-memory-lib.sh: the ranker's lines (release chain9, line L) ---------------
+
+STACK = REPO / "deploy" / "soc" / "stack"
+LIB = STACK / "chain-memory-lib.sh"
+
+
+def lib_env(**extra: str) -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("STACK_CHAIN_MEMORY", "CHAIN9_"))}
+    env.update(extra)
+    return env
+
+
+def stack_lib(tmp_path: Path, body: str, **env: str) -> subprocess.CompletedProcess:
+    script = ("set -uo pipefail\n"
+              f'source "{LIB}"\n'
+              f'SCRIPT_DIR="{tmp_path}"\n'
+              f'chain_dir="{tmp_path / "chain"}"\n'
+              'chain_python="/bin/true"\n'
+              f'chain_src="{tmp_path}"\n'
+              f'chain_pack="{tmp_path}"\n'
+              'text_node=0\n'
+              'log() { printf "LOG %s\\n" "$*"; }\n' + body)
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                          env=lib_env(**env))
+
+
+def test_memory_args_prints_nothing_without_the_switch(tmp_path: Path) -> None:
+    result = stack_lib(tmp_path, "memory_args\n")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+
+
+def test_memory_args_prints_nothing_when_memory_was_not_ready(tmp_path: Path) -> None:
+    result = stack_lib(tmp_path, "memory_ready=0\nmemory_args\n", STACK_CHAIN_MEMORY="1")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+
+
+def test_memory_args_prints_the_store_line_only_without_a_ranker(tmp_path: Path) -> None:
+    result = stack_lib(tmp_path, "memory_ready=1\nmemory_args\n", STACK_CHAIN_MEMORY="1")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        f"--memory on --memory-store {tmp_path / 'chain' / 'memory' / 'pool.sqlite'}"]
+
+
+def test_memory_args_prints_the_ranker_lines(tmp_path: Path) -> None:
+    result = stack_lib(tmp_path, "memory_ready=1\nmemory_args\n", **{
+        "STACK_CHAIN_MEMORY": "1",
+        "STACK_CHAIN_MEMORY_RANKER": "langgraph",
+        "STACK_CHAIN_MEMORY_RANKER_PYTHON": "/usr/bin/python3",
+        "STACK_CHAIN_MEMORY_RANKER_OPTIONS": "mode=ok timeout=5"})
+    assert result.returncode == 0, result.stderr
+    chain = tmp_path / "chain"
+    assert result.stdout.splitlines() == [
+        f"--memory on --memory-store {chain / 'memory' / 'pool.sqlite'}",
+        f"--memory-ranker langgraph --memory-ranker-python /usr/bin/python3 "
+        f"--memory-ranker-script {tmp_path / 'chain-rank-langgraph.py'} "
+        f"--memory-ranker-workdir {chain / 'memory' / 'ranker'}",
+        "--memory-ranker-option mode=ok",
+        "--memory-ranker-option timeout=5"]
+
+
+def _pack_files(tmp_path: Path) -> None:
+    pack = tmp_path / "chain-memory-pack"
+    pack.mkdir()
+    (pack / "demonstrations.json").write_text("{}\n", "utf-8")
+    (pack / "FREEZE.txt").write_text("0" * 64 + "  demonstrations.json\n", "utf-8")
+
+
+def test_memory_setup_skips_a_ranker_without_a_readable_python(tmp_path: Path) -> None:
+    _pack_files(tmp_path)
+    result = stack_lib(tmp_path, "memory_setup\nprintf 'READY=%s\\n' \"${memory_ready:-unset}\"\n"
+                                 "memory_args\n", **{
+        "STACK_CHAIN_MEMORY": "1",
+        "STACK_CHAIN_MEMORY_RANKER": "langgraph",
+        "STACK_CHAIN_MEMORY_RANKER_PYTHON": str(tmp_path / "no-python")})
+    assert result.returncode == 0, result.stderr
+    assert "LOG CHAIN9_MEMORY_SKIPPED ranker_python" in result.stdout.splitlines()
+    assert "READY=0" in result.stdout.splitlines()
+    assert "--memory on" not in result.stdout
+
+
+def test_memory_setup_skips_an_unsafe_ranker_path(tmp_path: Path) -> None:
+    _pack_files(tmp_path)
+    result = stack_lib(tmp_path, "memory_setup\nprintf 'READY=%s\\n' \"${memory_ready:-unset}\"\n",
+                       **{"STACK_CHAIN_MEMORY": "1",
+                          "STACK_CHAIN_MEMORY_RANKER": "lang graph",
+                          "STACK_CHAIN_MEMORY_RANKER_PYTHON": "/usr/bin/python3"})
+    assert result.returncode == 0, result.stderr
+    assert "LOG CHAIN9_MEMORY_SKIPPED ranker_unsafe_path" in result.stdout.splitlines()
+    assert "READY=0" in result.stdout.splitlines()
+
+
+def test_memory_setup_skips_a_malformed_ranker_option(tmp_path: Path) -> None:
+    _pack_files(tmp_path)
+    result = stack_lib(tmp_path, "memory_setup\nprintf 'READY=%s\\n' \"${memory_ready:-unset}\"\n",
+                       **{"STACK_CHAIN_MEMORY": "1",
+                          "STACK_CHAIN_MEMORY_RANKER": "langgraph",
+                          "STACK_CHAIN_MEMORY_RANKER_PYTHON": "/usr/bin/python3",
+                          "STACK_CHAIN_MEMORY_RANKER_SCRIPT": str(RANKER_FIXTURE),
+                          "STACK_CHAIN_MEMORY_RANKER_OPTIONS": "mode ok"})
+    assert result.returncode == 0, result.stderr
+    assert "LOG CHAIN9_MEMORY_SKIPPED ranker_option" in result.stdout.splitlines()
+    assert "READY=0" in result.stdout.splitlines()

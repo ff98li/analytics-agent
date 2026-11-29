@@ -852,3 +852,95 @@ def test_memory_on_over_limit_keeps_the_prompt(tmp_path: Path) -> None:
         assert [a["memory_block_sha256"] for a in new["attempts"]] == [None]
         assert summary["steps"][n - 1]["memory"]["status"] == "over_limit"
     assert summary["memory"]["status"] == "chosen"
+
+
+# -- release chain9, line L: the ranking process's options ---------------------------
+
+RANKER_FLAGS = ["--memory-ranker", "fake", "--memory-ranker-python", "/usr/bin/python3",
+                "--memory-ranker-script", "/x/rank.py", "--memory-ranker-workdir", "/x/work"]
+
+
+def test_the_ranker_options_leave_the_parser_namespace_unchanged(tmp_path: Path) -> None:
+    require_pack()
+    base = ["--pack-dir", "p", "--trajectories", "t", "--record-dir", "r",
+            "--token-file", "k", "--port-file", "f"]
+    for argv in (base, base + ["--memory", "on", "--memory-store", "/x/pool.sqlite"]):
+        args = build_parser().parse_args(argv)
+        assert [key for key in vars(args) if key.startswith("memory_ranker")] == []
+    args = build_parser().parse_args(
+        base + ["--memory", "on", "--memory-store", "/x/pool.sqlite"] + RANKER_FLAGS
+        + ["--memory-ranker-option", "mode=ok", "--memory-ranker-option", "scores=a:1"])
+    assert (args.memory_ranker, args.memory_ranker_python) == ("fake", "/usr/bin/python3")
+    assert (args.memory_ranker_script, args.memory_ranker_workdir) == ("/x/rank.py", "/x/work")
+    assert args.memory_ranker_option == ["mode=ok", "scores=a:1"]
+
+
+def test_the_ranker_options_are_all_or_none_and_need_memory_on(tmp_path: Path) -> None:
+    require_pack()
+    base = ["--pack-dir", "p", "--trajectories", "t", "--record-dir", "r",
+            "--token-file", "k", "--port-file", "f"]
+    memory_on = base + ["--memory", "on", "--memory-store", "/x/pool.sqlite"]
+    wrong = [
+        base + ["--memory-ranker", "fake"],
+        base + ["--memory-ranker-python", "/usr/bin/python3"],
+        memory_on + RANKER_FLAGS[:2],
+        memory_on + RANKER_FLAGS[2:4],
+        base + RANKER_FLAGS,
+        memory_on + ["--memory-ranker-option", "mode=ok"],
+        memory_on + RANKER_FLAGS + ["--memory-ranker-option", "nonsense"],
+        memory_on + RANKER_FLAGS + ["--memory-ranker-option", "=value"],
+        memory_on + RANKER_FLAGS + ["--memory-ranker-option", "mode=ok",
+                                    "--memory-ranker-option", "mode=again"],
+        memory_on + ["--memory-ranker", "Fake"] + RANKER_FLAGS[2:],
+    ]
+    for argv in wrong:
+        with pytest.raises(SystemExit) as stopped:
+            adapter_main(argv)
+        assert stopped.value.code == 2
+
+
+def test_main_with_a_ranker_reads_the_choices_through_it(tmp_path: Path, monkeypatch,
+                                                         capsys) -> None:
+    store = fixture_pool(tmp_path)
+    replies = tmp_path / "replies.json"
+    replies.write_text(json.dumps({"steps": scripted_steps()}), "utf-8")
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"trajectories": [
+        {"id": "zz-1", "case_id": "chain-scripted-aapl-feb", "seed": 0, "mode": "scripted",
+         "replies": "replies.json"}]}), "utf-8")
+    token = tmp_path / "token"
+    token.write_text("t" * 40, "utf-8")
+    record_dir = tmp_path / "adapter"
+    fake = CHAIN9_FIXTURES / "fake-ranker.py"
+
+    class Started(Exception):
+        pass
+
+    def server(engine, token_text):
+        chosen = engine.memory_choices["zz-1"]
+        assert chosen.demonstration.demo_id == "demo-v01-zzb-pair-bars"
+        assert (chosen.matched, chosen.union) == (None, None)
+        raise Started
+
+    monkeypatch.setattr(adapter_module, "_Server", server)
+    with pytest.raises(Started):
+        adapter_main(["--pack-dir", str(PACK_DIR), "--trajectories", str(plan),
+                      "--record-dir", str(record_dir), "--token-file", str(token),
+                      "--port-file", str(tmp_path / "port"), "--memory", "on",
+                      "--memory-store", str(store),
+                      "--memory-ranker", "fake",
+                      "--memory-ranker-python", sys.executable,
+                      "--memory-ranker-script", str(fake),
+                      "--memory-ranker-workdir", str(tmp_path / "ranker"),
+                      "--memory-ranker-option",
+                      "scores=demo-v01-zzb-pair-bars:2.0"])
+    written = json.loads((record_dir / "memory.json").read_text("utf-8"))
+    assert written["ranker"]["name"] == "fake"
+    (call,) = written["ranker"]["calls"]
+    assert call["status"] == "ok" and call["items"] == 2 and call["queries"] == 1
+    assert written["choices"]["zz-1"]["matched"] is None
+    assert written["choices"]["zz-1"]["episode_id"] == "demo-v01-zzb-pair-bars"
+    out = capsys.readouterr().out.splitlines()
+    assert out[1].startswith("chain-adapter memory: ranker fake ok, 2 items, 1 queries, ")
+    assert out[2].startswith("chain-adapter memory: zz-1 example demo-v01-zzb-pair-bars "
+                             "(score 2.000000 by fake, ")

@@ -353,6 +353,38 @@ fi
 if grep -En '(^|[^A-Za-z_])(rm|rmdir|unlink|mv)[[:space:]]' "$chain9_lib" | grep -v '^[0-9]*:[[:space:]]*#'; then
     pin_failed "chain-memory-lib.sh removes or moves a file"
 fi
+# chain9 line L: the ranking process's variables are only read from the
+# environment, its build arguments are assembled in memory_setup and handed to
+# build-pool there, and its adapter arguments are printed in memory_args only.
+if chain9_code "$chain9_lib" | grep -En 'STACK_CHAIN_MEMORY_RANKER[A-Z_]*='; then
+    pin_failed "chain-memory-lib.sh sets a STACK_CHAIN_MEMORY_RANKER variable"
+fi
+[ "$(chain9_code "$chain9_lib" | grep -c 'STACK_CHAIN_MEMORY_RANKER')" = 8 ] ||
+    pin_failed "chain-memory-lib.sh: the ranker variables not read eight times"
+[ "$(chain9_code "$chain9_lib" | grep -c -- '--memory-ranker ')" = 1 ] ||
+    pin_failed "chain-memory-lib.sh: the adapter's ranker options not printed once"
+sed -n '/^memory_setup() {$/,/^}$/p' "$chain9_lib" |
+    grep -Fq 'ranker_args=(--ranker "$ranker" --ranker-python "$ranker_python"' ||
+    pin_failed "chain-memory-lib.sh: the build's ranker options not assembled"
+sed -n '/^memory_setup() {$/,/^}$/p' "$chain9_lib" |
+    grep -Fq -- '--ranker-workdir "$dir/ranker-build"' ||
+    pin_failed "chain-memory-lib.sh: the build's ranker workdir not ranker-build"
+sed -n '/^memory_setup() {$/,/^}$/p' "$chain9_lib" |
+    grep -Fq -- '--ranker-option "$option"' ||
+    pin_failed "chain-memory-lib.sh: the build's ranker options not passed"
+sed -n '/^memory_setup() {$/,/^}$/p' "$chain9_lib" |
+    grep -Fq '"${ranker_args[@]+"${ranker_args[@]}"}"' ||
+    pin_failed "chain-memory-lib.sh: build-pool does not get the ranker arguments"
+sed -n '/^memory_args() {$/,/^}$/p' "$chain9_lib" |
+    grep -Fq -- '--memory-ranker $ranker --memory-ranker-python $ranker_python' ||
+    pin_failed "chain-memory-lib.sh: the adapter's ranker options outside memory_args"
+sed -n '/^memory_args() {$/,/^}$/p' "$chain9_lib" |
+    grep -Fq -- '--memory-ranker-workdir $chain_dir/memory/ranker"' ||
+    pin_failed "chain-memory-lib.sh: the adapter's ranker workdir not chain_dir/memory/ranker"
+[ "$(chain9_code "$chain9_lib" | grep -c 'for option in \$ranker_options; do')" = 3 ] ||
+    pin_failed "chain-memory-lib.sh: the ranker options not split into words three times"
+grep -Fq 'mkdir -p "$dir/ranker-build" "$dir/ranker"' "$chain9_lib" ||
+    pin_failed "chain-memory-lib.sh: the ranker workdirs not created in memory_setup"
 
 # chain-summary.py: an evidence directory without records gives every
 # trajectory an outcome and fails the scripted check.

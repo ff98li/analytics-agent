@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -564,3 +565,345 @@ def test_importing_the_module_loads_no_store() -> None:
                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
                               "PYTHONPATH": str(REPO / "src")})
     assert out.stdout.strip() == "[]"
+
+
+# -- the ranking process (release chain9, line L) -------------------------------------
+
+FAKE_RANKER = FIXTURES / "fake-ranker.py"
+
+
+def ranker(workdir: Path, name: str = "fake", **options: str) -> memory.RankerSpec:
+    return memory.RankerSpec(name, sys.executable, str(FAKE_RANKER),
+                             {key: str(value) for key, value in options.items()}, str(workdir))
+
+
+def choose_ranked(store: Path, cases: dict, spec: memory.RankerSpec) -> memory.MemoryStart:
+    pack = require_pack()
+    return open_and_choose(store, context=pack.context, pack_cases=pack.cases,
+                           pack_dir=PACK_DIR, cases_by_trajectory=cases, ranker=spec)
+
+
+def test_the_order_of_the_ranking_decides_the_example(tmp_path: Path) -> None:
+    store = pool(tmp_path)
+    # The store's own ranking chooses ZZA for QUERY; the fake ranks ZZB first.
+    assert choose(store, {"t1": query_case(QUERY)}).choices["t1"].demonstration.demo_id == ZZA
+    spec = ranker(tmp_path / "by-order", scores="demo-v01-zzb-pair-bars:2.0")
+    start = choose_ranked(store, {"t1": query_case(QUERY)}, spec)
+    choice = start.choices["t1"]
+    assert choice.status == "chosen" and choice.demonstration.demo_id == ZZB
+    assert choice.score == 2.0
+    assert (choice.matched, choice.union) == (None, None)
+    assert choice.candidates == 2
+    assert [entry[0] for entry in choice.ranking] == [ZZB, ZZA]
+    assert [entry[2] for entry in choice.ranking] == [None, None]
+    assert start.ranker["name"] == "fake"
+
+
+def test_a_tie_is_decided_by_the_episode_id(tmp_path: Path) -> None:
+    store = pool(tmp_path)
+    spec = ranker(tmp_path / "tie", scores="demo-v01-zza-july-swing:1.0,"
+                                          "demo-v01-zzb-pair-bars:1.0")
+    choice = choose_ranked(store, {"t1": query_case(QUERY)}, spec).choices["t1"]
+    assert choice.demonstration.demo_id == ZZA
+    assert [entry[0] for entry in choice.ranking] == [ZZA, ZZB]
+
+
+def test_null_entries_are_dropped_and_all_null_is_no_match(tmp_path: Path) -> None:
+    store = pool(tmp_path)
+    spec = ranker(tmp_path / "null", scores="demo-v01-zza-july-swing:2.0",
+                  null="demo-v01-zza-july-swing")
+    choice = choose_ranked(store, {"t1": query_case(QUERY)}, spec).choices["t1"]
+    assert choice.status == "chosen" and choice.demonstration.demo_id == ZZB
+    assert choice.candidates == 1 and [entry[0] for entry in choice.ranking] == [ZZB]
+    spec = ranker(tmp_path / "all-null",
+                  null="demo-v01-zza-july-swing,demo-v01-zzb-pair-bars")
+    choice = choose_ranked(store, {"t1": query_case(QUERY)}, spec).choices["t1"]
+    assert choice.status == "no_example" and choice.reason == "NO_MATCH"
+    assert choice.ranking == () and choice.candidates == 0
+
+
+FAILURES = [
+    ({"mode": "exit3"}, "EXIT_3"),
+    ({"mode": "not-json"}, "NOT_JSON"),
+    ({"mode": "huge"}, "OUTPUT_TOO_LARGE"),
+    ({"mode": "missing-id"}, "ITEM_IDS"),
+    ({"mode": "duplicate-id"}, "ITEM_IDS"),
+    ({"mode": "nan"}, "BAD_SCORE"),
+    ({"mode": "bad-score"}, "BAD_SCORE"),
+    ({"mode": "wrong-version"}, "BAD_VERSION"),
+    ({"mode": "wrong-query-id"}, "QUERY_IDS"),
+    ({"mode": "bad-shape"}, "BAD_SHAPE"),
+    ({"mode": "bad-backend"}, "BAD_BACKEND"),
+    ({"mode": "big-score"}, "BAD_SCORE"),
+    ({"mode": "surrogate-backend"}, "BAD_BACKEND"),
+    ({"mode": "detail-null"}, "BAD_SHAPE"),
+]
+
+
+@pytest.mark.parametrize("options, reason", FAILURES,
+                         ids=[reason.lower() + "-" + str(n) for n, (_o, reason)
+                              in enumerate(FAILURES)])
+def test_each_failure_reason_gives_ranker_failed(tmp_path: Path, options: dict,
+                                                  reason: str) -> None:
+    store = pool(tmp_path)
+    spec = ranker(tmp_path / "failure", **options)
+    start = choose_ranked(store, {"t1": query_case(QUERY), "t2": query_case(QUERY)}, spec)
+    assert start.store_status == "read"
+    for tid in ("t1", "t2"):
+        choice = start.choices[tid]
+        assert choice.status == "no_example"
+        assert choice.reason == f"RANKER_FAILED:{reason}"
+        assert choice.ranking == ()
+    (call,) = start.ranker["calls"]
+    assert call["status"] == "failed" and call["reason"] == reason
+    assert call["backend"] is None and isinstance(call["seconds"], float)
+    assert (tmp_path / "failure" / "ranker-1.stderr").is_file()
+
+
+def test_the_store_ranking_is_never_used_when_the_ranker_fails(tmp_path: Path) -> None:
+    store = pool(tmp_path)
+    # On the store's own path this request chooses ZZA; a failing fake must
+    # leave both trajectories without an example, not fall back.
+    assert choose(store, {"t1": query_case(QUERY)}).choices["t1"].demonstration.demo_id == ZZA
+    spec = ranker(tmp_path / "no-fallback", mode="exit3")
+    start = choose_ranked(store, {"t1": query_case(QUERY)}, spec)
+    assert start.choices["t1"].reason == "RANKER_FAILED:EXIT_3"
+    assert "RANK_FAILED" in (tmp_path / "no-fallback" / "ranker-1.stderr").read_text("utf-8")
+
+
+def test_a_timeout_is_ranker_failed(tmp_path: Path, monkeypatch) -> None:
+    store = pool(tmp_path)
+    monkeypatch.setattr(memory, "RANKER_TIMEOUT_SECONDS", 0.5)
+    spec = ranker(tmp_path / "slow", mode="sleep", sleep="2")
+    start = choose_ranked(store, {"t1": query_case(QUERY)}, spec)
+    assert start.choices["t1"].reason == "RANKER_FAILED:TIMEOUT"
+    (call,) = start.ranker["calls"]
+    assert call["status"] == "failed" and call["reason"] == "TIMEOUT"
+
+
+def test_a_missing_interpreter_is_spawn(tmp_path: Path) -> None:
+    store = pool(tmp_path)
+    pack = require_pack()
+    spec = memory.RankerSpec("fake", str(tmp_path / "no-python"), str(FAKE_RANKER), {},
+                             str(tmp_path / "spawn"))
+    start = open_and_choose(store, context=pack.context, pack_cases=pack.cases,
+                            pack_dir=PACK_DIR,
+                            cases_by_trajectory={"t1": query_case(QUERY)}, ranker=spec)
+    assert start.choices["t1"].reason == "RANKER_FAILED:SPAWN"
+
+
+def test_chatter_on_standard_error_does_not_change_the_answer(tmp_path: Path) -> None:
+    store = pool(tmp_path)
+    spec = ranker(tmp_path / "chat", mode="chatter", scores="demo-v01-zzb-pair-bars:2.0")
+    start = choose_ranked(store, {"t1": query_case(QUERY)}, spec)
+    assert start.choices["t1"].demonstration.demo_id == ZZB
+    assert "chatter from the fake ranker" in (
+        tmp_path / "chat" / "ranker-1.stderr").read_text("utf-8")
+
+
+def test_the_ranking_process_gets_exactly_the_environment_of_4_4(tmp_path: Path,
+                                                                 monkeypatch) -> None:
+    monkeypatch.setenv("CHAIN9_RANKER_PROBE", "must not reach the ranker")
+    store = pool(tmp_path)
+    spec = ranker(tmp_path / "env", env="1")
+    start = choose_ranked(store, {"t1": query_case(QUERY)}, spec)
+    (call,) = start.ranker["calls"]
+    seen = set(call["backend"]["env"].split())
+    assert "CHAIN9_RANKER_PROBE" not in seen
+    assert {"PATH", "HOME", "TMPDIR", "LANG", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE",
+            "HTTP_PROXY", "https_proxy", "NO_PROXY", "OMP_NUM_THREADS"} <= seen
+    assert call["seconds"] > 0.0
+
+
+def test_the_records_of_a_ranker_call(tmp_path: Path) -> None:
+    store = pool(tmp_path)
+    spec = ranker(tmp_path / "records", detail="1",
+                  scores="demo-v01-zzb-pair-bars:2.0,demo-v01-zza-july-swing:1.0")
+    start = choose_ranked(store, {"t1": query_case(QUERY)}, spec)
+    record = start.record()
+    ranker_record = record["ranker"]
+    assert set(ranker_record) == {"name", "protocol", "python", "script", "script_sha256",
+                                  "options", "calls"}
+    assert ranker_record["name"] == "fake"
+    assert ranker_record["protocol"] == "chain9-rank/v1"
+    assert ranker_record["python"] == sys.executable
+    assert ranker_record["script"] == str(FAKE_RANKER)
+    assert ranker_record["script_sha256"] == hashlib.sha256(FAKE_RANKER.read_bytes()).hexdigest()
+    assert ranker_record["options"] == {
+        "detail": "1",
+        "scores": "demo-v01-zzb-pair-bars:2.0,demo-v01-zza-july-swing:1.0"}
+    (call,) = ranker_record["calls"]
+    assert set(call) == {"scope", "status", "reason", "seconds", "items", "queries", "backend"}
+    assert (call["status"], call["reason"], call["items"], call["queries"]) == (
+        "ok", None, 2, 1)
+    assert call["scope"] == "privacy-v0.2:LOCAL_TRUSTED"
+    assert call["backend"]["name"] == "fake"
+    choice = start.choices["t1"]
+    assert (choice.matched, choice.union) == (None, None)
+    entry = choice.record()["ranking"][0]
+    assert entry == {"episode_id": ZZB, "matched": None, "union": None, "score": 2.0,
+                     "detail": {"semantic": 2.0, "bm25": 1.0}}
+    lines = start.lines()
+    assert lines[1].startswith("chain-adapter memory: ranker fake ok, 2 items, 1 queries, ")
+    assert lines[2] == (f"chain-adapter memory: t1 example {ZZB} (score 2.000000 by fake, "
+                        "2 candidates, 0 filtered)")
+
+
+def test_a_start_without_a_ranker_keeps_its_record_and_its_lines(tmp_path: Path) -> None:
+    store = pool(tmp_path)
+    start = choose(store, {"t1": query_case(QUERY)})
+    assert "ranker" not in start.record()
+    assert [line for line in start.lines() if "ranker" in line] == []
+    record_dir = tmp_path / "records"
+    record_dir.mkdir(mode=0o700)
+    memory.write_memory_start(record_dir, start)
+    written = json.loads((record_dir / "memory.json").read_text("utf-8"))
+    assert "ranker" not in written
+
+
+def test_eligible_episodes_match_the_store_retrieve_candidates(tmp_path: Path) -> None:
+    store = pool(tmp_path)
+    pack = require_pack()
+    with SQLiteMemoryStore(store) as opened:
+        base = opened.get_episode(ZZA, tenant_id=memory.MEMORY_TENANT,
+                                  privacy_scope="privacy-v0.2:LOCAL_TRUSTED",
+                                  catalog_version=pack.context.context_id)
+
+        def not_eligible(raw):
+            raw.update(retrieval_eligible=False)
+
+        def other_catalog(raw):
+            raw.update(catalog_version="another-catalog")
+
+        opened.append_episode(mutated(base, "demo-v01-aaa-ineligible", not_eligible))
+        opened.append_episode(mutated(base, "demo-v01-aab-other-catalog", other_catalog))
+    eligible = memory.eligible_episodes(store, context=pack.context,
+                                        scope="privacy-v0.2:LOCAL_TRUSTED")
+    ids = [episode.episode_id for episode in eligible]
+    assert ids == [ZZA, ZZB]
+    query_text = " ".join(episode.retrieval_text for episode in eligible)
+    with SQLiteMemoryStore(store) as opened:
+        retrieved = opened.retrieve(MemoryQuery(
+            query_text=query_text, tenant_id=memory.MEMORY_TENANT,
+            privacy_scope="privacy-v0.2:LOCAL_TRUSTED", catalog_version=pack.context.context_id,
+            disposition="generate", limit=100))
+    assert {item.episode.episode_id for item in retrieved} == set(ids)
+
+
+def test_build_store_with_a_ranker(tmp_path: Path) -> None:
+    require_pack()
+    data, freeze = write_collection(tmp_path / "data", fixture())
+    store = tmp_path / "pool.sqlite"
+    spec = ranker(tmp_path / "pool-ranker",
+                  scores="demo-v01-zza-july-swing:demo-v01-zza-july-swing:1.0,"
+                         "demo-v01-zzb-pair-bars:demo-v01-zzb-pair-bars:1.0")
+    ok, record, lines = build_store(data, freeze, PACK_DIR, store, 2, spec)
+    assert ok, lines
+    ranker_record = record["ranker"]
+    (call,) = ranker_record["calls"]
+    assert call["status"] == "ok" and call["items"] == 2 and call["queries"] == 6
+    assert (call["reason"], call["backend"]["name"]) == (None, "fake")
+    assert record["self_retrieval"] == {ZZA: 1, ZZB: 1}
+    assert all(value["matched"] is None and value["union"] is None
+               for value in record["dev_queries"].values())
+    assert [line for line in lines if line.startswith("MEMORY_STORE_SELF ")] == [
+        f"MEMORY_STORE_SELF {ZZA} rank=1 score=1.000",
+        f"MEMORY_STORE_SELF {ZZB} rank=1 score=1.000"]
+    assert store.exists()
+
+
+def test_build_store_without_a_ranker_has_no_ranker_key(tmp_path: Path) -> None:
+    require_pack()
+    data, freeze = write_collection(tmp_path / "data", fixture())
+    store = tmp_path / "pool.sqlite"
+    ok, record, lines = build_store(data, freeze, PACK_DIR, store, 2)
+    assert ok, lines
+    assert "ranker" not in record
+
+
+def test_build_store_with_a_ranker_that_does_not_rank_itself_first(tmp_path: Path) -> None:
+    require_pack()
+    data, freeze = write_collection(tmp_path / "data", fixture())
+    spec = ranker(tmp_path / "self", scores="demo-v01-zzb-pair-bars:2.0")
+    ok, record, lines = build_store(data, freeze, PACK_DIR, tmp_path / "pool.sqlite", 2, spec)
+    assert not ok and record["ok"] is False
+    assert record["reason"].startswith("SELF_RETRIEVAL")
+    assert "MEMORY_STORE_FAIL SELF_RETRIEVAL" in lines[-1]
+    assert not (tmp_path / "pool.sqlite").exists()
+
+
+def test_build_store_with_a_failing_ranker(tmp_path: Path) -> None:
+    require_pack()
+    data, freeze = write_collection(tmp_path / "data", fixture())
+    spec = ranker(tmp_path / "fail", mode="exit3")
+    ok, record, lines = build_store(data, freeze, PACK_DIR, tmp_path / "pool.sqlite", 2, spec)
+    assert not ok and record["ok"] is False
+    assert record["reason"] == "RANKER_FAILED:EXIT_3"
+    assert lines[-1] == "MEMORY_STORE_FAIL RANKER_FAILED:EXIT_3"
+    assert record["ranker"]["calls"][0]["status"] == "failed"
+    assert not (tmp_path / "pool.sqlite").exists()
+
+
+def test_a_score_keeps_its_exact_value(tmp_path: Path) -> None:
+    """Two integers one apart beside 2**53: a float conversion would tie them."""
+
+    store = pool(tmp_path)
+    spec = ranker(tmp_path / "exact",
+                  scores="demo-v01-zza-july-swing:9007199254740992,"
+                         "demo-v01-zzb-pair-bars:9007199254740993")
+    choice = choose_ranked(store, {"t1": query_case(QUERY)}, spec).choices["t1"]
+    assert choice.demonstration.demo_id == ZZB
+    assert choice.score == 9007199254740993
+    assert choice.record()["ranking"][0]["score"] == 9007199254740993
+
+
+def test_detail_survives_when_no_candidate_is_a_demonstration(tmp_path: Path) -> None:
+    pool_store = pool(tmp_path)
+    pack = require_pack()
+    store = tmp_path / "no-demos.sqlite"
+    with SQLiteMemoryStore(pool_store) as source, SQLiteMemoryStore(store) as target:
+        base = source.get_episode(ZZA, tenant_id=memory.MEMORY_TENANT,
+                                  privacy_scope="privacy-v0.2:LOCAL_TRUSTED",
+                                  catalog_version=pack.context.context_id)
+        target.append_episode(mutated(base, "ep-1", _attr("kind", "chain-run-episode")))
+        target.append_episode(mutated(base, "ep-2", _attr("kind", "chain-run-episode")))
+    spec = ranker(tmp_path / "detail", detail="1")
+    choice = choose_ranked(store, {"t1": query_case(QUERY)}, spec).choices["t1"]
+    assert choice.status == "no_example" and choice.reason == "NO_DEMONSTRATION"
+    record = choice.record()
+    assert [entry["episode_id"] for entry in record["ranking"]] == ["ep-1", "ep-2"]
+    assert all("detail" in entry for entry in record["ranking"])
+
+
+def test_relative_ranker_paths_are_resolved_from_the_caller(tmp_path: Path,
+                                                             monkeypatch) -> None:
+    store = pool(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    spec = memory.RankerSpec("fake", sys.executable, os.path.relpath(FAKE_RANKER, tmp_path),
+                             {}, "rank-work")
+    choice = choose_ranked(store, {"t1": query_case(QUERY)}, spec).choices["t1"]
+    assert choice.status == "chosen"
+    assert (tmp_path / "rank-work" / "ranker-1.stderr").is_file()
+    assert (tmp_path / "rank-work" / "tmp").is_dir()
+
+
+def test_the_stderr_index_counts_the_calls_of_this_start(tmp_path: Path) -> None:
+    store = pool(tmp_path)
+    spec = ranker(tmp_path / "restart", mode="chatter")
+    cases = {"t1": query_case(QUERY)}
+    first = choose_ranked(store, cases, spec)
+    assert first.ranker["calls"][0]["status"] == "ok"
+    assert (tmp_path / "restart" / "ranker-1.stderr").is_file()
+    assert not (tmp_path / "restart" / "ranker-2.stderr").exists()
+    second = choose_ranked(store, cases, spec)  # a new start in the same workdir
+    assert second.ranker["calls"][0]["status"] == "ok"
+    assert (tmp_path / "restart" / "ranker-1.stderr").is_file()
+    assert not (tmp_path / "restart" / "ranker-2.stderr").exists()
+
+
+def test_run_ranker_takes_the_call_number(tmp_path: Path) -> None:
+    spec = ranker(tmp_path / "numbered")
+    answer, reason, _seconds = memory.run_ranker(
+        spec, [("ep-1", "alpha")], [("q1", "alpha")], number=2)
+    assert reason is None and answer is not None
+    assert (tmp_path / "numbered" / "ranker-2.stderr").is_file()
