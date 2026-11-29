@@ -7,7 +7,7 @@
 checkpoint_log() { echo "[checkpoint] $*"; }
 
 checkpoint_minio_mc() (
-    export MC_CONFIG_DIR "MC_HOST_${STACK_MINIO_ALIAS}=$STACK_MINIO_APP_MC_URL"
+    export MC_CONFIG_DIR="$MC_CONFIG_DIR" "MC_HOST_${STACK_MINIO_ALIAS}=$STACK_MINIO_APP_MC_URL"
     stack_exec_clean MC_CONFIG_DIR "MC_HOST_${STACK_MINIO_ALIAS}" -- mc "$@"
 )
 

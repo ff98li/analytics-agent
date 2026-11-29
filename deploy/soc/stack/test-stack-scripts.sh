@@ -759,8 +759,12 @@ credential_stub_test() (
     stub_log="$test_root/stub-log"
     mkdir -p "$stub_bin" "$stub_log"
     for stub in redis-cli mc; do
-        printf '#!/bin/bash\nprintf "%%s\\n" "$*" >"%s/%s.args"\n/usr/bin/env >"%s/%s.env"\n' \
-            "$stub_log" "$stub" "$stub_log" "$stub" >"$stub_bin/$stub"
+        {
+            printf '#!/bin/bash\nprintf "%%s\\n" "$*" >"%s/%s.args"\n/usr/bin/env >"%s/%s.env"\n' \
+                "$stub_log" "$stub" "$stub_log" "$stub"
+            printf 'printf "%%s\\n" "$#" >"%s/%s.count"\n[ ! -e "%s/read-stdin" ] || cat >"%s/%s.stdin"\n' \
+                "$stub_log" "$stub" "$stub_log" "$stub_log" "$stub"
+        } >"$stub_bin/$stub"
     done
     printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"%s/env.args"\nexec /usr/bin/env "$@"\n' \
         "$stub_log" >"$stub_bin/env"
@@ -817,6 +821,28 @@ credential_stub_test() (
         expect_clean mc "$MINIO_APP_PASSWORD" "$STACK_MINIO_APP_MC_URL"
         grep -Fq "MC_HOST_${STACK_MINIO_ALIAS}=$STACK_MINIO_APP_MC_URL" "$stub_log/mc.env"
         [ "$(cat "$stub_log/mc.args")" = "stat thing" ]
+        if grep -Ev "^(HOME|PATH|MC_CONFIG_DIR|MC_HOST_${STACK_MINIO_ALIAS}|_|SHLVL|PWD|OLDPWD)=" "$stub_log/mc.env" |
+            grep -Eq '^[A-Za-z_][A-Za-z0-9_]*='; then
+            echo "minio_app_mc of $script passes on more variables than it needs" >&2
+            exit 1
+        fi
+        # Argument boundaries and standard input reach the client; an IFS of the caller and
+        # an exported function of the caller do not change what it gets.
+        : >"$stub_log/read-stdin"
+        (
+            eval "$(sed -n '/^minio_app_mc() ($/,/^)$/p' "$SCRIPT_DIR/$script")"
+            caller_function() { :; }
+            export -f caller_function
+            IFS=:
+            printf 'one line\n' | minio_app_mc pipe "a b" ""
+        )
+        rm -f "$stub_log/read-stdin"
+        [ "$(cat "$stub_log/mc.count")" = 3 ]
+        [ "$(cat "$stub_log/mc.stdin")" = "one line" ]
+        if grep -q 'caller_function' "$stub_log/mc.env"; then
+            echo "minio_app_mc of $script passes on an exported function" >&2
+            exit 1
+        fi
     done
     rm -f "$stub_log"/*
     (
@@ -842,6 +868,17 @@ credential_stub_test() (
     [ "$client_rc" = 7 ]
 )
 credential_stub_test
+# An alias that is no part of a variable name is refused before any credential is exported.
+for bad_alias in 'stack-minio' 'a b' 'x=y'; do
+    if alias_out="$( (STACK_MINIO_ALIAS="$bad_alias"; export STACK_MINIO_ALIAS; source "$SCRIPT_DIR/stack-env.sh") 2>&1)"; then
+        echo "stack-env.sh takes the MinIO alias '$bad_alias'" >&2
+        exit 1
+    fi
+    case "$alias_out" in
+        *"invalid STACK_MINIO_ALIAS"*) ;;
+        *) echo "stack-env.sh refuses the MinIO alias '$bad_alias' for another reason: $alias_out" >&2; exit 1 ;;
+    esac
+done
 # The sources: no env(1) call that names a credential value as an argument.
 python3 - "$SCRIPT_DIR" <<'PY'
 import re

@@ -78,7 +78,7 @@ stack_lock_release() {
 # function whose body is a subshell, after exporting what the command needs:
 #   f() ( export NAME="$SECRET"; stack_exec_clean NAME -- command "$@" )
 stack_exec_clean() {
-    local keep=" HOME PATH " name
+    local keep=" HOME PATH " name IFS=$' \t\n'
     while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
         keep="$keep$1 "
         shift
@@ -269,6 +269,20 @@ export STACK_MINIO_DATA="$STACK_ROOT/minio-data"
 export MC_CONFIG_DIR="$STACK_ROOT/mc"
 export STACK_MINIO_ALIAS="${STACK_MINIO_ALIAS:-stackminio}"
 export STACK_MINIO_ROOT_ALIAS="${STACK_MINIO_ROOT_ALIAS:-stackminioroot}"
+# The aliases become parts of variable names (MC_HOST_<alias>) that the shell exports
+# itself; a name it refuses would be printed together with its value.
+case "$STACK_MINIO_ALIAS" in
+    ''|*[!A-Za-z0-9_]*)
+        echo "invalid STACK_MINIO_ALIAS: use letters, digits and underscores" >&2
+        return 2 2>/dev/null || exit 2
+        ;;
+esac
+case "$STACK_MINIO_ROOT_ALIAS" in
+    ''|*[!A-Za-z0-9_]*)
+        echo "invalid STACK_MINIO_ROOT_ALIAS: use letters, digits and underscores" >&2
+        return 2 2>/dev/null || exit 2
+        ;;
+esac
 export STACK_S3_BUCKET="${STACK_S3_BUCKET:-lumilake-private}"
 export STACK_S3_PUBLIC_BUCKET="${STACK_S3_PUBLIC_BUCKET:-lumilake-public}"
 STACK_MINIO_ROOT_MC_URL="http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@127.0.0.1:${STACK_MINIO_PORT}"
