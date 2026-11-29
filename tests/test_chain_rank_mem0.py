@@ -14,12 +14,14 @@ their episodes carry no family, feedback or error fields, so the demonstration's
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import importlib.util
 import json
 import math
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -31,6 +33,7 @@ FIXTURES = TESTS / "fixtures" / "chain9-memory"
 MODEL_DIR = Path(os.environ.get("CHAIN_RANK_MEM0_MODEL_DIR",
                                WORKTREE.parent / ".models" / "chain9-rank-mem0"))
 RANKER_PYTHON = os.environ.get("CHAIN_RANK_MEM0_PYTHON")
+SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
 PROTOCOL = "chain9-rank/v1"
 
 requires_library = pytest.mark.skipif(
@@ -38,6 +41,9 @@ requires_library = pytest.mark.skipif(
 requires_model = pytest.mark.skipif(
     not RANKER_PYTHON or not MODEL_DIR.is_dir(),
     reason="CHAIN_RANK_MEM0_PYTHON is not set or the model directory is absent")
+requires_sandbox = pytest.mark.skipif(
+    sys.platform != "darwin" or not SANDBOX_EXEC.is_file(),
+    reason="sandbox-exec is not available on this platform")
 
 
 def _load_script():
@@ -273,6 +279,16 @@ def test_a_bad_search_answer_is_refused(result, reason: str) -> None:
     assert caught.value.reason == reason
 
 
+def test_a_request_controlled_id_is_escaped_in_a_reason() -> None:
+    payload = make_request(options={"model_dir": "/m", "bad\nforged": "x"})
+    with pytest.raises(MODULE.RankFailed) as caught:
+        parse(payload)
+    assert caught.value.reason == "OPTIONS_UNKNOWN:bad\\nforged"
+    with pytest.raises(MODULE.RankFailed) as caught:
+        MODULE._ranking_of("q\nforged", ITEMS, search_result(hit("i-a", 0.5)))
+    assert caught.value.reason == "RESULTS_MISSING query=q\\nforged missing=1"
+
+
 def test_the_backend_is_flat_and_small() -> None:
     backend = MODULE._backend("a" * 64, False)
     assert backend["name"] == "mem0"
@@ -331,12 +347,38 @@ def run_script(request, work: Path, python: str) -> subprocess.CompletedProcess:
         timeout=180, check=False)
 
 
-def listing(directory: Path) -> dict:
-    out = {}
+def sandbox_profile(work: Path) -> str:
+    root = work.resolve()
+    return (
+        "(version 1)\n(allow default)\n(deny file-write*)\n"
+        f'(allow file-write* (subpath "{root}"))\n'
+        '(allow file-write* (literal "/dev/null"))\n'
+        '(allow file-write* (literal "/dev/urandom"))\n'
+        '(allow file-write* (literal "/dev/random"))\n'
+        '(allow file-write* (literal "/dev/tty"))\n')
+
+
+def run_script_sandboxed(request, work: Path, python: str) -> subprocess.CompletedProcess:
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "tmp").mkdir(exist_ok=True)
+    return subprocess.run(
+        [str(SANDBOX_EXEC), "-p", sandbox_profile(work), python, "-I", "-X", "utf8", "-B",
+         str(SCRIPT)],
+        input=json.dumps(request, ensure_ascii=False).encode("utf-8"), cwd=work,
+        env=protocol_env(work), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=180, check=False)
+
+
+def tree_state(directory: Path) -> dict:
+    """Names, sizes and content hashes, so a same-size overwrite is noticed too."""
+
+    state = {}
     for path in sorted(directory.rglob("*")):
         if path.is_file() or path.is_symlink():
-            out[str(path.relative_to(directory))] = path.stat().st_size
-    return out
+            target = path.resolve()
+            state[str(path.relative_to(directory))] = (
+                target.stat().st_size, hashlib.sha256(target.read_bytes()).hexdigest())
+    return state
 
 
 def fixture_request(model_dir: Path) -> dict:
@@ -359,6 +401,14 @@ def test_a_bad_request_fails_the_process(tmp_path: Path) -> None:
     assert "Traceback" not in completed.stderr.decode("utf-8")
 
 
+def test_a_newline_in_request_text_cannot_split_the_failure_line(tmp_path: Path) -> None:
+    request = make_request(options={"model_dir": "/m", "bad\nforged": "x"})
+    completed = run_script(request, tmp_path / "work", sys.executable)
+    assert completed.returncode == 1 and completed.stdout == b""
+    assert completed.stderr.decode("utf-8").splitlines() == [
+        "RANK_FAILED OPTIONS_UNKNOWN:bad\\nforged"]
+
+
 def test_a_missing_or_empty_model_directory_fails_the_process(tmp_path: Path) -> None:
     missing = make_request(options={"model_dir": str(tmp_path / "absent")})
     completed = run_script(missing, tmp_path / "work-missing", os.sys.executable)
@@ -378,7 +428,7 @@ def test_the_two_demonstrations_rank_themselves_first(tmp_path: Path) -> None:
     work = tmp_path / "work"
     request = fixture_request(MODEL_DIR)
     item_ids = {item["id"] for item in request["items"]}
-    before = listing(MODEL_DIR)
+    before = tree_state(MODEL_DIR)
     completed = run_script(request, work, RANKER_PYTHON)
     assert completed.returncode == 0, completed.stderr.decode("utf-8")
     answer = json.loads(completed.stdout.decode("utf-8"))
@@ -398,8 +448,10 @@ def test_the_two_demonstrations_rank_themselves_first(tmp_path: Path) -> None:
             assert math.isfinite(entry["detail"]["semantic"])
             assert math.isfinite(entry["detail"]["bm25"])
         assert any(entry["detail"]["bm25"] > 0.0 for entry in ranking)
-    assert listing(MODEL_DIR) == before
-    # Nothing outside the working directory; HOME was the working directory and empty.
+    assert tree_state(MODEL_DIR) == before
+    # The model cache is byte-identical and HOME was the working directory.  This test
+    # checks the inspected trees; the OS-level write confinement is checked by the
+    # sandbox test below.
     assert sorted(path.name for path in tmp_path.iterdir()) == ["work"]
     assert all(work in path.parents for path in tmp_path.rglob("*") if path != work)
 
@@ -430,3 +482,35 @@ def test_a_meaning_match_beats_an_unrelated_item(tmp_path: Path) -> None:
     assert {entry["id"] for entry in ranking} == {"rank-a", "rank-b"}
     assert ranking[0]["id"] == "rank-a"
     assert math.isfinite(ranking[0]["score"])
+
+
+@requires_sandbox
+def test_the_sandbox_denies_a_write_outside_the_working_directory(tmp_path: Path) -> None:
+    """The profile used below really blocks a write outside WORK (a control for it)."""
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "tmp").mkdir()
+    outside = tmp_path / "forbidden.txt"
+    completed = subprocess.run(
+        [str(SANDBOX_EXEC), "-p", sandbox_profile(work), sys.executable, "-I", "-B", "-c",
+         f'open({str(outside)!r}, "w").write("x")'],
+        cwd=work, env=protocol_env(work), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=60, check=False)
+    assert completed.returncode != 0
+    assert not outside.exists()
+
+
+@requires_sandbox
+@requires_model
+def test_the_script_makes_no_write_attempt_outside_the_working_directory(
+        tmp_path: Path) -> None:
+    """Run under a profile that allows writes only under WORK; any other write fails."""
+
+    work = tmp_path / "work"
+    request = fixture_request(MODEL_DIR)
+    completed = run_script_sandboxed(request, work, RANKER_PYTHON)
+    assert completed.returncode == 0, completed.stderr.decode("utf-8")
+    answer = json.loads(completed.stdout.decode("utf-8"))
+    assert answer["backend"]["name"] == "mem0"
+    assert set(answer["rankings"]) == {query["id"] for query in request["queries"]}

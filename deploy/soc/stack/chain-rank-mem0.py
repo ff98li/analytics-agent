@@ -63,6 +63,15 @@ def _fail(reason: str) -> None:
     raise RankFailed(reason)
 
 
+def _safe_text(value: str) -> str:
+    """A request-controlled string made safe for the one-line failure diagnostic."""
+
+    escaped = value.encode("unicode_escape").decode("ascii", "replace")
+    if len(escaped) > 120:
+        escaped = escaped[:120] + "..."
+    return escaped
+
+
 # -- the request (section 4.2) ---------------------------------------------------------
 
 def _entries(value: object, limit: int, label: str) -> tuple[tuple[str, str], ...]:
@@ -118,7 +127,7 @@ def parse_request(raw: bytes) -> dict:
         if not isinstance(key, str) or not isinstance(option, str):
             _fail("OPTIONS_SHAPE")
         if key not in KNOWN_OPTIONS:
-            _fail("OPTIONS_UNKNOWN:" + key)
+            _fail("OPTIONS_UNKNOWN:" + _safe_text(key))
     model_dir = options.get("model_dir")
     if not isinstance(model_dir, str) or not model_dir:
         _fail("OPTIONS_MODEL_DIR")
@@ -236,28 +245,28 @@ def _ranking_of(query_id: str, item_ids: tuple[str, ...], result: object) -> tup
     """One query's ranking, checked; the second value says an entity boost was seen."""
 
     if not isinstance(result, dict) or not isinstance(result.get("results"), list):
-        _fail("SEARCH_SHAPE:" + query_id)
+        _fail("SEARCH_SHAPE:" + _safe_text(query_id))
     by_id: dict[str, dict] = {}
     entity_boost = False
     for hit in result["results"]:
         if not isinstance(hit, dict):
-            _fail("SEARCH_SHAPE:" + query_id)
+            _fail("SEARCH_SHAPE:" + _safe_text(query_id))
         metadata = hit.get("metadata")
         episode_id = metadata.get("episode_id") if isinstance(metadata, dict) else None
         if not isinstance(episode_id, str) or episode_id not in item_ids:
-            _fail("SEARCH_UNKNOWN:" + query_id)
+            _fail("SEARCH_UNKNOWN:" + _safe_text(query_id))
         if episode_id in by_id:
-            _fail("SEARCH_DUPLICATE:" + query_id)
+            _fail("SEARCH_DUPLICATE:" + _safe_text(query_id))
         score = _finite_number(hit.get("score"))
         if score is None:
-            _fail("SEARCH_SCORE:" + query_id)
+            _fail("SEARCH_SCORE:" + _safe_text(query_id))
         details = hit.get("score_details")
         if not isinstance(details, dict):
-            _fail("SEARCH_DETAILS:" + query_id)
+            _fail("SEARCH_DETAILS:" + _safe_text(query_id))
         semantic = _finite_number(details.get("semantic_score"))
         bm25 = _finite_number(details.get("bm25_score"))
         if semantic is None or bm25 is None:
-            _fail("SEARCH_DETAILS:" + query_id)
+            _fail("SEARCH_DETAILS:" + _safe_text(query_id))
         entity = _finite_number(details.get("entity_boost")) or 0.0
         if entity != 0.0:
             entity_boost = True
@@ -266,7 +275,7 @@ def _ranking_of(query_id: str, item_ids: tuple[str, ...], result: object) -> tup
     missing = [item_id for item_id in item_ids if item_id not in by_id]
     if missing:
         # The lead's ruling of 2026-11-29: name the query and how many items are missing.
-        _fail(f"RESULTS_MISSING query={query_id} missing={len(missing)}")
+        _fail(f"RESULTS_MISSING query={_safe_text(query_id)} missing={len(missing)}")
     ranking = sorted(by_id.values(), key=lambda entry: (-entry["score"], entry["id"]))
     return ranking, entity_boost
 
