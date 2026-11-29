@@ -61,13 +61,25 @@ its own (see check_memory). On line L, each --memory-ranker-arg ARG is
 appended to that fourth adapter's command line. Without the option the output
 is unchanged.
 
+Release chain9, Part O: with --scripted-only only the scripted trajectory runs
+of the six above. The failure trajectories and the model/rewrite trajectory are
+not built, the fake model endpoint is not created, and none of the checks after
+the scripted phase (the plan checks, chain-reference.py, chain-summary.py, the
+criterion-4 probes, --text-finals, --memory-store) run. The scripted
+trajectory runs and prints its own PASS/FAIL lines as usual; after its adapter
+is stopped the script prints one line
+"CHAIN_OFFLINE_SCRIPTED_DONE work dir <work>" and exits 0 when no line was a
+FAIL; a FAIL line ends the process with exit code 1 and no such line. The
+option cannot be combined with --text-finals, --memory-store or
+--memory-ranker-arg.
+
 Usage (Lumilake v0.1.10 venv; PGPASSFILE set for the database):
     <lumilake>/.venv/bin/python deploy/soc/stack/chain-offline-check.py \
         --lumilake-src <lumilake> --agent-src <analytics-agent>/src \
         --agent-python <python with pydantic and psycopg> \
         --pack-dir <chain pack> --dsn "host=127.0.0.1 port=... dbname=... user=..." \
         [--text-finals <deploy/soc/stack/chain-finals>] [--memory-store <pool.sqlite>] \
-        [--memory-ranker-arg <ARG> ...]
+        [--memory-ranker-arg <ARG> ...] [--scripted-only]
 """
 
 import argparse
@@ -282,7 +294,19 @@ def main():
     parser.add_argument("--memory-ranker-arg", action="append", default=[], metavar="ARG",
                         help="an argument appended to the memory adapter's command line (release "
                              "chain9, line L: the ranking process), repeatable")
+    parser.add_argument("--scripted-only", action="store_true",
+                        help="run only the scripted trajectory (release chain9, Part O): no "
+                             "failure or model trajectory and none of the checks after it")
     args = parser.parse_args()
+    if args.scripted_only:
+        # Part O: the scripted-only run is the six-trajectory run's first phase
+        # alone, so the options that add later phases cannot go with it. A given
+        # option counts even when its value is empty (--text-finals "").
+        for option, given in (("--text-finals", args.text_finals is not None),
+                              ("--memory-store", args.memory_store is not None),
+                              ("--memory-ranker-arg", bool(args.memory_ranker_arg))):
+            if given:
+                parser.error("--scripted-only cannot be combined with " + option)
 
     os.environ.setdefault("S3_ARCHIVE_PREFIX", "offline-check-archive")
     os.environ.setdefault("LUMILAKE_SKIP_DOTENV_CHECK", "1")
@@ -309,23 +333,32 @@ def main():
     scripted_steps = json.loads((pack / "scripted-replies.json").read_text("utf-8"))["steps"]
     specs = [{"id": "scripted", "case_id": "chain-scripted-aapl-feb", "seed": 0,
               "mode": "scripted", "replies": str(pack / "scripted-replies.json")}]
-    for name, steps in failure_replies(scripted_steps).items():
-        path = work / ("replies-%s.json" % name)
-        path.write_text(json.dumps({"steps": steps}), "utf-8")
-        specs.append({"id": name, "case_id": "chain-scripted-aapl-feb", "seed": 0,
-                      "mode": "scripted", "replies": str(path)})
-    model_specs = [{"id": "rewrite", "case_id": "chain-scripted-aapl-feb", "seed": 0,
-                    "mode": "model"}]
+    model_specs = []
+    if not args.scripted_only:
+        # Part O: the scripted-only run builds neither the failure trajectories
+        # nor the model/rewrite trajectory, and never calls failure_replies or
+        # rewrite_replies (both assume the pack's scripted first step).
+        for name, steps in failure_replies(scripted_steps).items():
+            path = work / ("replies-%s.json" % name)
+            path.write_text(json.dumps({"steps": steps}), "utf-8")
+            specs.append({"id": name, "case_id": "chain-scripted-aapl-feb", "seed": 0,
+                          "mode": "scripted", "replies": str(path)})
+        model_specs = [{"id": "rewrite", "case_id": "chain-scripted-aapl-feb", "seed": 0,
+                        "mode": "model"}]
     # As chain-run.sh: one plan per adapter process, and the run plan with all.
-    for file_name, items in (("plan-scripted.json", specs), ("plan-model.json", model_specs),
-                             ("run-plan.json", specs + model_specs)):
+    plans = [("plan-scripted.json", specs)]
+    if not args.scripted_only:
+        plans += [("plan-model.json", model_specs), ("run-plan.json", specs + model_specs)]
+    for file_name, items in plans:
         (root / file_name).write_text(json.dumps({"trajectories": items}), "utf-8")
 
     # The fake model endpoint and the transport files the model phase writes.
-    model_key = secrets.token_hex(16)
-    (root / "vllm").mkdir()
-    fake_replies = rewrite_replies(scripted_steps)
-    fake = FakeModel(model_key, fake_replies, root / "vllm" / "vllm.log")
+    fake = None
+    if not args.scripted_only:
+        model_key = secrets.token_hex(16)
+        (root / "vllm").mkdir()
+        fake_replies = rewrite_replies(scripted_steps)
+        fake = FakeModel(model_key, fake_replies, root / "vllm" / "vllm.log")
 
     token = secrets.token_hex(32)
     token_file = work / "adapter.token"
@@ -528,6 +561,11 @@ def main():
         for spec_entry in specs:
             run_trajectory(spec_entry, port)
         stop_adapters()
+        if args.scripted_only:
+            # Part O: a FAIL line raised SystemExit(1) in report() already, so
+            # reaching this line means the scripted trajectory passed.
+            print("CHAIN_OFFLINE_SCRIPTED_DONE work dir %s" % work)
+            return 0
 
         # The rewrite trajectory: a second adapter started as in the model phase,
         # its model calls going through the product's transport to the fake.
@@ -559,7 +597,8 @@ def main():
             run_trajectory(spec_entry, model_port)
     finally:
         stop_adapters()
-        fake.stop()
+        if fake is not None:
+            fake.stop()
 
     # Every plan the adapter emitted passes Lumilake's own plan checks.
     registry = {}
