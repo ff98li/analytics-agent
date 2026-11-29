@@ -1,0 +1,432 @@
+"""Tests for line M's ranking script (release chain9, `deploy/soc/stack/chain-rank-mem0.py`).
+
+The script's own checks and answer helpers run in the main test environment and must not
+need `mem0ai`.  The tests that start the real ranking script need the line's interpreter,
+given by `CHAIN_RANK_MEM0_PYTHON`, and the fastembed cache of the line, given by
+`CHAIN_RANK_MEM0_MODEL_DIR` (default: `<project>/.models/chain9-rank-mem0`); they are
+skipped when either is absent.
+
+Both protocol and environment are BRIEF.md sections 4.2 to 4.4.  The made-up
+demonstrations of `tests/fixtures/chain9-memory/demonstrations.json` are the test data;
+their episodes carry no family, feedback or error fields, so the demonstration's
+`retrieval_text` is its request text.
+"""
+
+from __future__ import annotations
+
+import importlib.metadata
+import importlib.util
+import json
+import math
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+TESTS = Path(__file__).resolve().parent
+WORKTREE = TESTS.parent
+SCRIPT = WORKTREE / "deploy" / "soc" / "stack" / "chain-rank-mem0.py"
+FIXTURES = TESTS / "fixtures" / "chain9-memory"
+MODEL_DIR = Path(os.environ.get("CHAIN_RANK_MEM0_MODEL_DIR",
+                               WORKTREE.parent / ".models" / "chain9-rank-mem0"))
+RANKER_PYTHON = os.environ.get("CHAIN_RANK_MEM0_PYTHON")
+PROTOCOL = "chain9-rank/v1"
+
+requires_library = pytest.mark.skipif(
+    not RANKER_PYTHON, reason="CHAIN_RANK_MEM0_PYTHON is not set")
+requires_model = pytest.mark.skipif(
+    not RANKER_PYTHON or not MODEL_DIR.is_dir(),
+    reason="CHAIN_RANK_MEM0_PYTHON is not set or the model directory is absent")
+
+
+def _load_script():
+    spec = importlib.util.spec_from_file_location("chain_rank_mem0", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+MODULE = _load_script()
+
+
+# -- requests ----------------------------------------------------------------------------
+
+def make_request(items=None, queries=None, options=None) -> dict:
+    items = [{"id": "a1", "text": "first text"}] if items is None else items
+    queries = [{"id": "q1", "text": "first question"}] if queries is None else queries
+    if options is None:
+        options = {"model_dir": "/abs/model-dir"}
+    return {"version": PROTOCOL, "items": items, "queries": queries, "options": options}
+
+
+def parse(payload) -> dict:
+    return MODULE.parse_request(json.dumps(payload).encode("utf-8"))
+
+
+def ascending_items(count: int) -> list[dict]:
+    return [{"id": f"i{index:03d}", "text": "text"} for index in range(count)]
+
+
+def test_a_valid_request_is_read() -> None:
+    request = make_request()
+    parsed = parse(request)
+    assert parsed["items"] == (("a1", "first text"),)
+    assert parsed["queries"] == (("q1", "first question"),)
+    assert parsed["model_dir"] == "/abs/model-dir"
+
+
+@pytest.mark.parametrize("payload, reason", [
+    ([], "REQUEST_SHAPE"),
+    ({"version": PROTOCOL, "items": [], "queries": [{"id": "q1", "text": "x"}],
+      "options": {"model_dir": "/m"}}, "ITEM_COUNT"),
+    ({"version": PROTOCOL, "items": ascending_items(101),
+      "queries": [{"id": "q1", "text": "x"}], "options": {"model_dir": "/m"}}, "ITEM_COUNT"),
+    ({"version": PROTOCOL, "items": [{"id": "a", "text": "x"}, {"id": "a", "text": "y"}],
+      "queries": [{"id": "q1", "text": "x"}], "options": {"model_dir": "/m"}}, "ITEM_DUPLICATE"),
+    ({"version": PROTOCOL, "items": [{"id": "b", "text": "x"}, {"id": "a", "text": "y"}],
+      "queries": [{"id": "q1", "text": "x"}], "options": {"model_dir": "/m"}}, "ITEM_ORDER"),
+    ({"version": PROTOCOL, "items": [{"id": "", "text": "x"}],
+      "queries": [{"id": "q1", "text": "x"}], "options": {"model_dir": "/m"}}, "ITEM_SHAPE"),
+    ({"version": PROTOCOL, "items": [{"id": "a", "text": 7}],
+      "queries": [{"id": "q1", "text": "x"}], "options": {"model_dir": "/m"}}, "ITEM_SHAPE"),
+    ({"version": PROTOCOL, "items": [{"id": "a", "text": "x", "extra": 1}],
+      "queries": [{"id": "q1", "text": "x"}], "options": {"model_dir": "/m"}}, "ITEM_SHAPE"),
+    ({"version": PROTOCOL, "items": [{"id": "a", "text": "x"}], "queries": [],
+      "options": {"model_dir": "/m"}}, "QUERY_COUNT"),
+    ({"version": PROTOCOL, "items": [{"id": "a", "text": "x"}],
+      "queries": [{"id": "q", "text": "x"}, {"id": "q", "text": "y"}],
+      "options": {"model_dir": "/m"}}, "QUERY_DUPLICATE"),
+    ({"version": "chain9-rank/v2", "items": [{"id": "a", "text": "x"}],
+      "queries": [{"id": "q1", "text": "x"}], "options": {"model_dir": "/m"}},
+     "REQUEST_VERSION"),
+    ({"version": PROTOCOL, "items": [{"id": "a", "text": "x"}],
+      "queries": [{"id": "q1", "text": "x"}], "options": {"model_dir": "/m"},
+      "extra": True}, "REQUEST_SHAPE"),
+    ({"version": PROTOCOL, "items": [{"id": "a", "text": "x"}]}, "REQUEST_SHAPE"),
+    ({"version": PROTOCOL, "items": [{"id": "a", "text": "x"}],
+      "queries": [{"id": "q1", "text": "x"}], "options": {}}, "OPTIONS_MODEL_DIR"),
+    ({"version": PROTOCOL, "items": [{"id": "a", "text": "x"}],
+      "queries": [{"id": "q1", "text": "x"}], "options": {"model_dir": ""}},
+     "OPTIONS_MODEL_DIR"),
+    ({"version": PROTOCOL, "items": [{"id": "a", "text": "x"}],
+      "queries": [{"id": "q1", "text": "x"}],
+      "options": {"model_dir": "/m", "other": "x"}}, "OPTIONS_UNKNOWN:other"),
+    ({"version": PROTOCOL, "items": [{"id": "a", "text": "x"}],
+      "queries": [{"id": "q1", "text": "x"}], "options": {"model_dir": 7}},
+     "OPTIONS_SHAPE"),
+    ({"version": PROTOCOL, "items": [{"id": "a", "text": "x"}],
+      "queries": [{"id": "q1", "text": "x"}], "options": []}, "OPTIONS_SHAPE"),
+])
+def test_a_bad_request_is_refused(payload, reason: str) -> None:
+    with pytest.raises(MODULE.RankFailed) as caught:
+        parse(payload)
+    assert caught.value.reason == reason
+
+
+def test_a_non_json_or_non_utf8_request_is_refused() -> None:
+    with pytest.raises(MODULE.RankFailed) as caught:
+        MODULE.parse_request(b"{")
+    assert caught.value.reason == "REQUEST_JSON"
+    with pytest.raises(MODULE.RankFailed) as caught:
+        MODULE.parse_request(b"\xff\xfe")
+    assert caught.value.reason == "REQUEST_UTF8"
+
+
+# -- the model directory and the library version ----------------------------------------
+
+def test_find_onnx(tmp_path: Path) -> None:
+    with pytest.raises(MODULE.RankFailed) as caught:
+        MODULE.find_onnx(str(tmp_path / "absent"))
+    assert caught.value.reason == "MODEL_DIR_MISSING"
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(MODULE.RankFailed) as caught:
+        MODULE.find_onnx(str(empty))
+    assert caught.value.reason == "MODEL_DIR_EMPTY"
+
+    two = tmp_path / "two"
+    (two / "nested").mkdir(parents=True)
+    (two / "one.onnx").write_bytes(b"x")
+    (two / "nested" / "two.onnx").write_bytes(b"y")
+    with pytest.raises(MODULE.RankFailed) as caught:
+        MODULE.find_onnx(str(two))
+    assert caught.value.reason == "MODEL_DIR_ONNX"
+
+    one = tmp_path / "one"
+    (one / "snapshot").mkdir(parents=True)
+    weight = one / "snapshot" / "model.onnx"
+    weight.write_bytes(b"weights")
+    assert MODULE.find_onnx(str(one)) == str(weight)
+
+
+def test_sha256_file(tmp_path: Path) -> None:
+    path = tmp_path / "file.bin"
+    path.write_bytes(b"abc")
+    assert MODULE.sha256_file(str(path)) == (
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+
+def test_only_mem0ai_2_2_1_is_accepted() -> None:
+    try:
+        installed = importlib.metadata.version("mem0ai")
+    except importlib.metadata.PackageNotFoundError:
+        installed = None
+    if installed == MODULE.MEM0_VERSION:
+        assert MODULE.check_library_version() == MODULE.MEM0_VERSION
+    else:
+        with pytest.raises(MODULE.RankFailed) as caught:
+            MODULE.check_library_version()
+        assert caught.value.reason == "MEM0_VERSION:" + (installed or "absent")
+
+
+def test_the_bm25_check_needs_the_encoder() -> None:
+    class SparseTextEmbedding:
+        pass
+
+    class Store:
+        def __init__(self, slot=False, encoder=None, getter=True):
+            self._has_bm25_slot = slot
+            self._bm25_encoder = encoder
+            if getter:
+                self._get_bm25_encoder = lambda: encoder
+
+    class Memory:
+        def __init__(self, store):
+            self.vector_store = store
+
+    for store in (None, Store(slot=False, encoder=SparseTextEmbedding()),
+                  Store(slot=True, encoder=None, getter=False),
+                  Store(slot=True, encoder=None),
+                  Store(slot=True, encoder=object())):
+        memory = Memory(store) if store is not None else Memory(None)
+        with pytest.raises(MODULE.RankFailed) as caught:
+            MODULE._check_bm25(memory)
+        assert caught.value.reason == "BM25_INACTIVE"
+
+    MODULE._check_bm25(Memory(Store(slot=True, encoder=SparseTextEmbedding())))
+
+
+# -- the answer helpers -----------------------------------------------------------------
+
+ITEMS = ("i-a", "i-b")
+
+
+def hit(episode_id: str, score: float, semantic: float = 0.5, bm25: float = 0.5,
+        entity: float = 0.0) -> dict:
+    return {"score": score, "metadata": {"episode_id": episode_id},
+            "score_details": {"semantic_score": semantic, "bm25_score": bm25,
+                              "entity_boost": entity}}
+
+
+def search_result(*hits: dict) -> dict:
+    return {"results": list(hits)}
+
+
+def test_a_ranking_is_sorted_and_carries_the_parts() -> None:
+    ranking, entity = MODULE._ranking_of(
+        "q1", ITEMS, search_result(hit("i-b", 0.4, 0.3, 0.5), hit("i-a", 0.9, 0.8, 0.99)))
+    assert [entry["id"] for entry in ranking] == ["i-a", "i-b"]
+    assert ranking[0] == {"id": "i-a", "score": 0.9, "detail": {"semantic": 0.8, "bm25": 0.99}}
+    assert entity is False
+
+
+def test_a_tie_is_broken_by_the_episode_id() -> None:
+    ranking, _ = MODULE._ranking_of(
+        "q1", ITEMS, search_result(hit("i-b", 0.5), hit("i-a", 0.5)))
+    assert [entry["id"] for entry in ranking] == ["i-a", "i-b"]
+
+
+def test_an_entity_boost_is_reported() -> None:
+    ranking, entity = MODULE._ranking_of(
+        "q1", ITEMS, search_result(hit("i-a", 0.9, entity=0.25), hit("i-b", 0.4)))
+    assert len(ranking) == 2 and entity is True
+
+
+def test_a_missing_item_is_refused_with_the_query_and_count() -> None:
+    with pytest.raises(MODULE.RankFailed) as caught:
+        MODULE._ranking_of("f1-news-lite-s0", ITEMS, search_result(hit("i-a", 0.5)))
+    assert caught.value.reason == "RESULTS_MISSING query=f1-news-lite-s0 missing=1"
+
+
+@pytest.mark.parametrize("result, reason", [
+    (search_result(hit("i-a", 0.5), hit("i-b", 0.4), hit("i-c", 0.3)),
+     "SEARCH_UNKNOWN:q1"),
+    (search_result(hit("i-a", 0.5), hit("i-a", 0.4), hit("i-b", 0.3)),
+     "SEARCH_DUPLICATE:q1"),
+    (search_result(hit("i-a", 0.5), {"score": None, "metadata": {"episode_id": "i-b"},
+                                     "score_details": {"semantic_score": 0.1,
+                                                       "bm25_score": 0.1}}),
+     "SEARCH_SCORE:q1"),
+    (search_result(hit("i-a", 0.5), {"score": 0.4, "metadata": {"episode_id": "i-b"}}),
+     "SEARCH_DETAILS:q1"),
+    (search_result(hit("i-a", 0.5), {"score": 0.4, "metadata": {"episode_id": "i-b"},
+                                     "score_details": {"semantic_score": float("nan"),
+                                                       "bm25_score": 0.1}}),
+     "SEARCH_DETAILS:q1"),
+    ({"results": "not a list"}, "SEARCH_SHAPE:q1"),
+])
+def test_a_bad_search_answer_is_refused(result, reason: str) -> None:
+    with pytest.raises(MODULE.RankFailed) as caught:
+        MODULE._ranking_of("q1", ITEMS, result)
+    assert caught.value.reason == reason
+
+
+def test_the_backend_is_flat_and_small() -> None:
+    backend = MODULE._backend("a" * 64, False)
+    assert backend["name"] == "mem0"
+    assert backend["embedding_model"] == "BAAI/bge-small-en-v1.5"
+    assert backend["embedding_repo"] == "Qdrant/bge-small-en-v1.5-onnx-Q"
+    assert backend["embedding_file_sha256"] == "a" * 64
+    assert (backend["dims"], backend["distance"]) == (384, "cosine")
+    assert (backend["bm25"], backend["entities"]) == (True, False)
+    assert backend["threshold"] == 0.0 and backend["store"] == "qdrant-local-memory"
+    for value in backend.values():
+        assert isinstance(value, (str, int, float, bool)) and not isinstance(value, type(None))
+    assert len(json.dumps(backend, separators=(",", ":")).encode("utf-8")) <= 4000
+
+
+# -- starting the script ----------------------------------------------------------------
+
+def protocol_env(work: Path) -> dict:
+    """The environment of BRIEF.md 4.4 (WORK is the working directory)."""
+
+    return {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(work),
+        "TMPDIR": str(work / "tmp"),
+        "LANG": "C",
+        "MEM0_TELEMETRY": "false",
+        "MEM0_DIR": str(work / "mem0"),
+        "HF_HOME": str(work / "hf"),
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+        "LANGSMITH_TRACING": "false",
+        "LANGSMITH_TRACING_V2": "false",
+        "LANGCHAIN_TRACING": "false",
+        "LANGCHAIN_TRACING_V2": "false",
+        "DO_NOT_TRACK": "1",
+        "TOKENIZERS_PARALLELISM": "false",
+        "OMP_NUM_THREADS": "1",
+        "HTTP_PROXY": "http://127.0.0.1:9",
+        "http_proxy": "http://127.0.0.1:9",
+        "HTTPS_PROXY": "http://127.0.0.1:9",
+        "https_proxy": "http://127.0.0.1:9",
+        "ALL_PROXY": "http://127.0.0.1:9",
+        "all_proxy": "http://127.0.0.1:9",
+        "NO_PROXY": "",
+        "no_proxy": "",
+    }
+
+
+def run_script(request, work: Path, python: str) -> subprocess.CompletedProcess:
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "tmp").mkdir(exist_ok=True)
+    return subprocess.run(
+        [python, "-I", "-X", "utf8", "-B", str(SCRIPT)],
+        input=json.dumps(request, ensure_ascii=False).encode("utf-8"), cwd=work,
+        env=protocol_env(work), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=180, check=False)
+
+
+def listing(directory: Path) -> dict:
+    out = {}
+    for path in sorted(directory.rglob("*")):
+        if path.is_file() or path.is_symlink():
+            out[str(path.relative_to(directory))] = path.stat().st_size
+    return out
+
+
+def fixture_request(model_dir: Path) -> dict:
+    collection = json.loads((FIXTURES / "demonstrations.json").read_text("utf-8"))
+    items = [{"id": entry["demo_id"], "text": entry["case"]["request"]}
+             for entry in collection["demonstrations"]]
+    items.sort(key=lambda entry: entry["id"])
+    return {"version": PROTOCOL, "items": items,
+            "queries": [{"id": entry["id"], "text": entry["text"]} for entry in items],
+            "options": {"model_dir": str(model_dir)}}
+
+
+def test_a_bad_request_fails_the_process(tmp_path: Path) -> None:
+    request = make_request(options={"model_dir": "/m", "unknown": "x"})
+    completed = run_script(request, tmp_path / "work", os.sys.executable)
+    assert completed.returncode == 1
+    assert completed.stdout == b""
+    first = completed.stderr.decode("utf-8").splitlines()[0]
+    assert first == "RANK_FAILED OPTIONS_UNKNOWN:unknown"
+    assert "Traceback" not in completed.stderr.decode("utf-8")
+
+
+def test_a_missing_or_empty_model_directory_fails_the_process(tmp_path: Path) -> None:
+    missing = make_request(options={"model_dir": str(tmp_path / "absent")})
+    completed = run_script(missing, tmp_path / "work-missing", os.sys.executable)
+    assert completed.returncode == 1 and completed.stdout == b""
+    assert completed.stderr.decode("utf-8").splitlines()[0] == "RANK_FAILED MODEL_DIR_MISSING"
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    empty = make_request(options={"model_dir": str(empty_dir)})
+    completed = run_script(empty, tmp_path / "work-empty", os.sys.executable)
+    assert completed.returncode == 1 and completed.stdout == b""
+    assert completed.stderr.decode("utf-8").splitlines()[0] == "RANK_FAILED MODEL_DIR_EMPTY"
+
+
+@requires_model
+def test_the_two_demonstrations_rank_themselves_first(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    request = fixture_request(MODEL_DIR)
+    item_ids = {item["id"] for item in request["items"]}
+    before = listing(MODEL_DIR)
+    completed = run_script(request, work, RANKER_PYTHON)
+    assert completed.returncode == 0, completed.stderr.decode("utf-8")
+    answer = json.loads(completed.stdout.decode("utf-8"))
+    assert answer["version"] == PROTOCOL
+    assert answer["backend"]["name"] == "mem0" and answer["backend"]["bm25"] is True
+    assert set(answer["rankings"]) == {query["id"] for query in request["queries"]}
+    entity = answer["backend"]["entities"]
+    assert entity is False
+    for query in request["queries"]:
+        ranking = answer["rankings"][query["id"]]
+        assert {entry["id"] for entry in ranking} == item_ids
+        assert len(ranking) == len(item_ids)
+        assert ranking[0]["id"] == query["id"]
+        for entry in ranking:
+            assert entry["detail"].keys() == {"semantic", "bm25"}
+            assert math.isfinite(entry["score"])
+            assert math.isfinite(entry["detail"]["semantic"])
+            assert math.isfinite(entry["detail"]["bm25"])
+        assert any(entry["detail"]["bm25"] > 0.0 for entry in ranking)
+    assert listing(MODEL_DIR) == before
+    # Nothing outside the working directory; HOME was the working directory and empty.
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["work"]
+    assert all(work in path.parents for path in tmp_path.rglob("*") if path != work)
+
+
+@requires_model
+def test_the_same_request_gives_the_same_answer(tmp_path: Path) -> None:
+    request = fixture_request(MODEL_DIR)
+    first = run_script(request, tmp_path / "work-1", RANKER_PYTHON)
+    second = run_script(request, tmp_path / "work-2", RANKER_PYTHON)
+    assert first.returncode == 0 and second.returncode == 0
+    assert json.loads(first.stdout.decode("utf-8")) == json.loads(second.stdout.decode("utf-8"))
+
+
+@requires_model
+def test_a_meaning_match_beats_an_unrelated_item(tmp_path: Path) -> None:
+    items = [
+        {"id": "rank-a", "text": "Size of the stored table expressed as row count."},
+        {"id": "rank-b", "text": "Bake bread for thirty minutes at high heat."},
+    ]
+    query = "How many records does this dataset hold?"
+    request = {"version": PROTOCOL, "items": items,
+               "queries": [{"id": "meaning", "text": query}],
+               "options": {"model_dir": str(MODEL_DIR)}}
+    assert set(query.lower().split()) & set(items[0]["text"].lower().split()) == set()
+    completed = run_script(request, tmp_path / "work", RANKER_PYTHON)
+    assert completed.returncode == 0, completed.stderr.decode("utf-8")
+    ranking = json.loads(completed.stdout.decode("utf-8"))["rankings"]["meaning"]
+    assert {entry["id"] for entry in ranking} == {"rank-a", "rank-b"}
+    assert ranking[0]["id"] == "rank-a"
+    assert math.isfinite(ranking[0]["score"])
