@@ -11,6 +11,12 @@ BRIEF.md section 4 and does what section 8.2 asks:
 - every item of the request appears exactly once in every ranking, or the call fails with
   a `RANK_FAILED` line on standard error (no partial answer, no null, no fallback).
 
+The option `scoring` selects what the answer ranks by (release chain9 variant, 2026-11-29):
+absent is Mem0's own combined score, `hybrid` the same ranking with the backend key, and
+`semantic` the embedding part `score_details["semantic_score"]` alone.  `semantic` is not
+Mem0's own ranking: the adds, the searches, the BM25 check and the completeness check run
+exactly as today, only what is returned changes.
+
 The threshold: mem0ai 2.2.1 validates `threshold` in `[0.0, 1.0]` (mem0/memory/main.py,
 `_validate_search_params`), so the brief's `-1.0` cannot be passed; 0.0 is the smallest
 value the library accepts and is what the lead approved on 2026-11-29.  The semantic
@@ -40,7 +46,8 @@ PROTOCOL_VERSION = "chain9-rank/v1"
 MEM0_VERSION = "2.2.1"
 MAX_ITEMS = 100
 MAX_QUERIES = 100
-KNOWN_OPTIONS = frozenset({"model_dir"})
+KNOWN_OPTIONS = frozenset({"model_dir", "scoring"})
+SCORING_VALUES = ("hybrid", "semantic")
 USER_ID = "chain9-pool"
 COLLECTION_NAME = "chain9"
 EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
@@ -128,10 +135,14 @@ def parse_request(raw: bytes) -> dict:
             _fail("OPTIONS_SHAPE")
         if key not in KNOWN_OPTIONS:
             _fail("OPTIONS_UNKNOWN:" + _safe_text(key))
+    scoring = options.get("scoring")
+    if scoring is not None and scoring not in SCORING_VALUES:
+        _fail("OPTIONS_SCORING")
     model_dir = options.get("model_dir")
     if not isinstance(model_dir, str) or not model_dir:
         _fail("OPTIONS_MODEL_DIR")
-    return {"items": items, "queries": queries, "model_dir": model_dir}
+    return {"items": items, "queries": queries, "model_dir": model_dir,
+            "scoring": scoring}
 
 
 # -- the model directory and the library version (pre-flight) --------------------------
@@ -242,7 +253,9 @@ def _add_item(memory: object, item_id: str, text: str) -> None:
 
 def _ranking_of(query_id: str, item_ids: tuple[str, ...], result: object) -> tuple[
         list[dict], bool]:
-    """One query's ranking, checked; the second value says an entity boost was seen."""
+    """One query's per-item records, checked; the second value says an entity boost was
+    seen.  Every record keeps the parts: Mem0's combined score and the two parts it is
+    made of."""
 
     if not isinstance(result, dict) or not isinstance(result.get("results"), list):
         _fail("SEARCH_SHAPE:" + _safe_text(query_id))
@@ -280,6 +293,22 @@ def _ranking_of(query_id: str, item_ids: tuple[str, ...], result: object) -> tup
     return ranking, entity_boost
 
 
+def _order_ranking(ranking: list[dict], scoring: str | None) -> list[dict]:
+    """The answer entries and their order for the chosen scoring: descending score,
+    then ascending id.  Absent and `hybrid` keep Mem0's own ranking; `semantic` ranks
+    by the embedding part and keeps the other two parts in the detail."""
+
+    if scoring != "semantic":
+        return ranking
+    semantic = [{"id": entry["id"], "score": entry["detail"]["semantic"],
+                 "detail": {"semantic": entry["detail"]["semantic"],
+                            "bm25": entry["detail"]["bm25"],
+                            "combined": entry["score"]}}
+                for entry in ranking]
+    semantic.sort(key=lambda entry: (-entry["score"], entry["id"]))
+    return semantic
+
+
 def _run_ranking(memory: object, request: dict) -> tuple[dict, bool]:
     for item_id, text in request["items"]:
         _add_item(memory, item_id, text)
@@ -294,12 +323,14 @@ def _run_ranking(memory: object, request: dict) -> tuple[dict, bool]:
                 threshold=THRESHOLD, explain=True)
         except Exception as exc:  # noqa: BLE001 - reported as a failed call
             _fail("SEARCH:" + type(exc).__name__)
-        rankings[query_id], seen_entity = _ranking_of(query_id, item_ids, result)
+        entries, seen_entity = _ranking_of(query_id, item_ids, result)
+        rankings[query_id] = _order_ranking(entries, request["scoring"])
         entity_boost = entity_boost or seen_entity
     return rankings, entity_boost
 
 
-def _backend(onnx_sha256: str, entity_boost: bool) -> dict:
+def _backend(onnx_sha256: str, entity_boost: bool,
+             scoring: str | None = None) -> dict:
     backend = {
         "name": "mem0",
         "library": "mem0ai " + _package_version("mem0ai"),
@@ -317,6 +348,8 @@ def _backend(onnx_sha256: str, entity_boost: bool) -> dict:
         "threshold": THRESHOLD,
         "store": "qdrant-local-memory",
     }
+    if scoring is not None:
+        backend["scoring"] = scoring
     return backend
 
 
@@ -332,8 +365,18 @@ def rank_with_library(request: dict, onnx_sha256: str) -> dict:
         memory = Memory.from_config(CONFIG)
     except Exception as exc:  # noqa: BLE001 - reported as a failed call
         _fail("LIBRARY:" + type(exc).__name__)
+    return rank_with_memory(memory, request, onnx_sha256)
+
+
+def rank_with_memory(memory: object, request: dict, onnx_sha256: str) -> dict:
+    """The answer for a checked request and a ready library object.
+
+    The tests call this with stand-in library objects, so the answer for the option
+    absent can be pinned byte for byte without the real library."""
+
     rankings, entity_boost = _run_ranking(memory, request)
-    return {"version": PROTOCOL_VERSION, "backend": _backend(onnx_sha256, entity_boost),
+    return {"version": PROTOCOL_VERSION,
+            "backend": _backend(onnx_sha256, entity_boost, request["scoring"]),
             "rankings": rankings}
 
 

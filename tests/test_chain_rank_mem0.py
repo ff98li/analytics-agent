@@ -303,6 +303,122 @@ def test_the_backend_is_flat_and_small() -> None:
     assert len(json.dumps(backend, separators=(",", ":")).encode("utf-8")) <= 4000
 
 
+# -- the scoring option (release chain9 variant) ---------------------------------------
+
+class _FakeStore:
+    _has_bm25_slot = True
+
+    def _get_bm25_encoder(self):
+        class SparseTextEmbedding:
+            pass
+        return SparseTextEmbedding()
+
+
+class FakeMemory:
+    """A stand-in library object: adds succeed, searches return the given hits."""
+
+    def __init__(self, answers: dict) -> None:
+        self.answers = answers
+        self.added: list[tuple] = []
+        self.vector_store = _FakeStore()
+
+    def add(self, text, *, user_id, metadata, infer):
+        self.added.append((metadata["episode_id"], text, user_id, infer))
+        return {"results": [{"memory": text, "id": "memory-1", "event": "ADD"}]}
+
+    def search(self, text, *, top_k, filters, threshold, explain):
+        assert (top_k, filters, threshold, explain) == (
+            2, {"user_id": MODULE.USER_ID}, MODULE.THRESHOLD, True)
+        return self.answers[text]
+
+
+FAKE_ITEMS = [{"id": "i-a", "text": "alpha"}, {"id": "i-b", "text": "beta"}]
+FAKE_HITS = {"alpha": search_result(hit("i-a", 0.9, 0.8, 0.99), hit("i-b", 0.4, 0.3, 0.5))}
+
+
+def fake_request(scoring=None) -> dict:
+    options = {"model_dir": "/m"}
+    if scoring is not None:
+        options["scoring"] = scoring
+    return parse(make_request(items=FAKE_ITEMS, queries=[{"id": "q1", "text": "alpha"}],
+                              options=options))
+
+
+def fixed_versions(monkeypatch) -> None:
+    versions = {"mem0ai": "2.2.1", "qdrant-client": "1.20.0", "fastembed": "0.9.1",
+                "onnxruntime": "1.23.2", "numpy": "2.5.5"}
+    monkeypatch.setattr(MODULE, "_package_version", lambda name: versions[name])
+
+
+def test_the_scoring_option_absent_keeps_todays_answer(monkeypatch) -> None:
+    fixed_versions(monkeypatch)
+    memory = FakeMemory(FAKE_HITS)
+    answer = MODULE.rank_with_memory(memory, fake_request(), "f" * 64)
+    expected = {
+        "version": "chain9-rank/v1",
+        "backend": {
+            "name": "mem0", "library": "mem0ai 2.2.1", "qdrant_client": "1.20.0",
+            "fastembed": "0.9.1", "onnxruntime": "1.23.2", "numpy": "2.5.5",
+            "embedding_model": "BAAI/bge-small-en-v1.5",
+            "embedding_repo": "Qdrant/bge-small-en-v1.5-onnx-Q",
+            "embedding_file_sha256": "f" * 64, "dims": 384, "distance": "cosine",
+            "bm25": True, "entities": False, "threshold": 0.0,
+            "store": "qdrant-local-memory"},
+        "rankings": {"q1": [
+            {"id": "i-a", "score": 0.9, "detail": {"semantic": 0.8, "bm25": 0.99}},
+            {"id": "i-b", "score": 0.4, "detail": {"semantic": 0.3, "bm25": 0.5}}]},
+    }
+    assert answer == expected
+    assert "scoring" not in json.dumps(answer)
+    assert memory.added == [("i-a", "alpha", MODULE.USER_ID, False),
+                            ("i-b", "beta", MODULE.USER_ID, False)]
+
+
+def test_the_scoring_option_hybrid_keeps_the_ranking_and_adds_one_backend_key(
+        monkeypatch) -> None:
+    fixed_versions(monkeypatch)
+    absent = MODULE.rank_with_memory(FakeMemory(FAKE_HITS), fake_request(), "f" * 64)
+    hybrid = MODULE.rank_with_memory(FakeMemory(FAKE_HITS), fake_request("hybrid"), "f" * 64)
+    assert hybrid["rankings"] == absent["rankings"]
+    assert hybrid["backend"] == {**absent["backend"], "scoring": "hybrid"}
+
+
+SEMANTIC_HITS = {"alpha": search_result(hit("i-a", 0.9, 0.9, 0.9),
+                                        hit("i-b", 0.85, 0.95, 0.75))}
+
+
+def test_the_scoring_option_semantic_ranks_by_the_embedding_part(monkeypatch) -> None:
+    fixed_versions(monkeypatch)
+    answer = MODULE.rank_with_memory(FakeMemory(SEMANTIC_HITS), fake_request("semantic"),
+                                     "f" * 64)
+    assert answer["backend"]["scoring"] == "semantic"
+    assert answer["rankings"]["q1"] == [
+        {"id": "i-b", "score": 0.95,
+         "detail": {"semantic": 0.95, "bm25": 0.75, "combined": 0.85}},
+        {"id": "i-a", "score": 0.9,
+         "detail": {"semantic": 0.9, "bm25": 0.9, "combined": 0.9}}]
+
+
+def test_the_scoring_semantic_tie_is_broken_by_the_id(monkeypatch) -> None:
+    fixed_versions(monkeypatch)
+    hits = {"alpha": search_result(hit("i-b", 0.9, 0.5, 0.2), hit("i-a", 0.4, 0.5, 0.1))}
+    answer = MODULE.rank_with_memory(FakeMemory(hits), fake_request("semantic"), "a" * 64)
+    assert [entry["id"] for entry in answer["rankings"]["q1"]] == ["i-a", "i-b"]
+
+
+def test_an_unknown_scoring_value_is_refused() -> None:
+    with pytest.raises(MODULE.RankFailed) as caught:
+        parse(make_request(options={"model_dir": "/m", "scoring": "cosine"}))
+    assert caught.value.reason == "OPTIONS_SCORING"
+
+
+def test_an_unknown_scoring_value_fails_the_process(tmp_path: Path) -> None:
+    request = make_request(options={"model_dir": "/m", "scoring": "cosine"})
+    completed = run_script(request, tmp_path / "work", sys.executable)
+    assert completed.returncode == 1 and completed.stdout == b""
+    assert completed.stderr.decode("utf-8").splitlines()[0] == "RANK_FAILED OPTIONS_SCORING"
+
+
 # -- starting the script ----------------------------------------------------------------
 
 def protocol_env(work: Path) -> dict:
@@ -482,6 +598,35 @@ def test_a_meaning_match_beats_an_unrelated_item(tmp_path: Path) -> None:
     assert {entry["id"] for entry in ranking} == {"rank-a", "rank-b"}
     assert ranking[0]["id"] == "rank-a"
     assert math.isfinite(ranking[0]["score"])
+
+
+@requires_model
+def test_semantic_on_the_fixture_is_deterministic_and_keeps_the_parts(tmp_path: Path) -> None:
+    base = fixture_request(MODEL_DIR)
+    semantic_request = json.loads(json.dumps(base))
+    semantic_request["options"]["scoring"] = "semantic"
+    hybrid_request = json.loads(json.dumps(base))
+    hybrid_request["options"]["scoring"] = "hybrid"
+    first = run_script(semantic_request, tmp_path / "semantic-1", RANKER_PYTHON)
+    second = run_script(semantic_request, tmp_path / "semantic-2", RANKER_PYTHON)
+    hybrid = run_script(hybrid_request, tmp_path / "hybrid", RANKER_PYTHON)
+    for completed in (first, second, hybrid):
+        assert completed.returncode == 0, completed.stderr.decode("utf-8")[-2000:]
+    semantic_answer = json.loads(first.stdout.decode("utf-8"))
+    assert semantic_answer == json.loads(second.stdout.decode("utf-8"))
+    assert semantic_answer["backend"]["scoring"] == "semantic"
+    combined_answer = json.loads(hybrid.stdout.decode("utf-8"))
+    assert combined_answer["backend"]["scoring"] == "hybrid"
+    for query_id, ranking in semantic_answer["rankings"].items():
+        assert [entry["id"] for entry in ranking] == [
+            entry["id"] for entry in combined_answer["rankings"][query_id]]
+        assert ranking == sorted(ranking, key=lambda entry: (-entry["score"], entry["id"]))
+        combined = {entry["id"]: entry for entry in combined_answer["rankings"][query_id]}
+        for entry in ranking:
+            assert entry["detail"].keys() == {"semantic", "bm25", "combined"}
+            assert entry["score"] == entry["detail"]["semantic"]
+            assert entry["detail"]["combined"] == combined[entry["id"]]["score"]
+            assert entry["detail"]["bm25"] == combined[entry["id"]]["detail"]["bm25"]
 
 
 @requires_sandbox
