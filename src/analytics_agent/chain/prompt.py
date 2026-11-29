@@ -174,8 +174,16 @@ def build_chain_prompt(
     generation_input: GenerationInput,
     context: ContextPackage,
     state: dict[str, Any],
+    *,
+    worked_example: str | None = None,
 ) -> list[InferenceMessage]:
-    """Deterministic prompt of one step; ``context`` already lists chain tables."""
+    """Deterministic prompt of one step; ``context`` already lists chain tables.
+
+    ``worked_example`` (release chain9, memory on): one line of text that goes
+    into the user message under the key ``worked_example``, between ``policy``
+    and ``chain_state``.  With None the message is the one without memory,
+    byte for byte.
+    """
 
     vocabulary = dict(_operator_vocabulary_description())
     vocabulary["output_contract_hint"] = OUTPUT_CONTRACT_HINT
@@ -202,9 +210,16 @@ def build_chain_prompt(
             for need in generation_input.output_needs
         ],
         "policy": generation_input.policy.model_dump(mode="python", warnings=False),
-        "chain_state": state,
-        "request": generation_input.request,
     }
+    if worked_example is not None:
+        # One line: no character on which str.splitlines() would split, so the
+        # block is found by its prefix "worked_example: " on one line.
+        if (not isinstance(worked_example, str) or not worked_example
+                or len(f"x{worked_example}y".splitlines()) != 1):
+            raise ValueError("worked_example must be one non-empty line")
+        payload["worked_example"] = worked_example
+    payload["chain_state"] = state
+    payload["request"] = generation_input.request
     serialized = (
         "{\n" + ",\n".join(f"{key}: {value}" for key, value in payload.items()) + "\n}"
     )

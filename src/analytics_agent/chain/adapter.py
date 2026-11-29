@@ -30,6 +30,16 @@ trajectory ended; the run script decides that from Lumilake's job records.
 
 Single-threaded on purpose: the local-http transport's deadline guard needs
 the main thread, and trajectories run one after another.
+
+Release chain9: ``--memory off`` (the default) is chain7's adapter; no store is
+opened, the module analytics_agent.chain.memory is not imported and no record
+gains a key.  ``--memory on --memory-store FILE`` opens the store once at
+start-up, before the HTTP server exists, chooses at most one worked example
+per trajectory (analytics_agent.chain.memory.open_and_choose), closes the store
+and writes the choices to <record dir>/memory.json.  Every step of a trajectory
+with an example then carries one line ``worked_example: ...`` in its user
+message, which a rewrite of the step resends unchanged; the call and trajectory
+records say which block stood in which request.
 """
 
 from __future__ import annotations
@@ -108,6 +118,9 @@ OBSERVATION_LEAD = "Here is the observation from the last round."
 _ROWS_RE = re.compile(r"^rows=(\d+)$", re.M)
 _TRAJECTORY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _PATH_RE = re.compile(r"^/t/([a-z0-9][a-z0-9_-]{0,31})/v1/chat/completions$")
+# Release chain9. The same names as analytics_agent.chain.memory.MEMORY_MODES,
+# written out so that mode off never imports that module.
+MEMORY_MODE_NAMES = ("off", "on")
 
 
 @dataclass
@@ -336,7 +349,15 @@ class Engine:
         text_mode: str = "off",
         text_model: str | None = None,
         text_url_base: str | None = None,
+        memory_mode: str = "off",
+        memory_choices: dict[str, Any] | None = None,
     ) -> None:
+        if memory_mode not in MEMORY_MODE_NAMES:
+            raise ValueError(f"memory_mode must be one of {', '.join(MEMORY_MODE_NAMES)}")
+        if memory_mode == "off" and memory_choices is not None:
+            raise ValueError("memory_mode off takes no memory_choices")
+        if memory_mode == "on" and memory_choices is None:
+            raise ValueError("memory_mode on needs memory_choices")
         if not 0 <= max_rewrites <= MAX_REWRITES:
             raise ValueError(f"max_rewrites must be 0..{MAX_REWRITES}")
         if rewrite_seed is not None and (type(rewrite_seed) is not int or rewrite_seed < 0):
@@ -360,6 +381,14 @@ class Engine:
         self.text_mode = text_mode
         self.text_model = text_model
         self.text_url_base = text_url_base
+        # Release chain9: memory on imports the memory module here and only here.
+        self.memory_mode = memory_mode
+        self.memory_choices: dict[str, Any] = {}
+        if memory_mode == "on":
+            from analytics_agent.chain import memory as memory_module
+
+            self._memory = memory_module
+            self.memory_choices = dict(memory_choices or {})
         self._clock = clock
         self._monotonic = monotonic
         self._call_started = monotonic()
@@ -376,7 +405,23 @@ class Engine:
             handle.write("\n")
         os.replace(temporary, path)
 
+    def _choice(self, trajectory: Trajectory) -> Any:
+        """Memory on only: the trajectory's choice, or "no example" (NOT_CHOSEN)."""
+
+        return (self.memory_choices.get(trajectory.trajectory_id)
+                or self._memory.MemoryChoice.missing(trajectory.trajectory_id))
+
     def _summary(self, trajectory: Trajectory) -> dict[str, Any]:
+        summary = self._summary_off(trajectory)
+        if self.memory_mode == "on":
+            for entry, step in zip(summary["steps"], trajectory.steps):
+                memory = step.get("memory") or {}
+                entry["memory"] = {key: memory.get(key) for key in (
+                    "status", "shown_step", "block_sha256", "added_bytes")}
+            summary["memory"] = self._choice(trajectory).record()
+        return summary
+
+    def _summary_off(self, trajectory: Trajectory) -> dict[str, Any]:
         return {
             "trajectory_id": trajectory.trajectory_id,
             "case_id": trajectory.case.case_id,
@@ -501,7 +546,16 @@ class Engine:
 
         context = step_context(self.pack.context, trajectory.materialized)
         state = chain_state(step_index, trajectory.prior, self.step_budget)
-        first = build_chain_prompt(trajectory.case, context, state)
+        block = None
+        if self.memory_mode == "on":
+            # Set before the byte check, so a step refused for its size still
+            # names its block.
+            block, record["memory"] = self._memory.block_for_step(
+                self._choice(trajectory), step_index)
+        if block is None:
+            first = build_chain_prompt(trajectory.case, context, state)
+        else:
+            first = build_chain_prompt(trajectory.case, context, state, worked_example=block)
         # The step's prompt keys describe the first request; a rewrite adds two
         # messages to it, which its own attempt entry records.
         record["prompt"] = [{"role": m.role, "content": m.content} for m in first]
@@ -529,6 +583,8 @@ class Engine:
                 "prompt_bytes": _message_bytes(messages),
                 "added_messages": [{"role": m.role, "content": m.content} for m in added],
             }
+            if self.memory_mode == "on":
+                attempt["memory_block_sha256"] = record["memory"]["block_sha256"]
             record["attempts"].append(attempt)
             # The step's reply keys describe the last attempt only, so nothing
             # of an earlier one may stay while this one is under way.
@@ -885,6 +941,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--text-url-base", metavar="URL",
                         help="base of the text request URL (engine); the trajectory id and "
                              "/engine/v1/chat/completions are appended")
+    parser.add_argument("--memory", choices=MEMORY_MODE_NAMES, default="off",
+                        help="off (as chain7): no store is opened and the prompt is unchanged; "
+                             "on: one worked example per trajectory from --memory-store")
+    parser.add_argument("--memory-store", type=Path, metavar="FILE",
+                        help="the SQLite memory store read at start-up (memory on only)")
     return parser
 
 
@@ -902,6 +963,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--text-mode {args.text_mode} needs --text-model")
     if args.text_mode == "engine" and not args.text_url_base:
         parser.error("--text-mode engine needs --text-url-base")
+    if args.memory == "on" and args.memory_store is None:
+        parser.error("--memory on needs --memory-store")
+    if args.memory != "on" and args.memory_store is not None:
+        parser.error("--memory-store needs --memory on")
     token = args.token_file.read_text(encoding="utf-8").strip()
     if len(token) < 32:
         parser.error("the token file must hold a bearer of at least 32 characters")
@@ -915,10 +980,27 @@ def main(argv: list[str] | None = None) -> int:
     specs = loads_strict(args.trajectories.read_text(encoding="utf-8"))["trajectories"]
     trajectories = build_trajectories(pack, specs, args.trajectories.parent, model_source)
     args.record_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    memory: dict[str, Any] = {}
+    memory_note = ""
+    if args.memory == "on":
+        # Release chain9: the store is opened, read and closed here, on the main
+        # thread, before the HTTP server exists. open_and_choose never raises.
+        from analytics_agent.chain.memory import open_and_choose, write_memory_start
+
+        start = open_and_choose(
+            args.memory_store, context=pack.context, pack_cases=pack.cases,
+            pack_dir=args.pack_dir,
+            cases_by_trajectory={tid: t.case for tid, t in trajectories.items()})
+        write_memory_start(args.record_dir, start)
+        for line in start.lines():
+            print(line, flush=True)
+        memory = {"memory_mode": "on", "memory_choices": dict(start.choices)}
+        chosen = sum(1 for choice in start.choices.values() if choice.status == "chosen")
+        memory_note = f", memory on: {chosen} of {len(trajectories)} trajectories with an example"
     engine = Engine(pack, trajectories, args.record_dir, max_rewrites=args.max_rewrites,
                     rewrite_start_limit=args.rewrite_start_limit,
                     rewrite_seed=args.rewrite_seed, text_mode=args.text_mode,
-                    text_model=args.text_model, text_url_base=args.text_url_base)
+                    text_model=args.text_model, text_url_base=args.text_url_base, **memory)
     server = _Server(engine, token)
     port = server.server_address[1]
     temporary = args.port_file.with_name(args.port_file.name + ".tmp")
@@ -926,7 +1008,7 @@ def main(argv: list[str] | None = None) -> int:
     os.replace(temporary, args.port_file)
     seed_note = "" if args.rewrite_seed is None else f", rewrite seed {args.rewrite_seed}"
     print(f"chain-adapter listening on 127.0.0.1:{port} for {len(trajectories)} "
-          f"trajectories, max rewrites {args.max_rewrites}{seed_note}", flush=True)
+          f"trajectories, max rewrites {args.max_rewrites}{seed_note}{memory_note}", flush=True)
 
     def stop(signum: int, frame: Any) -> None:
         raise SystemExit(0)

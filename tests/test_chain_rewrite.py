@@ -1223,6 +1223,9 @@ def _script_flags() -> tuple[list[str], list[str], list[str], dict[str, str]]:
     model = re.search(r'start_adapter "\$1"(.*?); then',
                       _joined(script), re.S).group(1)
     model = model.replace('${text_args[@]+"${text_args[@]}"}', " ")
+    # Chain9: run_model_pass also adds $(memory_args), which prints nothing
+    # unless the memory switch is set and a pool was built.
+    model = model.replace("$(memory_args)", " ")
     scripted = re.search(r'start_adapter "\$chain_dir/plan-scripted\.json"(.*?); then',
                          _joined(script), re.S).group(1)
     return fixed, shlex.split(model), shlex.split(scripted), variables
@@ -1264,6 +1267,22 @@ def test_the_run_script_s_flags_are_accepted() -> None:
     plain = build_parser().parse_args(_resolved(fixed + scripted, variables))
     assert plain.max_rewrites == 0 and plain.rewrite_start_limit == 540.0
     assert plain.rewrite_seed is None
+    # Chain9: the model phase alone carries $(memory_args). With the switch
+    # unset the command line is the one above, memory off; after a pool build
+    # it gains the two options chain-memory-lib.sh prints.
+    script = _joined((STACK / "chain-run.sh").read_text("utf-8"))
+    assert script.count("$(memory_args)") == 1
+    assert "$(memory_args)" in re.search(r'start_adapter "\$1"(.*?); then',
+                                         script, re.S).group(1)
+    assert args.memory == "off" and args.memory_store is None
+    assert plain.memory == "off" and plain.memory_store is None
+    lib = (STACK / "chain-memory-lib.sh").read_text("utf-8")
+    printed = re.findall(r"""printf '%s\\n' "(--memory [^"]*)\"""", lib)
+    assert len(printed) == 1
+    with_memory = build_parser().parse_args(
+        _resolved(fixed + model + shlex.split(printed[0]), variables))
+    assert with_memory.memory == "on"
+    assert with_memory.memory_store == Path("/placeholder/chain_dir_memory_pool.sqlite")
 
 
 def test_the_start_limit_and_one_call_end_below_the_planner_timeout() -> None:

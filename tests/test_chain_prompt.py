@@ -392,3 +392,100 @@ def test_the_rewrite_prompt_is_four_messages() -> None:
     assert [(m.role, m.content) for m in rewrite] == [
         (first[0].role, first[0].content), (first[1].role, first[1].content),
         ("assistant", '{"refused": true}'), ("user", repair)]
+
+
+# -- release chain9: the worked example ----------------------------------------
+
+E4D48CC = "e4d48cc"
+BLOCK = '{"purpose":"made-up block","request":"For ZZA ...","step_plan":{"a":1}}'
+
+
+def _states(pack) -> list[tuple[object, object, dict]]:
+    """Every pack case (the four development cases and the scripted one) at
+    every step index k = 1..STEP_BUDGET, with k-1 earlier steps in the chain
+    state and the context listing their tables."""
+
+    first = scripted_steps()[0]
+    validation = validate_step(first, pack.cases["chain-scripted-aapl-feb"], pack.context,
+                               step_index=1)
+    relation = validation.materialized
+    combos = []
+    for case in pack.cases.values():
+        for k in range(1, STEP_BUDGET + 1):
+            materialized = [Materialized(i, relation.name, relation.from_node, relation.columns)
+                            for i in range(1, k)]
+            prior = [{"step": m.step_index, "table": m.table,
+                      "observation": f"rows=1\npreview=[{{\"step\": {m.step_index}}}]"}
+                     for m in materialized]
+            combos.append((case, step_context(pack.context, materialized),
+                           chain_state(k, prior, STEP_BUDGET)))
+    return combos
+
+
+def _old_prompt_module(tmp_path):
+    """build_chain_prompt as it stood at e4d48cc, imported under another name."""
+
+    import importlib.util
+    import subprocess
+
+    from chain_support import REPO
+
+    try:
+        source = subprocess.run(
+            ["git", "-C", str(REPO), "show", f"{E4D48CC}:src/analytics_agent/chain/prompt.py"],
+            check=True, capture_output=True, text=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip(f"git cannot show {E4D48CC}")
+    path = tmp_path / "chain_prompt_e4d48cc.py"
+    path.write_text(source, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("chain_prompt_e4d48cc", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_no_worked_example_is_byte_identical(tmp_path) -> None:
+    pack = require_pack()
+    old = _old_prompt_module(tmp_path)
+    combos = _states(pack)
+    assert len(combos) == len(pack.cases) * STEP_BUDGET == 15
+    for case, context, state in combos:
+        before = old.build_chain_prompt(case, context, state)
+        for now in (build_chain_prompt(case, context, state),
+                    build_chain_prompt(case, context, state, worked_example=None)):
+            assert [(m.role, m.content) for m in now] == [(m.role, m.content) for m in before]
+            assert messages_sha256(now) == messages_sha256(before)
+
+
+def test_worked_example_line_position() -> None:
+    pack = require_pack()
+    for case, context, state in _states(pack):
+        plain = build_chain_prompt(case, context, state)
+        shown = build_chain_prompt(case, context, state, worked_example=BLOCK)
+        assert shown[0].content == plain[0].content == CHAIN_SYSTEM_INSTRUCTION
+        lines = shown[1].content.split("\n")
+        assert len(lines) == 12 and len(plain[1].content.split("\n")) == 11
+        assert lines[7].startswith("policy: ")
+        assert lines[8] == f"worked_example: {BLOCK},"
+        assert lines[9].startswith("chain_state: ")
+        assert [line for line in lines if line.startswith("worked_example: ")] == [lines[8]]
+        assert "\n".join(lines[:8] + lines[9:]) == plain[1].content
+        assert len(shown[1].content.encode()) - len(plain[1].content.encode()) == \
+            len(BLOCK.encode()) + 18
+
+
+@pytest.mark.parametrize("bad", ["", "a\nb", "a\rb", "a b", "a b", "a\x85b",
+                                 "a\x0bb", "a\x1cb", 7, b"bytes"])
+def test_worked_example_is_one_line(bad) -> None:
+    pack = require_pack()
+    case, context, state = _states(pack)[0]
+    with pytest.raises(ValueError):
+        build_chain_prompt(case, context, state, worked_example=bad)
+
+
+def test_rewrite_carries_the_block() -> None:
+    pack = require_pack()
+    case, context, state = _states(pack)[1]
+    first = build_chain_prompt(case, context, state, worked_example=BLOCK)
+    rewrite = build_rewrite_prompt(first, '{"x": 1}', build_repair_message(["- X at $: y"]))
+    assert rewrite[1] == first[1] and f"\nworked_example: {BLOCK},\n" in rewrite[1].content

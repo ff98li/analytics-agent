@@ -1,0 +1,518 @@
+{
+  "schema_version": "chain-demonstration-collection/v1",
+  "context_ref": "finance-chain-dev-v01",
+  "context_sha256": "81aa2dc4e4a6b786262a15ba03849c1cb94febc80c2f7480be726d46d09cb5d3",
+  "binding_sha256": "4985287adbb1e5d0c026444d14b9b45cf339828bbabc549e8752bae458351914",
+  "demonstrations": [
+    {
+      "demo_id": "demo-v01-zza-july-swing",
+      "structure": "bars-one-symbol",
+      "pool": {
+        "split": "train",
+        "retrieval_eligible": true
+      },
+      "case": {
+        "schema_version": "generation-input/v1",
+        "case_id": "demo-v01-zza-july-swing",
+        "request": "For ZZA in [2025-07-01T00:00:00Z, 2025-08-01T00:00:00Z), find the highest and the lowest observed close and the number of bars, then report 100*(peak_close/trough_close-1) as swing_pct together with the bar count. Keep outputs private.",
+        "context_ref": "finance-chain-dev-v01",
+        "allowed_inputs": [
+          {
+            "name": "symbols",
+            "type": "text",
+            "binding": {
+              "kind": "literal_list",
+              "values": [
+                "ZZA"
+              ]
+            }
+          },
+          {
+            "name": "window",
+            "type": "timestamp",
+            "binding": {
+              "kind": "literal_list",
+              "values": [
+                "2025-07-01T00:00:00Z",
+                "2025-08-01T00:00:00Z"
+              ]
+            }
+          },
+          {
+            "name": "arithmetic_constants",
+            "type": "integer",
+            "binding": {
+              "kind": "literal_list",
+              "values": [
+                0,
+                1,
+                100
+              ]
+            }
+          }
+        ],
+        "output_needs": [
+          {
+            "name": "swing_pct",
+            "description": "ZZA July swing in percent, explicitly calculated.",
+            "format": "number",
+            "nullable": true
+          },
+          {
+            "name": "bar_tally",
+            "description": "Number of ZZA bars in the window.",
+            "format": "integer",
+            "nullable": false
+          }
+        ],
+        "policy": {
+          "policy_version": "privacy-v0.2",
+          "execution_domain": "LOCAL_TRUSTED",
+          "forbidden_capabilities": [
+            "external_network",
+            "shell",
+            "host_path"
+          ]
+        },
+        "split": "dev",
+        "retrieval_eligible": false,
+        "annotation_status": "draft_by_agent",
+        "human_review": {
+          "status": "pending",
+          "reviewer": null,
+          "reviewed_at": null,
+          "decision": null
+        },
+        "source_attribution": "Made-up test fixture of release chain9 (tickers ZZA and ZZB); not a development case."
+      },
+      "steps": [
+        {
+          "step_index": 1,
+          "kind": "continue",
+          "plan": {
+            "schema_version": "dynamic-chain-step/v1",
+            "disposition": "generate",
+            "continuation": "continue",
+            "nodes": [
+              {
+                "node_id": "bars",
+                "op": "scan",
+                "inputs": [],
+                "params": {
+                  "op": "scan",
+                  "table": "demo.fact_ohlc_10m",
+                  "columns": [
+                    "symbol",
+                    "timestamp",
+                    "close"
+                  ]
+                }
+              },
+              {
+                "node_id": "july",
+                "op": "filter",
+                "inputs": [
+                  "bars"
+                ],
+                "params": {
+                  "op": "filter",
+                  "predicates": [
+                    {
+                      "column": "symbol",
+                      "op": "in",
+                      "values": [
+                        "ZZA"
+                      ]
+                    },
+                    {
+                      "column": "timestamp",
+                      "op": "ge",
+                      "value": "2025-07-01T00:00:00Z"
+                    },
+                    {
+                      "column": "timestamp",
+                      "op": "lt",
+                      "value": "2025-08-01T00:00:00Z"
+                    }
+                  ]
+                }
+              },
+              {
+                "node_id": "span",
+                "op": "aggregate",
+                "inputs": [
+                  "july"
+                ],
+                "params": {
+                  "op": "aggregate",
+                  "group_by": [
+                    "symbol"
+                  ],
+                  "measures": [
+                    {
+                      "name": "peak_close",
+                      "func": "max",
+                      "column": "close",
+                      "declared_type": "number"
+                    },
+                    {
+                      "name": "trough_close",
+                      "func": "min",
+                      "column": "close",
+                      "declared_type": "number"
+                    },
+                    {
+                      "name": "bar_tally",
+                      "func": "count",
+                      "declared_type": "integer"
+                    }
+                  ]
+                }
+              }
+            ],
+            "materialize": [
+              {
+                "name": "july_swing",
+                "from": "span"
+              }
+            ],
+            "outputs": [],
+            "unsupported": [],
+            "unresolved": [],
+            "private_scope": "private"
+          },
+          "plan_sha256": "4ed77b9db6f2f87a8d897867e0e45ece0a6b9545cfcc49baa55eb30842d9f52a",
+          "materialized": {
+            "table": "chain.s1_july_swing",
+            "columns": [
+              {
+                "name": "symbol",
+                "type": "text",
+                "nullable": false
+              },
+              {
+                "name": "peak_close",
+                "type": "number",
+                "nullable": true
+              },
+              {
+                "name": "trough_close",
+                "type": "number",
+                "nullable": true
+              },
+              {
+                "name": "bar_tally",
+                "type": "integer",
+                "nullable": false
+              }
+            ],
+            "rows": 1
+          },
+          "compiled_sha256": []
+        },
+        {
+          "step_index": 2,
+          "kind": "final",
+          "plan": {
+            "schema_version": "dynamic-chain-step/v1",
+            "disposition": "generate",
+            "continuation": "final",
+            "nodes": [
+              {
+                "node_id": "swing",
+                "op": "scan",
+                "inputs": [],
+                "params": {
+                  "op": "scan",
+                  "table": "chain.s1_july_swing"
+                }
+              },
+              {
+                "node_id": "pct",
+                "op": "derive",
+                "inputs": [
+                  "swing"
+                ],
+                "params": {
+                  "op": "derive",
+                  "columns": [
+                    {
+                      "name": "swing_pct",
+                      "declared_type": "number",
+                      "expr": {
+                        "kind": "binary",
+                        "operator": "multiply",
+                        "operands": [
+                          {
+                            "kind": "literal",
+                            "value_type": "integer",
+                            "value": 100
+                          },
+                          {
+                            "kind": "binary",
+                            "operator": "subtract",
+                            "operands": [
+                              {
+                                "kind": "binary",
+                                "operator": "divide",
+                                "operands": [
+                                  {
+                                    "kind": "column",
+                                    "name": "peak_close"
+                                  },
+                                  {
+                                    "kind": "column",
+                                    "name": "trough_close"
+                                  }
+                                ]
+                              },
+                              {
+                                "kind": "literal",
+                                "value_type": "integer",
+                                "value": 1
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "materialize": [],
+            "outputs": [
+              {
+                "name": "swing_pct",
+                "from": "pct",
+                "field": "swing_pct",
+                "nullable": true
+              },
+              {
+                "name": "bar_tally",
+                "from": "pct",
+                "field": "bar_tally",
+                "nullable": false
+              }
+            ],
+            "unsupported": [],
+            "unresolved": [],
+            "private_scope": "private"
+          },
+          "plan_sha256": "9d7d1f0bb51857d268fa73710aee4f8e1ab97134d5ca72dc1e0e998a79da7332",
+          "materialized": null,
+          "compiled_sha256": []
+        }
+      ],
+      "verification": {
+        "verified": true,
+        "checked_at": "2026-11-14T12:00:00+08:00",
+        "tree_commit": "e4d48cc",
+        "lumilake_commit": "c8d5eda",
+        "database": "none: a unit-test fixture, never run on data",
+        "dump_sha256": null,
+        "final_relations": [],
+        "checker": {
+          "agent": "fixture",
+          "sql_sha256": null,
+          "agrees": true
+        },
+        "leak_check": "ok",
+        "added_bytes": [
+          1629,
+          1710,
+          1710
+        ],
+        "verify_json_sha256": null
+      }
+    },
+    {
+      "demo_id": "demo-v01-zzb-pair-bars",
+      "structure": "bars-two-symbols",
+      "pool": {
+        "split": "train",
+        "retrieval_eligible": true
+      },
+      "case": {
+        "schema_version": "generation-input/v1",
+        "case_id": "demo-v01-zzb-pair-bars",
+        "request": "For ZZA and ZZB together in [2025-07-01T00:00:00Z, 2025-08-01T00:00:00Z), count the stored bars of both tickers and report that count as pair_bar_total.",
+        "context_ref": "finance-chain-dev-v01",
+        "allowed_inputs": [
+          {
+            "name": "symbols",
+            "type": "text",
+            "binding": {
+              "kind": "literal_list",
+              "values": [
+                "ZZA",
+                "ZZB"
+              ]
+            }
+          },
+          {
+            "name": "window",
+            "type": "timestamp",
+            "binding": {
+              "kind": "literal_list",
+              "values": [
+                "2025-07-01T00:00:00Z",
+                "2025-08-01T00:00:00Z"
+              ]
+            }
+          },
+          {
+            "name": "arithmetic_constants",
+            "type": "integer",
+            "binding": {
+              "kind": "literal_list",
+              "values": [
+                0,
+                1,
+                100
+              ]
+            }
+          }
+        ],
+        "output_needs": [
+          {
+            "name": "pair_bar_total",
+            "description": "Bars of ZZA and ZZB in the window, counted together.",
+            "format": "integer",
+            "nullable": false
+          }
+        ],
+        "policy": {
+          "policy_version": "privacy-v0.2",
+          "execution_domain": "LOCAL_TRUSTED",
+          "forbidden_capabilities": [
+            "external_network",
+            "shell",
+            "host_path"
+          ]
+        },
+        "split": "dev",
+        "retrieval_eligible": false,
+        "annotation_status": "draft_by_agent",
+        "human_review": {
+          "status": "pending",
+          "reviewer": null,
+          "reviewed_at": null,
+          "decision": null
+        },
+        "source_attribution": "Made-up test fixture of release chain9 (tickers ZZA and ZZB); not a development case."
+      },
+      "steps": [
+        {
+          "step_index": 1,
+          "kind": "final",
+          "plan": {
+            "schema_version": "dynamic-chain-step/v1",
+            "disposition": "generate",
+            "continuation": "final",
+            "nodes": [
+              {
+                "node_id": "bars",
+                "op": "scan",
+                "inputs": [],
+                "params": {
+                  "op": "scan",
+                  "table": "demo.fact_ohlc_10m",
+                  "columns": [
+                    "symbol",
+                    "timestamp",
+                    "close"
+                  ]
+                }
+              },
+              {
+                "node_id": "july",
+                "op": "filter",
+                "inputs": [
+                  "bars"
+                ],
+                "params": {
+                  "op": "filter",
+                  "predicates": [
+                    {
+                      "column": "symbol",
+                      "op": "in",
+                      "values": [
+                        "ZZA",
+                        "ZZB"
+                      ]
+                    },
+                    {
+                      "column": "timestamp",
+                      "op": "ge",
+                      "value": "2025-07-01T00:00:00Z"
+                    },
+                    {
+                      "column": "timestamp",
+                      "op": "lt",
+                      "value": "2025-08-01T00:00:00Z"
+                    }
+                  ]
+                }
+              },
+              {
+                "node_id": "total",
+                "op": "aggregate",
+                "inputs": [
+                  "july"
+                ],
+                "params": {
+                  "op": "aggregate",
+                  "group_by": [],
+                  "measures": [
+                    {
+                      "name": "pair_bar_total",
+                      "func": "count",
+                      "declared_type": "integer"
+                    }
+                  ]
+                }
+              }
+            ],
+            "materialize": [],
+            "outputs": [
+              {
+                "name": "pair_bar_total",
+                "from": "total",
+                "field": "pair_bar_total",
+                "nullable": false
+              }
+            ],
+            "unsupported": [],
+            "unresolved": [],
+            "private_scope": "private"
+          },
+          "plan_sha256": "f32216d0bfa11e234ba4ccf15298776c35497e4b769faade30a9f9500ba97ab5",
+          "materialized": null,
+          "compiled_sha256": []
+        }
+      ],
+      "verification": {
+        "verified": true,
+        "checked_at": "2026-11-14T12:00:00+08:00",
+        "tree_commit": "e4d48cc",
+        "lumilake_commit": "c8d5eda",
+        "database": "none: a unit-test fixture, never run on data",
+        "dump_sha256": null,
+        "final_relations": [],
+        "checker": {
+          "agent": "fixture",
+          "sql_sha256": null,
+          "agrees": true
+        },
+        "leak_check": "ok",
+        "added_bytes": [
+          1438,
+          1438,
+          1438
+        ],
+        "verify_json_sha256": null
+      }
+    }
+  ]
+}

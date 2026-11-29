@@ -434,3 +434,421 @@ def test_engine_refuses_bad_text_settings(tmp_path: Path) -> None:
         assert stopped.value.code == 2
     args = build_parser().parse_args(base)
     assert (args.text_mode, args.text_model, args.text_url_base) == ("off", None, None)
+
+
+# -- release chain9: memory off and on ---------------------------------------------
+
+import os  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
+from analytics_agent.chain.memory import MemoryChoice, build_store, open_and_choose  # noqa: E402
+
+from chain_support import PACK_DIR  # noqa: E402
+
+E4D48CC = "e4d48cc"
+CHAIN9_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "chain9-memory"
+CALL_KEYS = {"adapter_stop_detail", "adapter_stop_reason", "available_nodes", "call", "case_id",
+             "observation", "received_at", "reply", "request", "request_sha256", "seed", "state",
+             "step", "trajectory_id"}
+EMITTED_STEP_KEYS = {"attempts", "candidate", "compiled", "execution", "issue_codes", "kind",
+                     "model", "observed", "observed_rows", "op_ids", "outcome", "prompt",
+                     "prompt_bytes", "prompt_sha256", "rewrite_stop", "step_index", "validation"}
+ATTEMPT_KEYS = {"added_messages", "attempt", "candidate", "issue_codes", "kind", "model",
+                "outcome", "prompt_bytes", "prompt_sha256", "report", "requested_at", "seed",
+                "validation", "verdict"}
+TRAJECTORY_KEYS = {"adapter_stop_detail", "adapter_stop_reason", "case_id", "compiler_version",
+                   "max_rewrites", "mode", "planner_calls", "prompt_version", "repair_version",
+                   "rewrite_seed", "rewrite_start_limit_seconds", "seed", "step_budget", "steps",
+                   "trajectory_id"}
+SUMMARY_STEP_KEYS = {"attempts", "issue_codes", "kind", "observed", "observed_rows", "op_ids",
+                     "outcome", "rewrite_stop", "step_index"}
+# Drives the scripted trajectory, and one whose first step is refused once and
+# then rewritten, through an Engine of whichever tree is on PYTHONPATH.
+DRIVER = r'''
+import copy, json, sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+from analytics_agent.chain.adapter import Engine, ModelReply, Pack, ScriptedReplies, Trajectory
+
+pack_dir, out = Path(sys.argv[1]), Path(sys.argv[2])
+pack = Pack.load(pack_dir)
+steps = json.loads((pack_dir / "scripted-replies.json").read_text("utf-8"))["steps"]
+wrong = copy.deepcopy(steps[0])
+wrong["nodes"][1]["params"]["predicates"][0]["value"] = "MSFT"
+
+class Refused(ScriptedReplies):
+    def __init__(self, steps):
+        super().__init__(steps)
+        self.first = True
+    def reply(self, step_index, messages, seed):
+        if self.first:
+            self.first = False
+            return ModelReply("scripted", True, content=copy.deepcopy(wrong),
+                              raw_text=json.dumps(wrong))
+        return super().reply(step_index, messages, seed)
+
+case = pack.cases["chain-scripted-aapl-feb"]
+trajectories = {"t1": Trajectory("t1", case, 3, "scripted", ScriptedReplies(steps)),
+                "t2": Trajectory("t2", case, 0, "model", Refused(steps))}
+engine = Engine(pack, trajectories, out, clock=lambda _: "-", monotonic=lambda: 0.0,
+                max_rewrites=1, rewrite_seed=5)
+obs = 'rows=1\nfirst_open: n=1\npreview=[{"symbol": "AAPL"}]'
+def body(nodes, observation=None):
+    system = "planner\n\nAVAILABLE NODES (existing, immutable, reference by id):\n" + \
+        ", ".join(["Symbols", *nodes])
+    user = ("Emit the first subgraph." if observation is None else
+            "Here is the observation from the last round. Next.\n\n" + observation)
+    return {"model": "m", "messages": [{"role": "system", "content": system},
+                                        {"role": "user", "content": user}]}
+for tid in ("t1", "t2"):
+    for request in (body([]), body(["s1_feb_ohlc"], obs),
+                    body(["s1_feb_ohlc", "s2_r1", "s2_r2"], "rows=4\npreview=[]")):
+        engine.handle(tid, request, json.dumps(request).encode("utf-8"))
+from analytics_agent.chain.adapter import build_parser
+base = ["--pack-dir", "p", "--trajectories", "t", "--record-dir", "r", "--token-file", "k",
+        "--port-file", "f", "--max-rewrites", "4", "--rewrite-seed", "67"]
+print("PARSER " + json.dumps({k: (str(v) if v is not None and not isinstance(v, (int, float, str))
+                                  else v) for k, v in vars(build_parser().parse_args(base)).items()},
+                             sort_keys=True))
+print("DRIVER_OK")
+'''
+
+
+def run_driver(src: Path, out: Path, work: Path) -> dict:
+    """Runs DRIVER on the tree under src; returns the parsed defaults it printed."""
+
+    driver = work / "chain9_driver.py"
+    driver.write_text(DRIVER, "utf-8")
+    env = {**os.environ, "PYTHONPATH": str(src), "PYTHONDONTWRITEBYTECODE": "1"}
+    result = subprocess.run([sys.executable, str(driver), str(PACK_DIR), str(out)],
+                            capture_output=True, text=True, env=env, cwd=str(work))
+    assert result.returncode == 0 and "DRIVER_OK" in result.stdout, result.stderr[-2000:]
+    (line,) = [l for l in result.stdout.splitlines() if l.startswith("PARSER ")]
+    return json.loads(line[len("PARSER "):])
+
+
+def old_src(tmp_path: Path) -> Path:
+    """src/ of e4d48cc, unpacked from git into tmp_path."""
+
+    target = tmp_path / "e4d48cc"
+    target.mkdir()
+    try:
+        archive = subprocess.run(["git", "-C", str(REPO), "archive", E4D48CC, "src"],
+                                 check=True, capture_output=True).stdout
+        subprocess.run(["tar", "-x", "-C", str(target)], input=archive, check=True,
+                       capture_output=True)
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip(f"git cannot archive {E4D48CC}")
+    return target / "src"
+
+
+def tree_json(directory: Path) -> dict[str, object]:
+    return {str(p.relative_to(directory)): json.loads(p.read_text("utf-8"))
+            for p in sorted(directory.rglob("*.json"))}
+
+
+def test_memory_off_records_equal_e4d48cc(tmp_path: Path) -> None:
+    require_pack()
+    work = tmp_path / "work"
+    work.mkdir()
+    old_args = run_driver(old_src(tmp_path), tmp_path / "old", work)
+    new_args = run_driver(REPO / "src", tmp_path / "new", work)
+    # The command line without --memory parses to e4d48cc's values plus the two new ones.
+    assert {k: v for k, v in new_args.items() if k not in ("memory", "memory_store")} == old_args
+    assert (new_args["memory"], new_args["memory_store"]) == ("off", None)
+    old, new = tree_json(tmp_path / "old"), tree_json(tmp_path / "new")
+    assert sorted(old) == sorted(new) and len(old) == 8
+    for name in old:  # the clock is fixed and no record holds a path: whole values
+        assert new[name] == old[name], name
+    for name in old:  # and the bytes, since both trees write with one serializer
+        assert (tmp_path / "new" / name).read_bytes() == (tmp_path / "old" / name).read_bytes()
+
+
+def run_scripted(engine: Engine) -> None:
+    ask(engine, request([]))
+    ask(engine, request(["s1_feb_ohlc"], OBSERVATION_1))
+    ask(engine, request(["s1_feb_ohlc", "s2_r1", "s2_r2"], "rows=4\npreview=[]",
+                        prior=[OBSERVATION_1]))
+
+
+def test_memory_off_adds_no_record_key(tmp_path: Path) -> None:
+    engine, _ = engine_for(tmp_path, scripted_steps())
+    assert engine.memory_mode == "off"
+    run_scripted(engine)
+    calls = records(tmp_path)
+    assert len(calls) == 3
+    for call in calls:
+        assert set(call) == CALL_KEYS
+    for call in calls[:2]:
+        assert set(call["step"]) == EMITTED_STEP_KEYS
+        for attempt in call["step"]["attempts"]:
+            assert set(attempt) == ATTEMPT_KEYS
+    summary = json.loads((tmp_path / "t1" / "trajectory.json").read_text("utf-8"))
+    assert set(summary) == TRAJECTORY_KEYS
+    assert all(set(step) == SUMMARY_STEP_KEYS for step in summary["steps"])
+    assert sorted(p.name for p in tmp_path.rglob("*")) == [
+        "call-001.json", "call-002.json", "call-003.json", "t1", "trajectory.json"]
+
+
+def fixture_pool(tmp_path: Path) -> Path:
+    import hashlib
+
+    data = CHAIN9_FIXTURES / "demonstrations.json"
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    freeze = tmp_path / "FREEZE.txt"
+    freeze.write_text(hashlib.sha256(data.read_bytes()).hexdigest() + "  demonstrations.json\n")
+    store = tmp_path / "pool.sqlite"
+    ok, _record, lines = build_store(data, freeze, PACK_DIR, store, 2)
+    assert ok, lines
+    return store
+
+
+def on_engine(tmp_path: Path, steps: list, choices: dict, **settings) -> tuple[Engine, Counting]:
+    pack = require_pack()
+    source = Counting(steps)
+    trajectory = Trajectory("t1", pack.cases["chain-scripted-aapl-feb"], 3, "scripted", source)
+    return Engine(pack, {"t1": trajectory}, tmp_path, memory_mode="on",
+                  memory_choices=choices, **settings), source
+
+
+def chosen(tmp_path: Path) -> dict:
+    pack = require_pack()
+    start = open_and_choose(fixture_pool(tmp_path), context=pack.context, pack_cases=pack.cases,
+                            pack_dir=PACK_DIR,
+                            cases_by_trajectory={"t1": pack.cases["chain-scripted-aapl-feb"]})
+    assert start.choices["t1"].status == "chosen"
+    return dict(start.choices)
+
+
+def strip_memory(value: dict) -> dict:
+    value = copy.deepcopy(value)
+    value.pop("memory", None)
+    for entry in value.get("steps") or []:
+        entry.pop("memory", None)
+    step = value.get("step")
+    if isinstance(step, dict):
+        for key in ("memory", "prompt", "prompt_sha256", "prompt_bytes"):
+            step.pop(key, None)
+        for attempt in step.get("attempts") or []:
+            for key in ("memory_block_sha256", "prompt_sha256", "prompt_bytes"):
+                attempt.pop(key, None)
+    return value
+
+
+def block_lines(content: str) -> list[str]:
+    return [line for line in content.split("\n") if line.startswith("worked_example: ")]
+
+
+def test_memory_on_differs_only_in_prompt_and_memory(tmp_path: Path) -> None:
+    import hashlib
+
+    choices = chosen(tmp_path / "pool")
+    off, _ = engine_for(tmp_path / "off", scripted_steps())
+    on, _ = on_engine(tmp_path / "on", scripted_steps(), choices)
+    run_scripted(off)
+    run_scripted(on)
+    names = sorted(p.name for p in (tmp_path / "off" / "t1").iterdir())
+    assert names == sorted(p.name for p in (tmp_path / "on" / "t1").iterdir())
+    for name in names:
+        old = json.loads((tmp_path / "off" / "t1" / name).read_text("utf-8"))
+        new = json.loads((tmp_path / "on" / "t1" / name).read_text("utf-8"))
+        assert strip_memory(new) == strip_memory(old), name
+    summary = json.loads((tmp_path / "on" / "t1" / "trajectory.json").read_text("utf-8"))
+    assert summary["memory"] == choices["t1"].record()
+    for n in (1, 2):
+        new = json.loads((tmp_path / "on" / "t1" / f"call-00{n}.json").read_text("utf-8"))["step"]
+        old = json.loads((tmp_path / "off" / "t1" / f"call-00{n}.json").read_text("utf-8"))["step"]
+        assert new["prompt"][0] == old["prompt"][0]
+        (line,) = block_lines(new["prompt"][1]["content"])
+        block = line[len("worked_example: "):-1]
+        lines = new["prompt"][1]["content"].split("\n")
+        assert "\n".join(line_ for line_ in lines if line_ != line) == old["prompt"][1]["content"]
+        memory = new["memory"]
+        assert memory["status"] == "used" and memory["shown_step"] == min(n, 2)
+        assert memory["block_sha256"] == hashlib.sha256(block.encode()).hexdigest()
+        assert [a["memory_block_sha256"] for a in new["attempts"]] == [memory["block_sha256"]]
+        assert summary["steps"][n - 1]["memory"] == {
+            key: memory[key] for key in ("status", "shown_step", "block_sha256", "added_bytes")}
+        assert new["prompt_bytes"] == old["prompt_bytes"] + memory["added_bytes"]
+    assert not (tmp_path / "on" / "memory.json").exists()  # main() writes it, not the Engine
+
+
+@pytest.mark.parametrize("choice", [MemoryChoice.missing("t1"),
+                                    MemoryChoice.none("t1", "STORE_MISSING"),
+                                    MemoryChoice.none("t1", "NO_MATCH")])
+def test_memory_on_without_example_keeps_the_prompt(tmp_path: Path, choice) -> None:
+    off, _ = engine_for(tmp_path / "off", scripted_steps())
+    on, _ = on_engine(tmp_path / "on", scripted_steps(),
+                      {} if choice.reason == "NOT_CHOSEN" else {"t1": choice})
+    run_scripted(off)
+    run_scripted(on)
+    for n in (1, 2):
+        new = json.loads((tmp_path / "on" / "t1" / f"call-00{n}.json").read_text("utf-8"))["step"]
+        old = json.loads((tmp_path / "off" / "t1" / f"call-00{n}.json").read_text("utf-8"))["step"]
+        assert new["prompt"] == old["prompt"] and new["prompt_sha256"] == old["prompt_sha256"]
+        assert new["memory"]["status"] == "no_example"
+        assert new["memory"]["reason"] == choice.reason
+        assert new["attempts"][0]["memory_block_sha256"] is None
+
+
+def test_memory_on_rewrite(tmp_path: Path) -> None:
+    first, second = scripted_steps()
+    wrong = copy.deepcopy(first)
+    wrong["nodes"][1]["params"]["predicates"][0]["value"] = "MSFT"
+    seen = []
+    choices = chosen(tmp_path / "pool")
+    pack = require_pack()
+
+    class Stepper:
+        """The refused reply, then the scripted ones, by attempt order."""
+
+        def __init__(self):
+            self.replies = [wrong, first, second]
+
+        def reply(self, step_index, messages, seed):
+            seen.append(list(messages))
+            content = self.replies.pop(0)
+            return ModelReply("scripted", True, content=copy.deepcopy(content),
+                              raw_text=json.dumps(content))
+
+    trajectory = Trajectory("t1", pack.cases["chain-scripted-aapl-feb"], 3, "model", Stepper())
+    engine = Engine(pack, {"t1": trajectory}, tmp_path / "on", memory_mode="on",
+                    memory_choices=choices, max_rewrites=1)
+    first_answer = ask(engine, request([]))
+    assert [op["id"] for op in first_answer["ops"]] == ["s1_feb_ohlc"]
+    step = records(tmp_path / "on")[0]["step"]
+    assert [a["verdict"] for a in step["attempts"]] == ["step_invalid", "accepted"]
+    hashes = {a["memory_block_sha256"] for a in step["attempts"]}
+    assert hashes == {step["memory"]["block_sha256"]} and None not in hashes
+    assert len(seen) == 2 and len(seen[1]) == 4
+    assert seen[1][1].content == seen[0][1].content == step["prompt"][1]["content"]
+    assert len(block_lines(seen[1][1].content)) == 1
+
+
+def test_engine_memory_arguments(tmp_path: Path) -> None:
+    pack = require_pack()
+    for bad in ({"memory_mode": "maybe"}, {"memory_mode": "off", "memory_choices": {}},
+                {"memory_mode": "on"}):
+        with pytest.raises(ValueError):
+            Engine(pack, {}, tmp_path, **bad)
+    assert Engine(pack, {}, tmp_path).memory_mode == "off"
+    assert Engine(pack, {}, tmp_path, memory_mode="on", memory_choices={}).memory_mode == "on"
+    base = ["--pack-dir", "p", "--trajectories", "t", "--record-dir", "r",
+            "--token-file", "k", "--port-file", "f"]
+    args = build_parser().parse_args(base)
+    assert (args.memory, args.memory_store) == ("off", None)
+    args = build_parser().parse_args(base + ["--memory", "on", "--memory-store", "/x/pool.sqlite"])
+    assert (args.memory, args.memory_store) == ("on", Path("/x/pool.sqlite"))
+    for extra in (["--memory", "on"], ["--memory-store", "x"], ["--memory", "maybe"],
+                  ["--memory", "off", "--memory-store", "x"]):
+        with pytest.raises(SystemExit) as stopped:
+            adapter_main(base + extra)
+        assert stopped.value.code == 2
+
+
+def test_off_imports_no_store(tmp_path: Path) -> None:
+    """Release chain9 (ruling I.2): importing the adapter and running an off
+    Engine loads neither the memory module nor the store nor sqlite3."""
+
+    code = r'''
+import json, sys
+sys.dont_write_bytecode = True
+from pathlib import Path
+from analytics_agent.chain.adapter import Engine, Pack, ScriptedReplies, Trajectory
+pack_dir, out = Path(sys.argv[1]), Path(sys.argv[2])
+pack = Pack.load(pack_dir)
+steps = json.loads((pack_dir / "scripted-replies.json").read_text("utf-8"))["steps"]
+engine = Engine(pack, {"t1": Trajectory("t1", pack.cases["chain-scripted-aapl-feb"], 0,
+                                        "scripted", ScriptedReplies(steps))}, out)
+body = {"messages": [{"role": "system", "content": "AVAILABLE NODES (existing, immutable, "
+        "reference by id):\nSymbols"}, {"role": "user", "content": "Emit."}]}
+answer = json.loads(engine.handle("t1", body, json.dumps(body).encode()))
+assert answer["next"] == "subgraph", answer
+print(json.dumps(sorted(name for name in ("analytics_agent.chain.memory",
+      "analytics_agent.learning", "sqlite3", "_sqlite3") if name in sys.modules)))
+'''
+    require_pack()
+    env = {**os.environ, "PYTHONPATH": str(REPO / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
+    result = subprocess.run([sys.executable, "-c", code, str(PACK_DIR), str(tmp_path / "r")],
+                            capture_output=True, text=True, env=env, cwd=str(tmp_path))
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert json.loads(result.stdout.strip().splitlines()[-1]) == []
+
+
+def test_main_with_memory_on_reads_the_store_before_serving(tmp_path: Path, monkeypatch,
+                                                              capsys) -> None:
+    store = fixture_pool(tmp_path)
+    before = store.read_bytes()
+    replies = tmp_path / "replies.json"
+    replies.write_text(json.dumps({"steps": scripted_steps()}), "utf-8")
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"trajectories": [
+        {"id": "zz-1", "case_id": "chain-scripted-aapl-feb", "seed": 0, "mode": "scripted",
+         "replies": "replies.json"},
+        {"id": "zz-2", "case_id": "dev-v02-f1-news-lite", "seed": 0, "mode": "scripted",
+         "replies": "replies.json"}]}), "utf-8")
+    token = tmp_path / "token"
+    token.write_text("t" * 40, "utf-8")
+    record_dir = tmp_path / "adapter"
+
+    class Started(Exception):
+        pass
+
+    def server(engine, token_text):
+        # The store was read and closed, and memory.json written, before this.
+        assert (record_dir / "memory.json").exists()
+        assert engine.memory_mode == "on" and set(engine.memory_choices) == {"zz-1", "zz-2"}
+        raise Started
+
+    monkeypatch.setattr(adapter_module, "_Server", server)
+    with pytest.raises(Started):
+        adapter_main(["--pack-dir", str(PACK_DIR), "--trajectories", str(plan),
+                      "--record-dir", str(record_dir), "--token-file", str(token),
+                      "--port-file", str(tmp_path / "port"), "--memory", "on",
+                      "--memory-store", str(store)])
+    written = json.loads((record_dir / "memory.json").read_text("utf-8"))
+    assert written["store_status"] == "read"
+    assert written["store_sha256_before"] == written["store_sha256_after"]
+    assert set(written["choices"]) == {"zz-1", "zz-2"}
+    assert oct((record_dir / "memory.json").stat().st_mode & 0o777) == "0o600"
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith("chain-adapter memory on: store read, 2 episodes in scope")
+    assert out[1].startswith("chain-adapter memory: zz-1 example demo-v01-")
+    assert out[2].startswith("chain-adapter memory: zz-2 example demo-v01-")
+    assert store.read_bytes() == before
+
+    monkeypatch.setattr(adapter_module, "_Server", server)
+    missing = tmp_path / "absent.sqlite"
+    record_dir = tmp_path / "adapter-missing"
+    with pytest.raises(Started):
+        adapter_main(["--pack-dir", str(PACK_DIR), "--trajectories", str(plan),
+                      "--record-dir", str(record_dir), "--token-file", str(token),
+                      "--port-file", str(tmp_path / "port"), "--memory", "on",
+                      "--memory-store", str(missing)])
+    written = json.loads((record_dir / "memory.json").read_text("utf-8"))
+    assert written["store_status"] == "missing" and not missing.exists()
+    assert {c["reason"] for c in written["choices"].values()} == {"STORE_MISSING"}
+
+
+def test_memory_on_over_limit_keeps_the_prompt(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    choice = chosen(tmp_path / "pool")["t1"]
+    demo = choice.demonstration
+    padded = replace(choice, demonstration=replace(
+        demo, request=demo.request + " Zorblex quintal mardow." * 120))
+    off, _ = engine_for(tmp_path / "off", scripted_steps())
+    on, _ = on_engine(tmp_path / "on", scripted_steps(), {"t1": padded})
+    run_scripted(off)
+    run_scripted(on)
+    summary = json.loads((tmp_path / "on" / "t1" / "trajectory.json").read_text("utf-8"))
+    for n in (1, 2):
+        new = json.loads((tmp_path / "on" / "t1" / f"call-00{n}.json").read_text("utf-8"))["step"]
+        old = json.loads((tmp_path / "off" / "t1" / f"call-00{n}.json").read_text("utf-8"))["step"]
+        assert new["prompt"] == old["prompt"] and new["prompt_sha256"] == old["prompt_sha256"]
+        assert (new["memory"]["status"], new["memory"]["reason"]) == ("over_limit", "OVER_LIMIT")
+        assert new["memory"]["added_bytes"] > 3000 and new["memory"]["block_sha256"] is None
+        assert [a["memory_block_sha256"] for a in new["attempts"]] == [None]
+        assert summary["steps"][n - 1]["memory"]["status"] == "over_limit"
+    assert summary["memory"]["status"] == "chosen"

@@ -32,6 +32,8 @@ source "$SCRIPT_DIR/stack-env.sh"
 source "$SCRIPT_DIR/process-lib.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/chain-text-lib.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/chain-memory-lib.sh"
 
 log() { echo "[chain-run] $(date +%H:%M:%S) $*"; }
 
@@ -579,8 +581,10 @@ run_model_pass() {
         --local-http-config "$chain_dir/vllm/local-http.json" \
         --serving-manifest "$chain_dir/vllm/serving-manifest.json" \
         ${text_args[@]+"${text_args[@]}"} \
+        $(memory_args) \
         --max-rewrites 4 --rewrite-start-limit "$rewrite_start_limit_seconds" \
         --rewrite-seed "$rewrite_seed"; then
+        [ "${STACK_CHAIN_MEMORY:-}" != 1 ] || [ "${memory_ready:-0}" != 1 ] || log "CHAIN9_MEMORY_ADAPTER $(python3 -c 'import json, sys; record = json.load(open(sys.argv[1], encoding="utf-8")); choices = record["choices"]; print("chosen=%d trajectories=%d store_status=%s" % (len([1 for item in choices.values() if item["status"] == "chosen"]), len(choices), record["store_status"]))' "$run_dir/adapter/memory.json" 2>/dev/null || echo record_missing)"
         for id in $model_ids; do
             if [ "$(date +%s)" -ge "$2" ]; then
                 log "model budget used up; $id and the rest stay not_started"
@@ -634,6 +638,7 @@ archive_copy
 log "phase 3: model trajectories"
 model_deadline=$(( $(date +%s) + model_budget_seconds ))
 [ "$model_deadline" -le "$hard_stop" ] || model_deadline="$hard_stop"
+[ "${STACK_CHAIN_MEMORY:-}" != 1 ] || memory_setup
 if start_vllm; then
     write_transport_config
     write_env_file chain-adapter "PATH=$PATH" "HOME=$HOME" "PYTHONPATH=$chain_src/src" \
@@ -663,6 +668,7 @@ if start_vllm; then
     run_model_pass "$chain_dir/plan-model.json" "$model_deadline"
     stop_adapter
     [ "$text_pass_a" != 1 ] || mark_offset pass-a-end
+    [ "${STACK_CHAIN_MEMORY:-}" != 1 ] || memory_archive
 else
     if [ "$text_ready" = 1 ]; then
         text_ready=0

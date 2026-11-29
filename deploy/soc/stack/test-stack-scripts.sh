@@ -286,6 +286,74 @@ awk -v start="${chain8_redact_line:-0}" '
     NR == start { exit previous ~ /^[[:space:]]*if \[ "\$\{STACK_CHAIN_TEXT_NODE:-0\}" = 1 \]; then$/ ? 0 : 1 }
 ' "$chain8_sbatch" || pin_failed "slurm-stack.sbatch: the log redaction not behind a STACK_CHAIN_TEXT_NODE test"
 
+# chain9: the memory steps sit behind STACK_CHAIN_MEMORY=1 in five edits of
+# chain-run.sh; chain-memory-lib.sh defines exactly its three functions, each
+# returns at once without the switch, and none deletes, moves, exits, stops a
+# service or touches the exit code; every chain-memory.py call runs under
+# timeout 120.
+chain9_run="$SCRIPT_DIR/chain-run.sh"
+chain9_lib="$SCRIPT_DIR/chain-memory-lib.sh"
+chain9_code() { grep -vE '^[[:space:]]*#' "$1"; }
+[ "$(grep -cxF 'source "$SCRIPT_DIR/chain-memory-lib.sh"' "$chain9_run")" = 1 ] ||
+    pin_failed "chain-run.sh: does not source chain-memory-lib.sh exactly once"
+[ "$(first_line_with 'source "$SCRIPT_DIR/chain-memory-lib.sh"' "$chain9_run")" = \
+    "$(( $(first_line_with 'source "$SCRIPT_DIR/chain-text-lib.sh"' "$chain9_run") + 2 ))" ] ||
+    pin_failed "chain-run.sh: chain-memory-lib.sh not sourced right after chain-text-lib.sh"
+[ "$(grep -c 'memory_args' "$chain9_run")" = 1 ] || pin_failed "chain-run.sh: memory_args not used exactly once"
+[ "$(grep -cxF '        $(memory_args) \' "$chain9_run")" = 1 ] || pin_failed "chain-run.sh: the memory_args line"
+[ "$(first_line_with '$(memory_args)' "$chain9_run")" = \
+    "$(( $(first_line_with '${text_args[@]+"${text_args[@]}"} \' "$chain9_run") + 1 ))" ] ||
+    pin_failed "chain-run.sh: memory_args not on the line after text_args"
+sed -n '/^run_model_pass() {$/,/^}$/p' "$chain9_run" | grep -Fq '$(memory_args)' ||
+    pin_failed "chain-run.sh: memory_args outside run_model_pass"
+[ "$(grep -c 'STACK_CHAIN_MEMORY' "$chain9_run")" = 3 ] || pin_failed "chain-run.sh: STACK_CHAIN_MEMORY not named three times"
+[ "$(grep -c '^[[:space:]]*\[ "\${STACK_CHAIN_MEMORY:-}" != 1 \] || ' "$chain9_run")" = 3 ] ||
+    pin_failed "chain-run.sh: a memory step not behind the switch test"
+[ "$(grep -c 'memory_setup' "$chain9_run")" = 1 ] && grep -qxF '[ "${STACK_CHAIN_MEMORY:-}" != 1 ] || memory_setup' "$chain9_run" ||
+    pin_failed "chain-run.sh: memory_setup not called once behind the switch"
+chain9_setup_line="$(first_line_with '|| memory_setup' "$chain9_run")"
+[ "$chain9_setup_line" = "$(( $(first_line_with '[ "$model_deadline" -le "$hard_stop" ] || model_deadline="$hard_stop"' "$chain9_run") + 1 ))" ] ||
+    pin_failed "chain-run.sh: memory_setup not right after the model deadline"
+[ "$chain9_setup_line" -gt "$(first_line_with '[ "$scripted_rc" -eq 0 ] || pipeline_rc=1' "$chain9_run")" ] &&
+    [ "$chain9_setup_line" -lt "$(first_line_with 'if start_vllm; then' "$chain9_run")" ] ||
+    pin_failed "chain-run.sh: memory_setup not between the scripted verdict and start_vllm"
+[ "$(grep -c 'memory_archive' "$chain9_run")" = 1 ] && grep -qxF '    [ "${STACK_CHAIN_MEMORY:-}" != 1 ] || memory_archive' "$chain9_run" ||
+    pin_failed "chain-run.sh: memory_archive not called once behind the switch"
+[ "$(first_line_with '|| memory_archive' "$chain9_run")" = \
+    "$(( $(first_line_with '[ "$text_pass_a" != 1 ] || mark_offset pass-a-end' "$chain9_run") + 1 ))" ] ||
+    pin_failed "chain-run.sh: memory_archive not after the model phase's adapter stop"
+[ "$(grep -c 'CHAIN9_' "$chain9_run")" = 1 ] || pin_failed "chain-run.sh: CHAIN9_ named other than once"
+sed -n '/^run_model_pass() {$/,/^}$/p' "$chain9_run" |
+    grep -Fq '[ "${STACK_CHAIN_MEMORY:-}" != 1 ] || [ "${memory_ready:-0}" != 1 ] || log "CHAIN9_MEMORY_ADAPTER ' ||
+    pin_failed "chain-run.sh: the CHAIN9_MEMORY_ADAPTER line not in run_model_pass behind both tests"
+awk '
+    depth == 0 && /^[A-Za-z_][A-Za-z0-9_]*\(\) \{$/ { depth = 1; next }
+    depth == 1 && /^\}$/ { depth = 0; next }
+    depth == 0 && !/^[[:space:]]*(#.*)?$/ { print FILENAME ":" FNR ": " $0; bad = 1 }
+    END { exit bad }
+' "$chain9_lib" || pin_failed "chain-memory-lib.sh has a line outside a function body"
+[ "$(grep -E '^[A-Za-z_][A-Za-z0-9_]*\(\) \{$' "$chain9_lib" | tr '\n' ' ')" = 'memory_setup() { memory_args() { memory_archive() { ' ] ||
+    pin_failed "chain-memory-lib.sh: not exactly memory_setup, memory_args and memory_archive"
+[ "$(grep -cxF '    [ "${STACK_CHAIN_MEMORY:-}" = 1 ] || return 0' "$chain9_lib")" = 3 ] ||
+    pin_failed "chain-memory-lib.sh: a function without the switch test"
+[ "$(grep -cF -- '--memory on --memory-store' "$chain9_lib")" = 1 ] &&
+    sed -n '/^memory_args() {$/,/^}$/p' "$chain9_lib" | grep -Fq -- '--memory on --memory-store' ||
+    pin_failed "chain-memory-lib.sh: the adapter options outside memory_args"
+[ "$(chain9_code "$chain9_lib" | grep -c 'chain-memory\.py')" = 2 ] &&
+    [ "$(grep -c 'timeout 120 "\$chain_python" "\$SCRIPT_DIR/chain-memory\.py" ' "$chain9_lib")" = 2 ] ||
+    pin_failed "chain-memory-lib.sh: a chain-memory.py call not under timeout 120"
+if chain9_code "$chain9_lib" | grep -En '(stop_failed|pipeline_rc)='; then pin_failed "chain-memory-lib.sh sets stop_failed or pipeline_rc"; fi
+if chain9_code "$chain9_lib" | grep -En '(^|[^.A-Za-z_])exit([^A-Za-z_]|$)'; then pin_failed "chain-memory-lib.sh exits"; fi
+if chain9_code "$chain9_lib" | grep -En 'start_clean_service|start_tracked_service|stop_tracked_service|kill'; then
+    pin_failed "chain-memory-lib.sh starts or stops a process"
+fi
+if grep -En -- '--api-key|set -x' "$chain9_lib"; then
+    pin_failed "chain-memory-lib.sh puts a credential on a command line or traces"
+fi
+if grep -En '(^|[^A-Za-z_])(rm|rmdir|unlink|mv)[[:space:]]' "$chain9_lib" | grep -v '^[0-9]*:[[:space:]]*#'; then
+    pin_failed "chain-memory-lib.sh removes or moves a file"
+fi
+
 # chain-summary.py: an evidence directory without records gives every
 # trajectory an outcome and fails the scripted check.
 mkdir -p "$test_root/chain-empty"

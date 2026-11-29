@@ -53,17 +53,24 @@ the cut of DESIGN.md B.3 done in Python; and chain-summary.py on these records
 must show no problem and text_node.status "emitted". So the view statement
 goes through Lumilake's driver, str.format() and PostgreSQL.
 
+Release chain9: with --memory-store FILE (a pool store chain-memory.py
+build-pool made) one trajectory more, memory, runs the scripted case as a model
+trajectory on a fourth adapter process started with the model phase's flags
+plus --memory on --memory-store FILE, with a fake endpoint and request log of
+its own (see check_memory). Without the option the output is unchanged.
+
 Usage (Lumilake v0.1.10 venv; PGPASSFILE set for the database):
     <lumilake>/.venv/bin/python deploy/soc/stack/chain-offline-check.py \
         --lumilake-src <lumilake> --agent-src <analytics-agent>/src \
         --agent-python <python with pydantic and psycopg> \
         --pack-dir <chain pack> --dsn "host=127.0.0.1 port=... dbname=... user=..." \
-        [--text-finals <deploy/soc/stack/chain-finals>]
+        [--text-finals <deploy/soc/stack/chain-finals>] [--memory-store <pool.sqlite>]
 """
 
 import argparse
 import asyncio
 import copy
+import hashlib
 import http.server
 import json
 import os
@@ -265,6 +272,10 @@ def main():
     parser.add_argument("--text-finals", default=None,
                         help="chain-finals/ directory: also run the four scripted finals in "
                              "--text-mode view (release chain8)")
+    parser.add_argument("--memory-store", default=None,
+                        help="a pool store built by chain-memory.py build-pool: also run the "
+                             "scripted case as a model trajectory with --memory on (release "
+                             "chain9)")
     args = parser.parse_args()
 
     os.environ.setdefault("S3_ARCHIVE_PREFIX", "offline-check-archive")
@@ -729,6 +740,9 @@ def main():
     if args.text_finals:
         ran += check_text_finals(args, work, token_file, start_adapter, stop_adapters,
                                  run_trajectory)
+    if args.memory_store:
+        ran += check_memory(args, work, start_adapter, stop_adapters, run_trajectory,
+                            scripted_steps, FakeModel, ALIAS, REVISION)
     print("CHAIN_OFFLINE_CHECK_OK (%d trajectories, work dir %s)" % (ran, work))
 
 
@@ -807,6 +821,235 @@ def check_text_finals(args, work, token_file, start_adapter, stop_adapters, run_
                view_rows == expected,
                "%d root rows, %d view rows, %d cells cut" % (len(root_rows), len(view_rows), cut))
     return len(specs)
+
+
+def check_memory(args, work, start_adapter, stop_adapters, run_trajectory, scripted_steps,
+                 fake_model, alias, revision):
+    """Release chain9 (DESIGN.md I.11, D.3): the scripted case as a model trajectory, memory on.
+
+    A fourth adapter process is started with the model phase's flags plus --memory on
+    --memory-store <the given pool store>, into a directory of its own, with its own fake model
+    endpoint and request log. The endpoint answers as for the rewrite trajectory: a refused step
+    1, the valid step 1, the valid step 2; Lumilake's driver loop runs it against the temporary
+    PostgreSQL. Every request must carry exactly one worked_example line between policy and
+    chain_state (lines 8, 9 and 10 of the 12), the rewrite must resend the first request's two
+    messages, and the block's sha256 in each request must equal the step's record, the attempt's
+    memory_block_sha256 and the block that open_and_choose and block_for_step give for this case
+    on the same store, and pool.json's. The pool's record pool.json must stand beside the store
+    and be readable (DESIGN.md I.14 B, F-004); when it is missing or unreadable the check fails
+    before any adapter starts, with a FAIL line that says why. trajectory.json must
+    name the chosen example, adapter/memory.json the same store sha256 before and after, the
+    trajectory must end final with no problem in chain-summary.py, and chain-memory.py archive on
+    these records must write its episode with nothing skipped.
+    """
+    store = Path(args.memory_store).resolve()
+    # The pool's record beside the store is required: its blocks are compared below.
+    pool_record = store.parent / "pool.json"
+    pool, pool_problem = None, None
+    if not pool_record.is_file():
+        pool_problem = "missing"
+    else:
+        try:
+            pool = json.loads(pool_record.read_text("utf-8"))
+        except (OSError, ValueError) as exc:
+            pool_problem = "unreadable (%s)" % type(exc).__name__
+        else:
+            if not isinstance(pool, dict) or not isinstance(pool.get("blocks"), dict):
+                pool_problem = "unreadable (not an object with a blocks object)"
+    report("the pool's record pool.json beside the store is read",
+           pool_problem is None,
+           "%s: %s" % (pool_record, "read" if pool_problem is None else pool_problem))
+    mem_root = work / "chain-memory"
+    (mem_root / "vllm").mkdir(parents=True)
+    spec_entry = {"id": "memory", "case_id": "chain-scripted-aapl-feb", "seed": 0,
+                  "mode": "model"}
+    # The adapter reads plan-memory.json (a port file of its own); the archive reads
+    # plan-model.json, as in the job.
+    for file_name in ("plan-memory.json", "plan-model.json", "run-plan.json"):
+        (mem_root / file_name).write_text(json.dumps({"trajectories": [spec_entry]}), "utf-8")
+    model_key = secrets.token_hex(16)
+    replies = rewrite_replies(scripted_steps)
+    fake = fake_model(model_key, replies, mem_root / "vllm" / "vllm.log")
+    try:
+        fake_port = fake.start()
+        snapshot = str(work / "model-snapshot")
+        config = {
+            "host": "127.0.0.1", "port": fake_port, "path": "/v1/chat/completions",
+            "expected_server_alias": alias, "model_artifact": snapshot,
+            "model_revision": revision, "api_key_env": "CP5105_SOC_LOCAL_KEY",
+            "socket_timeout_seconds": 60.0, "total_deadline_seconds": 60.0,
+            "max_response_bytes": 1048576, "enable_thinking": False,
+        }
+        manifest = {
+            "expected_server_alias": alias, "model_artifact": snapshot,
+            "model_revision": revision, "origin": "http://127.0.0.1:%d" % fake_port,
+            "runtime": "fake model endpoint", "lifecycle_owner": "offline-check",
+            "resource_owner": "offline-check", "reviewed_by": "offline-check",
+            "reviewed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        for file_name, payload in (("local-http.json", config),
+                                   ("serving-manifest.json", manifest)):
+            (mem_root / "vllm" / file_name).write_text(json.dumps(payload), "utf-8")
+        port = start_adapter(
+            "memory adapter start", "plan-memory.json", "adapter-memory.log",
+            ["--local-http-config", str(mem_root / "vllm" / "local-http.json"),
+             "--serving-manifest", str(mem_root / "vllm" / "serving-manifest.json")]
+            + REWRITE_FLAGS + ["--memory", "on", "--memory-store", str(store)],
+            {"CP5105_SOC_LOCAL_KEY": model_key}, base=mem_root)
+        run_trajectory(spec_entry, port, base_root=mem_root)
+    finally:
+        stop_adapters()
+        fake.stop()
+    (mem_root / "run-state.json").write_text(
+        json.dumps({"memory": {"state": "finished"}}), "utf-8")
+    adapter_log = (work / "adapter-memory.log").read_text("utf-8")
+    report("the memory adapter read the store and chose an example",
+           "chain-adapter memory on: store read" in adapter_log
+           and "chain-adapter memory: memory example " in adapter_log
+           and "memory on: 1 of 1 trajectories with an example" in adapter_log,
+           "; ".join(line for line in adapter_log.splitlines()
+                     if line.startswith("chain-adapter") and "memory" in line)[:600])
+
+    # The block this case must get, computed apart from the adapter process.
+    expected_run = subprocess.run(
+        [args.agent_python, "-c", MEMORY_EXPECTED, str(Path(args.agent_src).resolve()),
+         str(Path(args.pack_dir).resolve()), str(store)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
+        env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+    try:
+        expected = json.loads(expected_run.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        expected = {}
+    report("open_and_choose and block_for_step on the store, apart from the adapter",
+           expected_run.returncode == 0 and expected.get("status") == "chosen",
+           "example %s, blocks %s" % (expected.get("example"), sorted(expected.get("blocks", {}))))
+    try:
+        pool_blocks = {k: v["block_sha256"] for k, v in
+                       (pool["blocks"].get(expected.get("example")) or {}).items()}
+    except (AttributeError, KeyError, TypeError) as exc:
+        report("the pool's record pool.json names the example's blocks", False,
+               "%s: %s" % (pool_record, type(exc).__name__))
+
+    bodies = [entry["body"] if isinstance(entry["body"], dict) else {} for entry in fake.requests]
+    sent = [body.get("messages") if isinstance(body.get("messages"), list) else []
+            for body in bodies]
+    shapes, body_blocks = [], []
+    for messages in sent:
+        content = messages[1].get("content") if len(messages) > 1 else ""
+        lines = content.split("\n") if isinstance(content, str) else []
+        hits = [n for n, line in enumerate(lines) if line.startswith("worked_example: ")]
+        shapes.append((len(lines), [n + 1 for n in hits],
+                       lines[7][:8] if len(lines) > 7 else None,
+                       lines[9][:13] if len(lines) > 9 else None))
+        block = None
+        if len(hits) == 1 and lines[hits[0]].endswith(","):
+            block = lines[hits[0]][len("worked_example: "):-1]
+        body_blocks.append(None if block is None else
+                           hashlib.sha256(block.encode("utf-8")).hexdigest())
+    report("every request carries one worked_example line between policy and chain_state",
+           len(fake.requests) == 3 and all(entry["authorised"] for entry in fake.requests)
+           and [len(messages) for messages in sent] == [2, 4, 2]
+           and all(shape == (12, [9], "policy: ", "chain_state: ") for shape in shapes)
+           and sent[1][:2] == sent[0],
+           "%d requests, messages %s, (lines, block line, line 8, line 10) %s, rewrite resends "
+           "the first two messages: %s" % (len(fake.requests), [len(m) for m in sent], shapes,
+                                           len(sent) > 1 and sent[1][:2] == sent[0]))
+
+    calls = [json.loads(path.read_text("utf-8")) for path in
+             sorted((mem_root / "adapter" / "memory").glob("call-*.json"))]
+    steps = [call["step"] for call in calls if isinstance(call.get("step"), dict)]
+    recorded = []
+    for step in steps:
+        for attempt in step.get("attempts") or []:
+            recorded.append((step["step_index"], (step.get("memory") or {}).get("block_sha256"),
+                             attempt.get("memory_block_sha256"),
+                             (step.get("memory") or {}).get("status")))
+    want = [expected.get("blocks", {}).get(str(index)) for index, _s, _a, _st in recorded]
+    from_pool = [pool_blocks.get(str(min(index, 3))) for index, _s, _a, _st in recorded]
+    report("the block's sha256 in each request equals the records and the store's block",
+           len(recorded) == 3 and [r[0] for r in recorded] == [1, 1, 2]
+           and all(st == "used" for _i, _s, _a, st in recorded)
+           and body_blocks == [r[1] for r in recorded] == [r[2] for r in recorded] == want
+           and None not in want
+           and from_pool == want,
+           "requests %s, steps %s, attempts %s, expected %s, pool.json %s" % (
+               [str(h)[:12] for h in body_blocks], [str(r[1])[:12] for r in recorded],
+               [str(r[2])[:12] for r in recorded], [str(h)[:12] for h in want],
+               [str(h)[:12] for h in from_pool]))
+
+    summary = json.loads((mem_root / "adapter" / "memory" / "trajectory.json").read_text("utf-8"))
+    start = json.loads((mem_root / "adapter" / "memory.json").read_text("utf-8"))
+    report("trajectory.json names the chosen example; the store is unchanged by the read",
+           (summary.get("memory") or {}).get("status") == "chosen"
+           and (summary.get("memory") or {}).get("episode_id") == expected.get("example")
+           and summary.get("adapter_stop_reason") == "final"
+           and start.get("store_status") == "read"
+           and start.get("store_sha256_before") is not None
+           and start.get("store_sha256_before") == start.get("store_sha256_after"),
+           "memory %s %s, stop %s, store %s, sha256 before %s after %s" % (
+               (summary.get("memory") or {}).get("status"),
+               (summary.get("memory") or {}).get("episode_id"),
+               summary.get("adapter_stop_reason"), start.get("store_status"),
+               str(start.get("store_sha256_before"))[:12],
+               str(start.get("store_sha256_after"))[:12]))
+
+    summary_file = work / "summary-memory.json"
+    done = subprocess.run(
+        [sys.executable, str(STACK_DIR / "chain-summary.py"), str(mem_root),
+         "--json", str(summary_file)], stdout=subprocess.PIPE, universal_newlines=True)
+    print(done.stdout, end="", flush=True)
+    view = next((v for v in json.loads(summary_file.read_text("utf-8"))["trajectories"]
+                 if v["trajectory_id"] == "memory"), {}) if summary_file.exists() else {}
+    pairing = json.loads(summary_file.read_text("utf-8"))["vllm_pairing"] \
+        if summary_file.exists() else {}
+    report("chain-summary.py on the memory records: final, no problem, three calls paired",
+           done.returncode == 0 and view.get("outcome") == "final" and not view.get("problems")
+           and pairing.get("paired") == 3 and not pairing.get("unpaired_lines")
+           and pairing.get("calls_missing_a_line") == 0,
+           "exit %d, outcome %s, problems %s, paired %s" % (
+               done.returncode, view.get("outcome"), view.get("problems"),
+               pairing.get("paired")))
+
+    archived = subprocess.run(
+        [args.agent_python, str(STACK_DIR / "chain-memory.py"), "archive",
+         "--agent-src", str(Path(args.agent_src).resolve()), "--arm", "on",
+         "--run-dir", str(mem_root), "--pack-dir", str(Path(args.pack_dir).resolve()),
+         "--store", str(work / "memory-episodes.sqlite"),
+         "--export", str(work / "memory-episodes.json"),
+         "--record", str(work / "memory-archive.json"), "--run-label", "offline-check"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
+        env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+    done_line = [line for line in archived.stdout.splitlines()
+                 if line.startswith("MEMORY_EPISODES_DONE")]
+    report("chain-memory.py archive on the memory records",
+           archived.returncode == 0 and len(done_line) == 1
+           and " written=1 " in done_line[0] and " skipped=0 " in done_line[0],
+           done_line[0] if done_line else archived.stdout.strip()[-300:])
+    print("OFFLINE_MEMORY_OK example %s, blocks %s" % (
+        expected.get("example"), ",".join(str(h)[:12] for h in body_blocks)), flush=True)
+    return 1
+
+
+# Run with the agent's python: the block each step of the scripted case gets from the store,
+# through open_and_choose and block_for_step (argv: agent src, pack dir, store).
+MEMORY_EXPECTED = """
+import json, sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+from analytics_agent.chain import memory
+pack = memory.load_pack(Path(sys.argv[2]))
+start = memory.open_and_choose(Path(sys.argv[3]), context=pack.context, pack_cases=pack.cases,
+                               pack_dir=Path(sys.argv[2]),
+                               cases_by_trajectory={"memory": pack.cases["chain-scripted-aapl-feb"]})
+choice = start.choices["memory"]
+blocks = {}
+for k in (1, 2, 3):
+    _text, record = memory.block_for_step(choice, k)
+    blocks[str(k)] = record["block_sha256"]
+print(json.dumps({"status": choice.status, "blocks": blocks,
+                  "example": choice.demonstration.demo_id if choice.demonstration else None}))
+"""
 
 
 if __name__ == "__main__":
