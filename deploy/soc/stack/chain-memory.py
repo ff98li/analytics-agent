@@ -16,8 +16,12 @@ carries the tree.
 Usage:
   chain-memory.py build-pool [--agent-src DIR] --pack-dir DIR --demonstrations FILE
                              --freeze FILE --store PATH --record PATH [--expect 4]
+                             [--same-structure] [--demonstrations-sha256 SHA256]
                              [--ranker NAME --ranker-python FILE --ranker-script FILE
                               --ranker-workdir DIR [--ranker-option KEY=VALUE ...]]
+  chain-memory.py check-expected [--agent-src DIR] (--record POOL.json --pack-dir DIR
+                             | --start adapter/memory.json --plan PLAN.json)
+                             --expected FILE
   chain-memory.py archive [--agent-src DIR] --arm {on,off} --run-dir DIR --pack-dir DIR
                           --store PATH --export PATH --record PATH --run-label LABEL
                           [--summary FILE] [--created-at ISO]
@@ -56,6 +60,20 @@ def build_parser():
                       help="a directory the ranking process may write into")
     pool.add_argument("--ranker-option", metavar="KEY=VALUE", action="append", default=[],
                       help="an option for the ranking script, repeatable")
+    pool.add_argument("--same-structure", action="store_true",
+                      help="the pool follows Part A: only the case's own structure")
+    pool.add_argument("--demonstrations-sha256", metavar="SHA256",
+                      help="refuse a demonstrations.json with another sha256 (Part B)")
+
+    expected = commands.add_parser("check-expected",
+                                   help="Part B: the expected examples of a pool or a run")
+    expected.add_argument("--agent-src", help="src directory of the working tree")
+    expected.add_argument("--record", help="a build-pool record (pool.json)")
+    expected.add_argument("--start", help="a run's adapter/memory.json")
+    expected.add_argument("--plan", help="the plan file of the model trajectories")
+    expected.add_argument("--expected", required=True,
+                          help="a chain10-expected/v1 file")
+    expected.add_argument("--pack-dir", help="the pack whose cases.json names the cases")
 
     archive = commands.add_parser("archive", help="one episode per trajectory of a run")
     archive.add_argument("--agent-src", help="src directory of the working tree")
@@ -93,6 +111,21 @@ def main(argv=None):
         print("MEMORY_IMPORT_FAILED %s" % type(exc).__name__, flush=True)
         return 2
 
+    if args.command == "check-expected":
+        record_mode = (args.record is not None and args.pack_dir is not None
+                       and args.start is None and args.plan is None)
+        start_mode = (args.start is not None and args.plan is not None
+                      and args.record is None and args.pack_dir is None)
+        if record_mode:
+            ok, line = memory.check_expected_record(args.record, args.expected, args.pack_dir)
+        elif start_mode:
+            ok, line = memory.check_expected_start(args.start, args.plan, args.expected)
+        else:
+            print("MEMORY_EXPECTED_FAIL BAD_ARGUMENT", flush=True)
+            return 2
+        print(line, flush=True)
+        return 0 if ok else 1
+
     if args.command == "build-pool":
         ranker = None
         ranker_values = (args.ranker, args.ranker_python, args.ranker_script,
@@ -120,7 +153,8 @@ def main(argv=None):
         try:
             ok, record, lines = memory.build_store(
                 args.demonstrations, args.freeze, args.pack_dir, args.store, args.expect,
-                ranker)
+                ranker, same_structure=args.same_structure,
+                demonstrations_sha256=args.demonstrations_sha256)
         except Exception as exc:  # build_store reports its own failures; this is a fault
             ok, record = False, {"version": memory.POOL_RECORD_VERSION, "ok": False,
                                  "reason": "INTERNAL %s" % type(exc).__name__}

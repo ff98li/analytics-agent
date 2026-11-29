@@ -485,6 +485,7 @@ PY
 
 start_vllm() {
     local venv_bin tries code started
+    [ "${memory_strict_stop:-0}" != 1 ] || return 1
     venv_bin="$(dirname "$chain_python")"
     vllm_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')" || return 1
     python3 -c 'import secrets; print(secrets.token_hex(32))' >"$vllm_key_file" || return 1
@@ -578,6 +579,7 @@ run_model_pass() {
     # Usage: run_model_pass PLAN_PATH DEADLINE; the model trajectories on one
     # adapter (chain7's phase 3 loop). The caller stops the adapter. text_args
     # is empty except in chain8's pass-a and pass-b.
+    local choices_line="" choices_rc=0
     if start_adapter "$1" \
         --local-http-config "$chain_dir/vllm/local-http.json" \
         --serving-manifest "$chain_dir/vllm/serving-manifest.json" \
@@ -586,6 +588,23 @@ run_model_pass() {
         --max-rewrites 4 --rewrite-start-limit "$rewrite_start_limit_seconds" \
         --rewrite-seed "$rewrite_seed"; then
         [ "${STACK_CHAIN_MEMORY:-}" != 1 ] || [ "${memory_ready:-0}" != 1 ] || log "CHAIN9_MEMORY_ADAPTER $(python3 -c 'import json, sys; record = json.load(open(sys.argv[1], encoding="utf-8")); choices = record["choices"]; print("chosen=%d trajectories=%d store_status=%s" % (len([1 for item in choices.values() if item["status"] == "chosen"]), len(choices), record["store_status"]))' "$run_dir/adapter/memory.json" 2>/dev/null || echo record_missing)"
+        if [ "${memory_strict_choices:-0}" = 1 ]; then
+            choices_line="$(timeout 120 "$chain_python" "$SCRIPT_DIR/chain-memory.py" check-expected \
+                --agent-src "$chain_src/src" --start "$run_dir/adapter/memory.json" \
+                --plan "$1" --expected "${memory_expected:-}" 2>&1)" && choices_rc=0 \
+                || choices_rc=$?
+            if [ "$choices_rc" = 124 ]; then
+                log "CHAIN10_MEMORY_STOP choices timeout"
+                pipeline_rc=1
+                return 0
+            elif [ "$choices_rc" = 0 ]; then
+                log "CHAIN10_MEMORY_EXPECTED choices ${choices_line#MEMORY_EXPECTED_OK }"
+            else
+                log "CHAIN10_MEMORY_STOP choices ${choices_line#MEMORY_EXPECTED_FAIL }"
+                pipeline_rc=1
+                return 0
+            fi
+        fi
         for id in $model_ids; do
             if [ "$(date +%s)" -ge "$2" ]; then
                 log "model budget used up; $id and the rest stay not_started"
@@ -602,6 +621,11 @@ run_model_pass() {
 # -- run -----------------------------------------------------------------------
 
 pipeline_rc=0
+# Part B: the strict state belongs to this run, never to the environment.
+memory_strict_stop=0
+memory_strict_setup=0
+memory_strict_choices=0
+memory_expected=""
 python3 -c 'import secrets; print(secrets.token_hex(32))' >"$adapter_token_file"
 chmod 600 "$adapter_token_file"
 model_ids="$(write_plans)" || { log "could not write the run plan"; exit 1; }
@@ -640,6 +664,24 @@ log "phase 3: model trajectories"
 model_deadline=$(( $(date +%s) + model_budget_seconds ))
 [ "$model_deadline" -le "$hard_stop" ] || model_deadline="$hard_stop"
 [ "${STACK_CHAIN_MEMORY:-}" != 1 ] || memory_setup
+# Part B: the expected examples of the strict pool, before vLLM starts. The
+# check is under the same timeout as every chain-memory.py call.
+if [ "${memory_strict_setup:-0}" = 1 ]; then
+    expected_line="$(timeout 120 "$chain_python" "$SCRIPT_DIR/chain-memory.py" check-expected \
+        --agent-src "$chain_src/src" --record "$chain_dir/memory/pool.json" \
+        --expected "${memory_expected:-}" --pack-dir "$chain_pack" 2>&1)" && expected_rc=0 \
+        || expected_rc=$?
+    if [ "$expected_rc" = 124 ]; then
+        log "CHAIN10_MEMORY_STOP setup timeout"
+        memory_strict_stop=1
+    elif [ "$expected_rc" = 0 ]; then
+        log "CHAIN10_MEMORY_EXPECTED setup ${expected_line#MEMORY_EXPECTED_OK }"
+    else
+        log "CHAIN10_MEMORY_STOP setup ${expected_line#MEMORY_EXPECTED_FAIL }"
+        memory_strict_stop=1
+    fi
+fi
+[ "${memory_strict_stop:-0}" != 1 ] || pipeline_rc=1
 if start_vllm; then
     write_transport_config
     write_env_file chain-adapter "PATH=$PATH" "HOME=$HOME" "PYTHONPATH=$chain_src/src" \

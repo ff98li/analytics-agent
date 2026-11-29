@@ -282,7 +282,7 @@ def main():
     parser.add_argument("--lumilake-src", required=True)
     parser.add_argument("--agent-src", required=True)
     parser.add_argument("--agent-python", required=True)
-    parser.add_argument("--pack-dir", required=True)
+    parser.add_argument("--pack-dir")
     parser.add_argument("--dsn", required=True)
     parser.add_argument("--text-finals", default=None,
                         help="chain-finals/ directory: also run the four scripted finals in "
@@ -297,7 +297,29 @@ def main():
     parser.add_argument("--scripted-only", action="store_true",
                         help="run only the scripted trajectory (release chain9, Part O): no "
                              "failure or model trajectory and none of the checks after it")
+    parser.add_argument("--writeback-control", default=None, metavar="FILE",
+                        help="write-back control (release chain10, Part D): a JSON file with the "
+                             "pack directory and, per model trajectory, its case, seed and raw "
+                             "replies; the records are kept in --keep and none of the self-checks "
+                             "after the run is made")
+    parser.add_argument("--keep", default=None, metavar="DIR",
+                        help="the directory the write-back control's records are copied to "
+                             "(must not exist)")
     args = parser.parse_args()
+    if args.writeback_control is not None:
+        if args.keep is None:
+            parser.error("--writeback-control needs --keep")
+        for option, given in (("--text-finals", args.text_finals is not None),
+                              ("--memory-store", args.memory_store is not None),
+                              ("--memory-ranker-arg", bool(args.memory_ranker_arg)),
+                              ("--scripted-only", args.scripted_only)):
+            if given:
+                parser.error("--writeback-control cannot be combined with " + option)
+    else:
+        if args.pack_dir is None:
+            parser.error("--pack-dir is required")
+        if args.keep is not None:
+            parser.error("--keep needs --writeback-control")
     if args.scripted_only:
         # Part O: the scripted-only run is the six-trajectory run's first phase
         # alone, so the options that add later phases cannot go with it. A given
@@ -326,35 +348,71 @@ def main():
     from lumilake_server.runtime.runtime_graph import RuntimeGraphBuilder
     from lumilake_server.schemas.io import S3Location
 
-    pack = Path(args.pack_dir).resolve()
+    control = None
+    if args.writeback_control is not None:
+        keep = Path(args.keep).resolve()
+        if keep.exists() or keep.is_symlink():
+            report("writeback control keep directory", False, "%s exists" % keep)
+        try:
+            control = json.loads(Path(args.writeback_control).read_text("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            report("writeback control file", False, "unreadable: %s" % type(exc).__name__)
+        if (not isinstance(control, dict) or not isinstance(control.get("pack_dir"), str)
+                or not isinstance(control.get("trajectories"), list)
+                or not control["trajectories"]):
+            report("writeback control file", False, "needs pack_dir and trajectories")
+        for item in control["trajectories"]:
+            if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                    or not isinstance(item.get("case_id"), str)
+                    or type(item.get("seed")) is not int
+                    or not isinstance(item.get("replies"), list)
+                    or not all(isinstance(reply, str) for reply in item["replies"])
+                    or item.get("mode", "model") != "model"):
+                report("writeback control file", False, "a trajectory is malformed")
+        pack = Path(control["pack_dir"]).resolve()
+    else:
+        pack = Path(args.pack_dir).resolve()
     work = Path(tempfile.mkdtemp(prefix="cp5105-chain-offline."))
     root = work / "chain"
     (root / "trajectories").mkdir(parents=True)
-    scripted_steps = json.loads((pack / "scripted-replies.json").read_text("utf-8"))["steps"]
-    specs = [{"id": "scripted", "case_id": "chain-scripted-aapl-feb", "seed": 0,
-              "mode": "scripted", "replies": str(pack / "scripted-replies.json")}]
-    model_specs = []
-    if not args.scripted_only:
-        # Part O: the scripted-only run builds neither the failure trajectories
-        # nor the model/rewrite trajectory, and never calls failure_replies or
-        # rewrite_replies (both assume the pack's scripted first step).
-        for name, steps in failure_replies(scripted_steps).items():
-            path = work / ("replies-%s.json" % name)
-            path.write_text(json.dumps({"steps": steps}), "utf-8")
-            specs.append({"id": name, "case_id": "chain-scripted-aapl-feb", "seed": 0,
-                          "mode": "scripted", "replies": str(path)})
-        model_specs = [{"id": "rewrite", "case_id": "chain-scripted-aapl-feb", "seed": 0,
-                        "mode": "model"}]
-    # As chain-run.sh: one plan per adapter process, and the run plan with all.
-    plans = [("plan-scripted.json", specs)]
-    if not args.scripted_only:
-        plans += [("plan-model.json", model_specs), ("run-plan.json", specs + model_specs)]
+    if control is not None:
+        specs = [{"id": item["id"], "case_id": item["case_id"], "seed": item["seed"],
+                  "mode": "model"} for item in control["trajectories"]]
+        scripted_steps = []
+        model_specs = list(specs)
+        plans = [("plan-model.json", model_specs), ("run-plan.json", model_specs)]
+        for spec_entry in model_specs:
+            plans.append(("plan-%s.json" % spec_entry["id"], [spec_entry]))
+    else:
+        scripted_steps = json.loads((pack / "scripted-replies.json").read_text("utf-8"))["steps"]
+        specs = [{"id": "scripted", "case_id": "chain-scripted-aapl-feb", "seed": 0,
+                  "mode": "scripted", "replies": str(pack / "scripted-replies.json")}]
+        model_specs = []
+        if not args.scripted_only:
+            # Part O: the scripted-only run builds neither the failure trajectories
+            # nor the model/rewrite trajectory, and never calls failure_replies or
+            # rewrite_replies (both assume the pack's scripted first step).
+            for name, steps in failure_replies(scripted_steps).items():
+                path = work / ("replies-%s.json" % name)
+                path.write_text(json.dumps({"steps": steps}), "utf-8")
+                specs.append({"id": name, "case_id": "chain-scripted-aapl-feb", "seed": 0,
+                              "mode": "scripted", "replies": str(path)})
+            model_specs = [{"id": "rewrite", "case_id": "chain-scripted-aapl-feb", "seed": 0,
+                            "mode": "model"}]
+        # As chain-run.sh: one plan per adapter process, and the run plan with all.
+        plans = [("plan-scripted.json", specs)]
+        if not args.scripted_only:
+            plans += [("plan-model.json", model_specs), ("run-plan.json", specs + model_specs)]
     for file_name, items in plans:
         (root / file_name).write_text(json.dumps({"trajectories": items}), "utf-8")
 
     # The fake model endpoint and the transport files the model phase writes.
     fake = None
-    if not args.scripted_only:
+    model_key = None
+    if control is not None:
+        model_key = secrets.token_hex(16)
+        (root / "vllm").mkdir()
+    elif not args.scripted_only:
         model_key = secrets.token_hex(16)
         (root / "vllm").mkdir()
         fake_replies = rewrite_replies(scripted_steps)
@@ -396,7 +454,9 @@ def main():
             adapter_log.close()
 
     try:
-        port = start_adapter("adapter start", "plan-scripted.json", "adapter.log", [], {})
+        port = None
+        if control is None:
+            port = start_adapter("adapter start", "plan-scripted.json", "adapter.log", [], {})
         template = (STACK_DIR / "chain-trajectory.yaml").read_text("utf-8")
 
         def run_sql(sql):
@@ -558,9 +618,53 @@ def main():
                 [p["next"] for p in plans],
                 [(e["round"], e["rows"]) for e in executed.get(trajectory_id, [])]), flush=True)
 
-        for spec_entry in specs:
-            run_trajectory(spec_entry, port)
+        def write_transport(fake_port):
+            snapshot = str(work / "model-snapshot")
+            config = {
+                "host": "127.0.0.1", "port": fake_port, "path": "/v1/chat/completions",
+                "expected_server_alias": ALIAS, "model_artifact": snapshot,
+                "model_revision": REVISION, "api_key_env": "CP5105_SOC_LOCAL_KEY",
+                "socket_timeout_seconds": 60.0, "total_deadline_seconds": 60.0,
+                "max_response_bytes": 1048576, "enable_thinking": False,
+            }
+            manifest = {
+                "expected_server_alias": ALIAS, "model_artifact": snapshot,
+                "model_revision": REVISION, "origin": "http://127.0.0.1:%d" % fake_port,
+                "runtime": "fake model endpoint", "lifecycle_owner": "offline-check",
+                "resource_owner": "offline-check", "reviewed_by": "offline-check",
+                "reviewed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            for file_name, payload in (("local-http.json", config),
+                                       ("serving-manifest.json", manifest)):
+                (root / "vllm" / file_name).write_text(json.dumps(payload), "utf-8")
+
+        if control is None:
+            for spec_entry in specs:
+                run_trajectory(spec_entry, port)
         stop_adapters()
+        if control is not None:
+            # Every trajectory has its own fake endpoint and its own reply list,
+            # so a trajectory that stops early never feeds another one.
+            for spec_entry, item in zip(specs, control["trajectories"]):
+                fake_one = FakeModel(model_key, item["replies"], root / "vllm" / "vllm.log")
+                fake_port = fake_one.start()
+                write_transport(fake_port)
+                model_port = start_adapter(
+                    "writeback control adapter %s" % spec_entry["id"],
+                    "plan-%s.json" % spec_entry["id"],
+                    "adapter-%s.log" % spec_entry["id"],
+                    ["--local-http-config", str(root / "vllm" / "local-http.json"),
+                     "--serving-manifest", str(root / "vllm" / "serving-manifest.json")]
+                    + REWRITE_FLAGS,
+                    {"CP5105_SOC_LOCAL_KEY": model_key})
+                run_trajectory(spec_entry, model_port)
+                stop_adapters()
+                fake_one.stop()
+            shutil.copytree(str(root), str(keep))
+            print("WRITEBACK_CONTROL_KEEP %s" % keep, flush=True)
+            print("kept %d trajectories: %s" % (
+                len(model_specs), " ".join(item["id"] for item in model_specs)), flush=True)
+            return 0
         if args.scripted_only:
             # Part O: a FAIL line raised SystemExit(1) in report() already, so
             # reaching this line means the scripted trajectory passed.
@@ -570,24 +674,7 @@ def main():
         # The rewrite trajectory: a second adapter started as in the model phase,
         # its model calls going through the product's transport to the fake.
         fake_port = fake.start()
-        snapshot = str(work / "model-snapshot")
-        config = {
-            "host": "127.0.0.1", "port": fake_port, "path": "/v1/chat/completions",
-            "expected_server_alias": ALIAS, "model_artifact": snapshot,
-            "model_revision": REVISION, "api_key_env": "CP5105_SOC_LOCAL_KEY",
-            "socket_timeout_seconds": 60.0, "total_deadline_seconds": 60.0,
-            "max_response_bytes": 1048576, "enable_thinking": False,
-        }
-        manifest = {
-            "expected_server_alias": ALIAS, "model_artifact": snapshot,
-            "model_revision": REVISION, "origin": "http://127.0.0.1:%d" % fake_port,
-            "runtime": "fake model endpoint", "lifecycle_owner": "offline-check",
-            "resource_owner": "offline-check", "reviewed_by": "offline-check",
-            "reviewed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        }
-        for file_name, payload in (("local-http.json", config),
-                                   ("serving-manifest.json", manifest)):
-            (root / "vllm" / file_name).write_text(json.dumps(payload), "utf-8")
+        write_transport(fake_port)
         model_port = start_adapter(
             "rewrite adapter start", "plan-model.json", "adapter-model.log",
             ["--local-http-config", str(root / "vllm" / "local-http.json"),

@@ -78,6 +78,8 @@ RUN_LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 POOL_RECORD_VERSION = "chain9-pool/v1"
 ARCHIVE_RECORD_VERSION = "chain9-archive/v1"
 START_RECORD_VERSION = "chain9-memory-start/v1"
+# Release chain10, Part B: the expected choices a strict job checks against.
+EXPECTED_VERSION = "chain10-expected/v1"
 BLOCK_PURPOSE = (
     "A verified chain for a different request, shown only to illustrate the step plan "
     "format and how the steps of a chain connect. Its symbols, dates, literals, table "
@@ -882,6 +884,8 @@ class MemoryChoice:
     filtered: tuple[tuple[str, str], ...] = ()
     ranking: tuple[tuple[str, int | None, int | None, float], ...] = ()
     details: tuple[tuple[str, Mapping[str, float]], ...] = ()
+    # Part A: the case's structure label, set only when the switch is on.
+    structure: str | None = None
 
     @classmethod
     def missing(cls, trajectory_id: str) -> "MemoryChoice":
@@ -901,7 +905,7 @@ class MemoryChoice:
             if episode_id in detail_by_id:
                 entry["detail"] = dict(detail_by_id[episode_id])
             ranking.append(entry)
-        return {
+        value = {
             "version": MEMORY_VERSION,
             "status": self.status,
             "reason": self.reason,
@@ -914,6 +918,10 @@ class MemoryChoice:
             "filtered": [{"episode_id": e, "reason": r} for e, r in self.filtered],
             "ranking": ranking,
         }
+        # Part A: the key appears only when the same-structure switch is on.
+        if self.structure is not None:
+            value["structure"] = self.structure
+        return value
 
 
 @dataclass(frozen=True)
@@ -928,6 +936,8 @@ class MemoryStart:
     choices: Mapping[str, MemoryChoice] = field(default_factory=dict)
     version: str = MEMORY_VERSION
     ranker: Mapping[str, Any] | None = None
+    # Part A: true only when the same-structure switch was given.
+    same_structure: bool = False
 
     def record(self) -> dict[str, Any]:
         value = {
@@ -944,6 +954,9 @@ class MemoryStart:
         # The key appears only when a ranking process was given (design 3.6).
         if self.ranker is not None:
             value["ranker"] = dict(self.ranker)
+        # Part A: the key appears only when the switch is on.
+        if self.same_structure:
+            value["same_structure"] = True
         return value
 
     def lines(self) -> list[str]:
@@ -958,6 +971,9 @@ class MemoryStart:
                 head += f" ({self.store_reason})"
         else:
             head = f"chain-adapter memory on: store {self.store_status} ({self.store_reason})"
+        # Part A: the switch is named only when it is on.
+        if self.same_structure:
+            head += ", same structure"
         lines = [head]
         ranker_name = None if self.ranker is None else str(self.ranker.get("name"))
         if self.ranker is not None:
@@ -990,16 +1006,27 @@ def _choose(store: Any, trajectory_id: str, case: GenerationInput, *, context: C
             pack_case_ids: Any, pack_requests: Sequence[str], context_hash: str,
             filter_query_text: str,
             ranked: Sequence[tuple[Any, float | None, Mapping[str, float] | None]] | None = None,
+            structure: str | None = None,
             ) -> MemoryChoice:
     """One retrieval and the chain filter; exceptions other than the two named
     steps propagate to the caller, which records MEMORY_INTERNAL_ERROR.
 
     ``ranked`` is a ranking process's answer for this trajectory: the eligible
     episodes as (episode, score or None, detail or None) in the answer's order.
-    With it the store is not read and ``matched`` and ``union`` stay None."""
+    With it the store is not read and ``matched`` and ``union`` stay None.
+
+    ``structure`` is the case's structure label when Part A's switch is on: a
+    candidate that passes the chain filter but whose demonstration has another
+    structure is filtered with OTHER_STRUCTURE, and a case labelled other never
+    gets an example.  None means today's behaviour."""
 
     from analytics_agent.learning import MemoryQuery
     from analytics_agent.learning.sqlite_store import tokenize
+
+    def refused_by_structure(demo: Demonstration) -> bool:
+        if structure is None:
+            return False
+        return structure == "other" or demo.structure != structure
 
     if ranked is not None:
         scored = [(episode, score) for episode, score, _detail in ranked if score is not None]
@@ -1011,8 +1038,11 @@ def _choose(store: Any, trajectory_id: str, case: GenerationInput, *, context: C
         details = tuple((episode.episode_id, detail_by_id[episode.episode_id])
                         for episode, _score in kept if episode.episode_id in detail_by_id)
         if not scored:
-            return MemoryChoice.none(trajectory_id, "NO_MATCH", ranking=ranking)
+            reason = "NO_SAME_STRUCTURE" if structure == "other" else "NO_MATCH"
+            return MemoryChoice.none(trajectory_id, reason, ranking=ranking,
+                                     structure=structure)
         filtered: list[tuple[str, str]] = []
+        refused_structure = False
         for episode, score in scored:
             demo, reason = demonstration_from_episode(
                 episode, pack_case_ids=pack_case_ids, pack_requests=pack_requests,
@@ -1020,10 +1050,16 @@ def _choose(store: Any, trajectory_id: str, case: GenerationInput, *, context: C
             if demo is None:
                 filtered.append((episode.episode_id, str(reason)))
                 continue
+            if refused_by_structure(demo):
+                filtered.append((episode.episode_id, "OTHER_STRUCTURE"))
+                refused_structure = True
+                continue
             return MemoryChoice(trajectory_id, "chosen", None, demo, score, None, None,
-                                len(scored), tuple(filtered), ranking, details)
-        return MemoryChoice.none(trajectory_id, "NO_DEMONSTRATION", candidates=len(scored),
-                                 filtered=tuple(filtered), ranking=ranking, details=details)
+                                len(scored), tuple(filtered), ranking, details, structure)
+        reason = "NO_SAME_STRUCTURE" if refused_structure else "NO_DEMONSTRATION"
+        return MemoryChoice.none(trajectory_id, reason, candidates=len(scored),
+                                 filtered=tuple(filtered), ranking=ranking, details=details,
+                                 structure=structure)
 
     try:
         query = MemoryQuery(query_text=case.request, tenant_id=MEMORY_TENANT,
@@ -1031,11 +1067,13 @@ def _choose(store: Any, trajectory_id: str, case: GenerationInput, *, context: C
                             catalog_version=catalog_version(context),
                             disposition="generate", limit=MEMORY_RETRIEVE_LIMIT)
     except Exception as exc:
-        return MemoryChoice.none(trajectory_id, f"QUERY_INVALID:{type(exc).__name__}")
+        return MemoryChoice.none(trajectory_id, f"QUERY_INVALID:{type(exc).__name__}",
+                                 structure=structure)
     try:
         items = list(store.retrieve(query))
     except Exception as exc:
-        return MemoryChoice.none(trajectory_id, f"RETRIEVE_FAILED:{type(exc).__name__}")
+        return MemoryChoice.none(trajectory_id, f"RETRIEVE_FAILED:{type(exc).__name__}",
+                                 structure=structure)
     query_tokens = frozenset(tokenize(case.request))
     scored = []
     for item in items:
@@ -1048,8 +1086,11 @@ def _choose(store: Any, trajectory_id: str, case: GenerationInput, *, context: C
     ranking = tuple((item.episode.episode_id, m, u, item.score)
                     for item, m, u in scored[:RANKING_KEPT])
     if not scored:
-        return MemoryChoice.none(trajectory_id, "NO_MATCH", ranking=ranking)
-    filtered: list[tuple[str, str]] = []
+        reason = "NO_SAME_STRUCTURE" if structure == "other" else "NO_MATCH"
+        return MemoryChoice.none(trajectory_id, reason, ranking=ranking,
+                                 structure=structure)
+    filtered = []
+    refused_structure = False
     for item, matched, union in scored:
         demo, reason = demonstration_from_episode(
             item.episode, pack_case_ids=pack_case_ids, pack_requests=pack_requests,
@@ -1057,11 +1098,15 @@ def _choose(store: Any, trajectory_id: str, case: GenerationInput, *, context: C
         if demo is None:
             filtered.append((item.episode.episode_id, str(reason)))
             continue
+        if refused_by_structure(demo):
+            filtered.append((item.episode.episode_id, "OTHER_STRUCTURE"))
+            refused_structure = True
+            continue
         return MemoryChoice(trajectory_id, "chosen", None, demo, item.score, matched, union,
-                            len(scored), tuple(filtered), ranking)
-    return MemoryChoice.none(trajectory_id, "NO_DEMONSTRATION", candidates=len(scored),
-                             filtered=tuple(filtered), ranking=ranking)
-
+                            len(scored), tuple(filtered), ranking, (), structure)
+    reason = "NO_SAME_STRUCTURE" if refused_structure else "NO_DEMONSTRATION"
+    return MemoryChoice.none(trajectory_id, reason, candidates=len(scored),
+                             filtered=tuple(filtered), ranking=ranking, structure=structure)
 
 def open_and_choose(
     store_path: Path | str,
@@ -1071,17 +1116,21 @@ def open_and_choose(
     pack_dir: Path | str,
     cases_by_trajectory: Mapping[str, GenerationInput],
     ranker: RankerSpec | None = None,
+    same_structure: bool = False,
 ) -> MemoryStart:
     """Open the store, choose at most one demonstration per trajectory (in the
     mapping's order), close the store.  With a ranker the choice comes from one
     call of the ranking process per privacy scope, in sorted scope order, and
     the store is read for its eligible episodes only; a failed call gives every
     trajectory of its scope "no example" with RANKER_FAILED:<reason>.
-    Never raises: every failure gives each trajectory still open "no example"
-    with the reason."""
+    With ``same_structure`` only a demonstration whose structure equals the
+    case's label is chosen (Part A).  Never raises: every failure gives each
+    trajectory still open "no example" with the reason."""
 
     trajectory_ids = list(cases_by_trajectory)
     calls: list[dict[str, Any]] = []
+    labels = ({tid: structure_label(cases_by_trajectory[tid]) for tid in trajectory_ids}
+              if same_structure else {})
 
     def finish(status: str, reason: str, *, before: str | None = None,
                after: str | None = None, context_hash: str | None = None,
@@ -1090,11 +1139,12 @@ def open_and_choose(
         chosen = dict(choices or {})
         for tid in trajectory_ids:
             if tid not in chosen:
-                chosen[tid] = MemoryChoice.none(tid, reason)
+                chosen[tid] = MemoryChoice.none(tid, reason, structure=labels.get(tid))
         ordered = {tid: chosen[tid] for tid in trajectory_ids}
         record = None if ranker is None else ranker_record(ranker, calls)
         return MemoryStart(str(store_path), status, reason, before, after, in_scope,
-                           context_hash, ordered, ranker=record)
+                           context_hash, ordered, ranker=record,
+                           same_structure=same_structure)
 
     try:
         path = Path(store_path)
@@ -1144,10 +1194,12 @@ def open_and_choose(
                             store, tid, cases_by_trajectory[tid], context=context,
                             pack_case_ids=pack_case_ids, pack_requests=pack_requests,
                             context_hash=context_hash,
-                            filter_query_text=cases_by_trajectory[tid].request)
+                            filter_query_text=cases_by_trajectory[tid].request,
+                            structure=labels.get(tid))
                     except Exception as exc:
                         choices[tid] = MemoryChoice.none(
-                            tid, f"MEMORY_INTERNAL_ERROR:{type(exc).__name__}")
+                            tid, f"MEMORY_INTERNAL_ERROR:{type(exc).__name__}",
+                            structure=labels.get(tid))
             else:
                 ranked: dict[str, tuple[tuple[Any, float | None,
                                               Mapping[str, float] | None], ...]] = {}
@@ -1174,7 +1226,8 @@ def open_and_choose(
                     })
                     if answer is None:
                         for tid in tids:
-                            choices[tid] = MemoryChoice.none(tid, f"RANKER_FAILED:{reason}")
+                            choices[tid] = MemoryChoice.none(tid, f"RANKER_FAILED:{reason}",
+                                                             structure=labels.get(tid))
                     else:
                         for tid in tids:
                             ranked[tid] = tuple(
@@ -1189,10 +1242,11 @@ def open_and_choose(
                             pack_case_ids=pack_case_ids, pack_requests=pack_requests,
                             context_hash=context_hash,
                             filter_query_text=cases_by_trajectory[tid].request,
-                            ranked=ranked[tid])
+                            ranked=ranked[tid], structure=labels.get(tid))
                     except Exception as exc:
                         choices[tid] = MemoryChoice.none(
-                            tid, f"MEMORY_INTERNAL_ERROR:{type(exc).__name__}")
+                            tid, f"MEMORY_INTERNAL_ERROR:{type(exc).__name__}",
+                            structure=labels.get(tid))
         finally:
             try:
                 store.close()
@@ -1205,7 +1259,8 @@ def open_and_choose(
         start = finish("read", "MEMORY_INTERNAL_ERROR:Unknown", before=before, after=after,
                        context_hash=context_hash, in_scope=in_scope, choices=choices)
         return MemoryStart(start.store_path, "read", store_reason, before, after, in_scope,
-                           context_hash, start.choices, ranker=start.ranker)
+                           context_hash, start.choices, ranker=start.ranker,
+                           same_structure=same_structure)
     except Exception as exc:
         return finish("failed", f"MEMORY_INTERNAL_ERROR:{type(exc).__name__}")
 
@@ -1418,13 +1473,18 @@ def build_store(
     store_path: Path | str,
     expect: int = 4,
     ranker: RankerSpec | None = None,
+    same_structure: bool = False,
+    demonstrations_sha256: str | None = None,
 ) -> tuple[bool, dict[str, Any], list[str]]:
     """The pool build: check the demonstrations data, write the store, read it
     back and query every development request.  Returns (ok, record, marker
     lines); on the first failure the record has ok false, one
     ``MEMORY_STORE_FAIL`` line ends the lines, and only files this call
     created are removed.  With a ranker the self-retrieval check and the table
-    of development requests are made through one call of the ranking process."""
+    of development requests are made through one call of the ranking process.
+    ``same_structure`` makes the development-request table follow Part A's
+    switch.  ``demonstrations_sha256`` refuses a demonstrations file with
+    another sha256 (Part B)."""
 
     demonstrations_path, freeze_path = Path(demonstrations_path), Path(freeze_path)
     pack_dir, store_path = Path(pack_dir), Path(store_path)
@@ -1489,6 +1549,8 @@ def build_store(
         return fail("DATA_UNREADABLE", type(exc).__name__)
     demonstrations_hash = _sha256_bytes(data)
     record["demonstrations_sha256"] = demonstrations_hash
+    if demonstrations_sha256 is not None and demonstrations_hash != demonstrations_sha256:
+        return fail("DEMONSTRATIONS_SHA256")
     try:
         frozen = _parse_freeze(freeze_path.read_text(encoding="utf-8"))
     except Exception:
@@ -1741,7 +1803,8 @@ def build_store(
     if ranker is None:
         start = open_and_choose(
             store_path, context=pack.context, pack_cases=pack.cases, pack_dir=pack_dir,
-            cases_by_trajectory={case.case_id: case for case in pack.dev_cases})
+            cases_by_trajectory={case.case_id: case for case in pack.dev_cases},
+            same_structure=same_structure)
         if start.store_status != "read":
             return fail("DEV_QUERY", f"store {start.store_reason}")
         dev_choices = start.choices
@@ -1753,7 +1816,8 @@ def build_store(
                     None, case.case_id, case, context=pack.context,
                     pack_case_ids=pack_case_ids, pack_requests=pack_requests,
                     context_hash=pack.context_sha256,
-                    filter_query_text=case.request, ranked=ranked[case.case_id])
+                    filter_query_text=case.request, ranked=ranked[case.case_id],
+                    structure=structure_label(case) if same_structure else None)
             except Exception as exc:
                 return fail("DEV_QUERY", f"{case.case_id} {type(exc).__name__}")
     demo_ids = set(record["episode_ids"])
@@ -1761,7 +1825,8 @@ def build_store(
         named = [entry[0] for entry in choice.ranking] + [entry[0] for entry in choice.filtered]
         if any(episode_id not in demo_ids for episode_id in named):
             return fail("DEV_QUERY", case_id)
-        if choice.status != "chosen" and choice.reason not in ("NO_MATCH", "NO_DEMONSTRATION"):
+        if (choice.status != "chosen"
+                and choice.reason not in ("NO_MATCH", "NO_DEMONSTRATION", "NO_SAME_STRUCTURE")):
             return fail("DEV_QUERY", f"{case_id} {choice.reason}")
         record["dev_queries"][case_id] = {
             "chosen": choice.demonstration.demo_id if choice.demonstration else None,
@@ -1775,6 +1840,135 @@ def build_store(
     lines.append(f"MEMORY_STORE_OK episodes={len(record['episode_ids'])} eligible={eligible} "
                  f"dev_eligible={dev_eligible} episodes_sha256={content} store={store_path}")
     return True, record, lines
+
+
+# -- the expected choices (Part B) ----------------------------------------------------
+
+class _ExpectedError(Exception):
+    """A reason word for MEMORY_EXPECTED_FAIL."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _expected_choices(expected_path: Path | str) -> dict[str, str | None]:
+    """The choices of a chain10-expected/v1 file; raises _ExpectedError."""
+
+    try:
+        data = loads_strict(Path(expected_path).read_text(encoding="utf-8"))
+    except Exception:
+        raise _ExpectedError("RECORD") from None
+    if not isinstance(data, dict) or data.get("version") != EXPECTED_VERSION:
+        raise _ExpectedError("VERSION")
+    choices = data.get("choices")
+    if not isinstance(choices, dict):
+        raise _ExpectedError("CASES")
+    for key, value in choices.items():
+        if not isinstance(key, str) or not (value is None or isinstance(value, str)):
+            raise _ExpectedError("CASES")
+    return dict(choices)
+
+
+def _expected_fail(reason: str) -> tuple[bool, str]:
+    return False, f"MEMORY_EXPECTED_FAIL {reason}"
+
+
+def check_expected_record(record_path: Path | str, expected_path: Path | str,
+                          pack_dir: Path | str) -> tuple[bool, str]:
+    """Part B, after the build: the pool record's dev_queries against the
+    expected choices; (ok, the MEMORY_EXPECTED_OK/FAIL line)."""
+
+    try:
+        choices = _expected_choices(expected_path)
+    except _ExpectedError as exc:
+        return _expected_fail(exc.reason)
+    try:
+        raw = loads_strict((Path(pack_dir) / "cases.json").read_text(encoding="utf-8"))
+        cases = {item["case_id"] for item in raw["cases"]}
+    except Exception:
+        return _expected_fail("CASES")
+    if set(choices) != cases:
+        return _expected_fail("CASES")
+    try:
+        record = loads_strict(Path(record_path).read_text(encoding="utf-8"))
+    except Exception:
+        return _expected_fail("RECORD")
+    if (not isinstance(record, dict) or record.get("version") != POOL_RECORD_VERSION
+            or record.get("ok") is not True):
+        return _expected_fail("RECORD")
+    dev_queries = record.get("dev_queries")
+    if not isinstance(dev_queries, dict):
+        return _expected_fail("RECORD")
+    with_example = 0
+    for case_id in sorted(cases):
+        entry = dev_queries.get(case_id)
+        if not isinstance(entry, Mapping):
+            return _expected_fail(f"DIFFERENT {case_id}")
+        chosen = entry.get("chosen")
+        if chosen != choices[case_id]:
+            return _expected_fail(f"DIFFERENT {case_id}")
+        if choices[case_id] is not None:
+            with_example += 1
+    return True, f"MEMORY_EXPECTED_OK cases={len(cases)} with_example={with_example}"
+
+
+def check_expected_start(memory_path: Path | str, plan_path: Path | str,
+                         expected_path: Path | str) -> tuple[bool, str]:
+    """Part B, after the model adapter started: every model trajectory of the
+    plan has its case's expected example (or none), the store was read, its
+    sha256 is unchanged and the same-structure switch was on."""
+
+    try:
+        by_case = _expected_choices(expected_path)
+    except _ExpectedError as exc:
+        return _expected_fail(exc.reason)
+    try:
+        plan = loads_strict(Path(plan_path).read_text(encoding="utf-8"))
+    except Exception:
+        return _expected_fail("RECORD")
+    trajectories = plan.get("trajectories") if isinstance(plan, dict) else None
+    if not isinstance(trajectories, list):
+        return _expected_fail("RECORD")
+    if any(not isinstance(item, dict) for item in trajectories):
+        return _expected_fail("RECORD")
+    model = [item for item in trajectories if item.get("mode") == "model"]
+    try:
+        memory = loads_strict(Path(memory_path).read_text(encoding="utf-8"))
+    except Exception:
+        return _expected_fail("RECORD")
+    if not isinstance(memory, dict):
+        return _expected_fail("RECORD")
+    if memory.get("version") != MEMORY_VERSION:
+        return _expected_fail("VERSION")
+    choices = memory.get("choices")
+    if not isinstance(choices, dict):
+        return _expected_fail("RECORD")
+    with_example = 0
+    for item in model:
+        tid, case_id = item.get("id"), item.get("case_id")
+        if not isinstance(tid, str) or not isinstance(case_id, str):
+            return _expected_fail("RECORD")
+        if case_id not in by_case:
+            return _expected_fail("CASES")
+        expected = by_case[case_id]
+        choice = choices.get(tid)
+        if not isinstance(choice, Mapping):
+            return _expected_fail(f"DIFFERENT {tid}")
+        chosen = choice.get("episode_id") if choice.get("status") == "chosen" else None
+        if chosen != expected:
+            return _expected_fail(f"DIFFERENT {tid}")
+        if expected is not None:
+            with_example += 1
+    if memory.get("store_status") != "read":
+        return _expected_fail("STORE status")
+    if (memory.get("store_sha256_before") is None
+            or memory.get("store_sha256_before") != memory.get("store_sha256_after")):
+        return _expected_fail("STORE sha256")
+    if memory.get("same_structure") is not True:
+        return _expected_fail("SAME_STRUCTURE")
+    return True, f"MEMORY_EXPECTED_OK trajectories={len(model)} with_example={with_example}"
+
 
 
 # -- the archive ---------------------------------------------------------------------

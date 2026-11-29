@@ -624,6 +624,7 @@ def chosen(tmp_path: Path) -> dict:
 def strip_memory(value: dict) -> dict:
     value = copy.deepcopy(value)
     value.pop("memory", None)
+    value.pop("received_at", None)
     for entry in value.get("steps") or []:
         entry.pop("memory", None)
     step = value.get("step")
@@ -631,7 +632,8 @@ def strip_memory(value: dict) -> dict:
         for key in ("memory", "prompt", "prompt_sha256", "prompt_bytes"):
             step.pop(key, None)
         for attempt in step.get("attempts") or []:
-            for key in ("memory_block_sha256", "prompt_sha256", "prompt_bytes"):
+            for key in ("memory_block_sha256", "prompt_sha256", "prompt_bytes",
+                        "requested_at"):
                 attempt.pop(key, None)
     return value
 

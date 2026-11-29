@@ -386,6 +386,259 @@ sed -n '/^memory_args() {$/,/^}$/p' "$chain9_lib" |
 grep -Fq 'mkdir -p "$dir/ranker-build" "$dir/ranker"' "$chain9_lib" ||
     pin_failed "chain-memory-lib.sh: the ranker workdirs not created in memory_setup"
 
+# chain10 Part A and B: the same-structure switch's adapter flag, the explicit
+# pool's six variables, the expected choices and the strict stop. The pins of
+# the chain9 block above stay as they are; this block adds the new lines and
+# runs chain-memory-lib.sh for real against a stub chain-memory.py, so the same
+# cases run under bash 5 and bash 3.2.
+[ "$(grep -c 'memory_strict' "$chain9_run")" -ge 4 ] ||
+    pin_failed "chain-run.sh: the strict state variables are not read"
+[ "$(grep -cxF 'memory_strict_stop=0' "$chain9_run")" = 1 ] &&
+    [ "$(grep -cxF 'memory_strict_setup=0' "$chain9_run")" = 1 ] &&
+    [ "$(grep -cxF 'memory_strict_choices=0' "$chain9_run")" = 1 ] &&
+    [ "$(grep -cxF 'memory_expected=""' "$chain9_run")" = 1 ] ||
+    pin_failed "chain-run.sh: the strict state is not set by the run itself"
+[ "$(first_line_with 'memory_strict_stop=0' "$chain9_run")" -lt \
+    "$(first_line_with 'if start_vllm; then' "$chain9_run")" ] ||
+    pin_failed "chain-run.sh: the strict state set after phase 3"
+[ "$(grep -c 'timeout 120 "\$chain_python" "\$SCRIPT_DIR/chain-memory\.py" ' "$chain9_run")" = 2 ] ||
+    pin_failed "chain-run.sh: a check-expected call not under timeout 120"
+[ "$(grep -c 'check-expected' "$chain9_run")" = 2 ] ||
+    pin_failed "chain-run.sh: check-expected not called exactly twice"
+[ "$(grep -c 'CHAIN10_MEMORY_STOP' "$chain9_run")" = 4 ] ||
+    pin_failed "chain-run.sh: the four strict stops not named"
+[ "$(grep -c 'CHAIN10_MEMORY_EXPECTED' "$chain9_run")" = 2 ] ||
+    pin_failed "chain-run.sh: the two expected lines not named"
+grep -qxF '[ "${memory_strict_stop:-0}" != 1 ] || pipeline_rc=1' "$chain9_run" ||
+    pin_failed "chain-run.sh: a strict stop does not set pipeline_rc"
+sed -n '/^start_vllm() {$/,/^}$/p' "$chain9_run" |
+    grep -Fq '[ "${memory_strict_stop:-0}" != 1 ] || return 1' ||
+    pin_failed "chain-run.sh: start_vllm does not stop on a strict setup stop"
+sed -n '/^run_model_pass() {$/,/^}$/p' "$chain9_run" |
+    grep -Fq 'local choices_line="" choices_rc=0' ||
+    pin_failed "chain-run.sh: the choices check names are not local"
+[ "$(sed -n '/^run_model_pass() {$/,/^}$/p' "$chain9_run" | grep -c 'stop_adapter')" = 0 ] ||
+    pin_failed "chain-run.sh: run_model_pass stops the adapter twice"
+for pattern in \
+    'local pack="${STACK_CHAIN_MEMORY_PACK:-$SCRIPT_DIR/chain-memory-pack}"' \
+    'local count="${STACK_CHAIN_MEMORY_COUNT:-}" sha="${STACK_CHAIN_MEMORY_SHA256:-}"' \
+    'local same_structure="${STACK_CHAIN_MEMORY_SAME_STRUCTURE:-}"' \
+    'local expected="${STACK_CHAIN_MEMORY_EXPECTED:-}"' \
+    'local strict="${STACK_CHAIN_MEMORY_STRICT:-}"' \
+    'memory_strict_setup=1' \
+    'log "CHAIN10_MEMORY_STOP setup $reason"' \
+    'build_args+=(--same-structure)' \
+    'build_args+=(--demonstrations-sha256 "$sha")' \
+    'build_args+=(--expect "$count")'; do
+    grep -Fq -- "$pattern" "$chain9_lib" ||
+        pin_failed "chain-memory-lib.sh: missing $pattern"
+done
+sed -n '/^memory_args() {$/,/^}$/p' "$chain9_lib" |
+    grep -Fq 'printf '"'"'%s\n'"'"' "--memory-same-structure"' ||
+    pin_failed "chain-memory-lib.sh: the same-structure adapter flag outside memory_args"
+[ "$(chain9_code "$chain9_lib" | grep -c 'memory_strict_stop=1')" = 1 ] ||
+    pin_failed "chain-memory-lib.sh: the strict stop not told to chain-run.sh once"
+if chain9_code "$chain9_lib" | grep -En '(stop_failed|pipeline_rc)='; then
+    pin_failed "chain-memory-lib.sh sets stop_failed or pipeline_rc"
+fi
+
+# The behaviour of chain-memory-lib.sh, with a stub chain-memory.py and a stub
+# timeout so that no real store is needed. The stub writes what the lib reads:
+# a store file and the pool record's demos and content_sha256.
+chain10_root="$test_root/chain10"
+mkdir -p "$chain10_root/bin" "$chain10_root/script" "$chain10_root/pack" "$chain10_root/other-pack"
+cp "$chain9_lib" "$chain10_root/script/chain-memory-lib.sh"
+printf '%s\n' '{"demonstrations": []}' >"$chain10_root/pack/demonstrations.json"
+printf '%s\n' 'fp  demonstrations.json' >"$chain10_root/pack/FREEZE.txt"
+printf '%s\n' '{"demonstrations": []}' >"$chain10_root/other-pack/demonstrations.json"
+printf '%s\n' 'fp  demonstrations.json' >"$chain10_root/other-pack/FREEZE.txt"
+mkdir -p "$chain10_root/script/chain-memory-pack"
+cp "$chain10_root/pack/demonstrations.json" "$chain10_root/script/chain-memory-pack/"
+cp "$chain10_root/pack/FREEZE.txt" "$chain10_root/script/chain-memory-pack/"
+cat >"$chain10_root/script/chain-memory.py" <<'PY'
+#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+if os.environ.get("CP5105_STUB_RC"):
+    sys.exit(int(os.environ["CP5105_STUB_RC"]))
+record = args[args.index("--record") + 1]
+store = args[args.index("--store") + 1]
+expect = int(args[args.index("--expect") + 1]) if "--expect" in args else 4
+with open(store, "w", encoding="utf-8") as handle:
+    handle.write("stub\n")
+with open(record, "w", encoding="utf-8") as handle:
+    json.dump({"ok": True, "demos": expect, "content_sha256": "a" * 64}, handle)
+with open(os.environ["CP5105_STUB_ARGS"], "a", encoding="utf-8") as handle:
+    handle.write(" ".join(args) + "\n")
+PY
+chmod +x "$chain10_root/script/chain-memory.py"
+cat >"$chain10_root/bin/timeout" <<'SH'
+#!/bin/bash
+if [ "${CP5105_STUB_TIMEOUT:-}" = 1 ]; then
+    exit 124
+fi
+shift
+exec "$@"
+SH
+chmod +x "$chain10_root/bin/timeout"
+chain10_sha="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$chain10_root/pack/demonstrations.json")"
+printf '{"version": "chain10-expected/v1", "choices": {}}\n' >"$chain10_root/expected.json"
+
+chain10_run() {
+    # Usage: chain10_run NAME [VAR=VALUE ...]; the lib runs in a subshell.
+    local name="$1" dir pair
+    shift
+    dir="$chain10_root/cases/$name"
+    mkdir -p "$dir"
+    (
+        # chain-run.sh runs without -e; the lib's fail-soft paths are tested as they run.
+        set +e
+        SCRIPT_DIR="$chain10_root/script"
+        chain_dir="$dir/chain"
+        chain_python="$(command -v python3)"
+        chain_src="$chain10_root"
+        chain_pack="$chain10_root/pack"
+        text_node=0
+        PATH="$chain10_root/bin:$PATH"
+        CP5105_STUB_ARGS="$dir/args.txt"
+        export SCRIPT_DIR chain_dir chain_python chain_src chain_pack text_node PATH CP5105_STUB_ARGS
+        for pair in "$@"; do
+            export "$pair"
+        done
+        log() { printf 'LOG %s\n' "$*"; }
+        source "$SCRIPT_DIR/chain-memory-lib.sh"
+        memory_setup
+        if [ "${STACK_CHAIN_MEMORY:-}" = 1 ]; then
+            printf 'STATE ready=%s stop=%s setup=%s choices=%s expected=%s\n' \
+                "${memory_ready:-0}" "${memory_strict_stop:-0}" "${memory_strict_setup:-0}" \
+                "${memory_strict_choices:-0}" "${memory_expected:-}"
+            if [ "${memory_ready:-0}" = 1 ]; then
+                memory_args
+            fi
+        fi
+    ) >"$dir/out.txt" 2>&1
+}
+
+chain10_run no_switch
+[ ! -s "$chain10_root/cases/no_switch/out.txt" ] ||
+    pin_failed "chain-memory-lib.sh: prints without the switch"
+[ ! -e "$chain10_root/cases/no_switch/args.txt" ] ||
+    pin_failed "chain-memory-lib.sh: builds without the switch"
+
+chain10_run baseline STACK_CHAIN_MEMORY=1
+grep -Fq 'CHAIN9_MEMORY_SETUP_OK' "$chain10_root/cases/baseline/out.txt" ||
+    pin_failed "chain-memory-lib.sh: the baseline build does not pass"
+grep -Fq -- '--store ' "$chain10_root/cases/baseline/args.txt" &&
+    ! grep -q -- '--expect ' "$chain10_root/cases/baseline/args.txt" &&
+    ! grep -q -- '--same-structure' "$chain10_root/cases/baseline/args.txt" &&
+    ! grep -q -- '--demonstrations-sha256' "$chain10_root/cases/baseline/args.txt" ||
+    pin_failed "chain-memory-lib.sh: the unset variables change the build"
+grep -qxF -- "--memory on --memory-store $chain10_root/cases/baseline/chain/memory/pool.sqlite" \
+    "$chain10_root/cases/baseline/out.txt" ||
+    pin_failed "chain-memory-lib.sh: the baseline adapter options"
+
+chain10_run custom_pack STACK_CHAIN_MEMORY=1 "STACK_CHAIN_MEMORY_PACK=$chain10_root/other-pack"
+grep -Fq 'CHAIN9_MEMORY_SETUP_OK' "$chain10_root/cases/custom_pack/out.txt" &&
+    grep -Fq -- "--demonstrations $chain10_root/other-pack/demonstrations.json" \
+        "$chain10_root/cases/custom_pack/args.txt" ||
+    pin_failed "chain-memory-lib.sh: STACK_CHAIN_MEMORY_PACK not handed to the build"
+
+chain10_run count STACK_CHAIN_MEMORY=1 STACK_CHAIN_MEMORY_COUNT=3
+grep -Fq -- '--expect 3' "$chain10_root/cases/count/args.txt" &&
+    grep -Fq 'demos=3' "$chain10_root/cases/count/out.txt" ||
+    pin_failed "chain-memory-lib.sh: STACK_CHAIN_MEMORY_COUNT not handed to the build"
+
+chain10_run sha STACK_CHAIN_MEMORY=1 "STACK_CHAIN_MEMORY_SHA256=$chain10_sha"
+grep -Fq -- "--demonstrations-sha256 $chain10_sha" "$chain10_root/cases/sha/args.txt" ||
+    pin_failed "chain-memory-lib.sh: STACK_CHAIN_MEMORY_SHA256 not handed to the build"
+
+chain10_run same_structure STACK_CHAIN_MEMORY=1 STACK_CHAIN_MEMORY_SAME_STRUCTURE=1
+grep -Fq -- '--same-structure' "$chain10_root/cases/same_structure/args.txt" &&
+    grep -qxF -- '--memory-same-structure' "$chain10_root/cases/same_structure/out.txt" ||
+    pin_failed "chain-memory-lib.sh: STACK_CHAIN_MEMORY_SAME_STRUCTURE not used"
+
+chain10_run expected_alone STACK_CHAIN_MEMORY=1 "STACK_CHAIN_MEMORY_EXPECTED=$chain10_root/expected.json"
+grep -Fq 'CHAIN9_MEMORY_SETUP_OK' "$chain10_root/cases/expected_alone/out.txt" &&
+    grep -Fq 'STATE ready=1 stop=0 setup=0 choices=0' \
+        "$chain10_root/cases/expected_alone/out.txt" ||
+    pin_failed "chain-memory-lib.sh: the expected file alone does something"
+
+chain10_run bad_count STACK_CHAIN_MEMORY=1 STACK_CHAIN_MEMORY_COUNT=0
+grep -Fq 'CHAIN9_MEMORY_SKIPPED count' "$chain10_root/cases/bad_count/out.txt" ||
+    pin_failed "chain-memory-lib.sh: STACK_CHAIN_MEMORY_COUNT=0 not refused"
+
+chain10_run bad_sha STACK_CHAIN_MEMORY=1 STACK_CHAIN_MEMORY_SHA256=xyz
+grep -Fq 'CHAIN9_MEMORY_SKIPPED sha256' "$chain10_root/cases/bad_sha/out.txt" ||
+    pin_failed "chain-memory-lib.sh: a malformed sha256 not refused"
+
+chain10_run bad_pack STACK_CHAIN_MEMORY=1 "STACK_CHAIN_MEMORY_PACK=$test_root/not-there"
+grep -Fq 'CHAIN9_MEMORY_SKIPPED pack_path' "$chain10_root/cases/bad_pack/out.txt" ||
+    pin_failed "chain-memory-lib.sh: a missing pack not refused"
+
+chain10_run expected_ignored STACK_CHAIN_MEMORY=1 \
+    "STACK_CHAIN_MEMORY_EXPECTED=$test_root/not-there.json"
+grep -Fq 'CHAIN9_MEMORY_SETUP_OK' "$chain10_root/cases/expected_ignored/out.txt" &&
+    grep -Fq 'STATE ready=1 stop=0 setup=0 choices=0' \
+        "$chain10_root/cases/expected_ignored/out.txt" ||
+    pin_failed "chain-memory-lib.sh: the expected file alone changes the setup"
+
+chain10_run strict_missing STACK_CHAIN_MEMORY=1 STACK_CHAIN_MEMORY_STRICT=1
+grep -Fq 'CHAIN10_MEMORY_STOP setup strict_needs_count' \
+    "$chain10_root/cases/strict_missing/out.txt" &&
+    grep -Fq 'STATE ready=0 stop=1' "$chain10_root/cases/strict_missing/out.txt" ||
+    pin_failed "chain-memory-lib.sh: strict without the count"
+
+chain10_run strict_needs_sha STACK_CHAIN_MEMORY=1 STACK_CHAIN_MEMORY_STRICT=1 \
+    STACK_CHAIN_MEMORY_COUNT=2
+grep -Fq 'CHAIN10_MEMORY_STOP setup strict_needs_sha256' \
+    "$chain10_root/cases/strict_needs_sha/out.txt" ||
+    pin_failed "chain-memory-lib.sh: strict without the sha256"
+
+chain10_run strict_needs_expected STACK_CHAIN_MEMORY=1 STACK_CHAIN_MEMORY_STRICT=1 \
+    STACK_CHAIN_MEMORY_COUNT=2 "STACK_CHAIN_MEMORY_SHA256=$chain10_sha"
+grep -Fq 'CHAIN10_MEMORY_STOP setup strict_needs_expected' \
+    "$chain10_root/cases/strict_needs_expected/out.txt" ||
+    pin_failed "chain-memory-lib.sh: strict without the expected file"
+
+chain10_run strict_needs_same STACK_CHAIN_MEMORY=1 STACK_CHAIN_MEMORY_STRICT=1 \
+    STACK_CHAIN_MEMORY_COUNT=2 "STACK_CHAIN_MEMORY_SHA256=$chain10_sha" \
+    "STACK_CHAIN_MEMORY_EXPECTED=$chain10_root/expected.json"
+grep -Fq 'CHAIN10_MEMORY_STOP setup strict_needs_same_structure' \
+    "$chain10_root/cases/strict_needs_same/out.txt" ||
+    pin_failed "chain-memory-lib.sh: strict without the same-structure switch"
+
+chain10_run strict_ok STACK_CHAIN_MEMORY=1 STACK_CHAIN_MEMORY_STRICT=1 \
+    STACK_CHAIN_MEMORY_COUNT=2 STACK_CHAIN_MEMORY_SAME_STRUCTURE=1 \
+    "STACK_CHAIN_MEMORY_SHA256=$chain10_sha" \
+    "STACK_CHAIN_MEMORY_EXPECTED=$chain10_root/expected.json"
+grep -Fq 'CHAIN9_MEMORY_SETUP_OK' "$chain10_root/cases/strict_ok/out.txt" &&
+    grep -Fq 'STATE ready=1 stop=0 setup=1 choices=1' \
+        "$chain10_root/cases/strict_ok/out.txt" ||
+    pin_failed "chain-memory-lib.sh: the complete strict setup does not pass"
+grep -Fq -- '--same-structure' "$chain10_root/cases/strict_ok/args.txt" &&
+    grep -Fq -- "--demonstrations-sha256 $chain10_sha" \
+        "$chain10_root/cases/strict_ok/args.txt" ||
+    pin_failed "chain-memory-lib.sh: the strict build arguments"
+
+chain10_run strict_build_failed STACK_CHAIN_MEMORY=1 STACK_CHAIN_MEMORY_STRICT=1 \
+    STACK_CHAIN_MEMORY_COUNT=2 STACK_CHAIN_MEMORY_SAME_STRUCTURE=1 \
+    "STACK_CHAIN_MEMORY_SHA256=$chain10_sha" \
+    "STACK_CHAIN_MEMORY_EXPECTED=$chain10_root/expected.json" CP5105_STUB_RC=1
+grep -Fq 'CHAIN10_MEMORY_STOP setup build_failed rc=1' \
+    "$chain10_root/cases/strict_build_failed/out.txt" ||
+    pin_failed "chain-memory-lib.sh: a strict build failure is not a stop"
+
+chain10_run strict_build_timeout STACK_CHAIN_MEMORY=1 STACK_CHAIN_MEMORY_STRICT=1 \
+    STACK_CHAIN_MEMORY_COUNT=2 STACK_CHAIN_MEMORY_SAME_STRUCTURE=1 \
+    "STACK_CHAIN_MEMORY_SHA256=$chain10_sha" \
+    "STACK_CHAIN_MEMORY_EXPECTED=$chain10_root/expected.json" CP5105_STUB_TIMEOUT=1
+grep -Fq 'CHAIN10_MEMORY_STOP setup build_timeout' \
+    "$chain10_root/cases/strict_build_timeout/out.txt" ||
+    pin_failed "chain-memory-lib.sh: a strict build timeout is not a stop"
+
 # chain-summary.py: an evidence directory without records gives every
 # trajectory an outcome and fails the scripted check.
 mkdir -p "$test_root/chain-empty"

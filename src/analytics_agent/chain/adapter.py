@@ -951,6 +951,10 @@ def build_parser() -> argparse.ArgumentParser:
                              "on: one worked example per trajectory from --memory-store")
     parser.add_argument("--memory-store", type=Path, metavar="FILE",
                         help="the SQLite memory store read at start-up (memory on only)")
+    # Release chain10, Part A: only a demonstration with the case's structure.
+    parser.add_argument("--memory-same-structure", action="store_true",
+                        default=argparse.SUPPRESS,
+                        help="only a worked example with the case's structure (memory on only)")
     # Release chain9, line L: a ranking process names the pool's ranking instead
     # of the store.  default=SUPPRESS keeps vars(args) of a command line without
     # a ranker byte-identical to 5b08376's (design 3.6); read them with getattr.
@@ -986,6 +990,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--memory on needs --memory-store")
     if args.memory != "on" and args.memory_store is not None:
         parser.error("--memory-store needs --memory on")
+    same_structure = bool(getattr(args, "memory_same_structure", False))
+    if same_structure and args.memory != "on":
+        parser.error("--memory-same-structure needs --memory on")
     # The ranking process (release chain9, line L).  These five options are all
     # or none, and only with --memory on; absent, no attribute exists at all.
     ranker_name = getattr(args, "memory_ranker", None)
@@ -1043,7 +1050,7 @@ def main(argv: list[str] | None = None) -> int:
             args.memory_store, context=pack.context, pack_cases=pack.cases,
             pack_dir=args.pack_dir,
             cases_by_trajectory={tid: t.case for tid, t in trajectories.items()},
-            ranker=ranker)
+            ranker=ranker, same_structure=same_structure)
         write_memory_start(args.record_dir, start)
         for line in start.lines():
             print(line, flush=True)
