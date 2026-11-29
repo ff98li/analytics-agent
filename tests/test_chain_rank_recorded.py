@@ -282,6 +282,67 @@ def test_the_request_is_checked_first(tmp_path: Path) -> None:
     failure(run_script(b"{", work=tmp_path / "work"), "REQUEST_JSON")
 
 
+def test_a_relative_recorded_path_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "recorded.json"
+    sha = write_recorded(path, base_payload())
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "recorded.json").write_bytes(path.read_bytes())
+    value = request(BASE_ITEMS, [("q1", "first text")],
+                    {"recorded": "recorded.json", "recorded_sha256": sha})
+    failure(run_script(value, work=work), "OPTIONS_RECORDED")
+
+
+def test_duplicate_item_ids_are_refused(tmp_path: Path) -> None:
+    value = base_request(tmp_path)
+    value["items"] = [{"id": "ep-1", "text": "first text"},
+                      {"id": "ep-1", "text": "second text"}]
+    failure(run_script(value, work=tmp_path / "work"), "ITEM_DUPLICATE")
+
+
+def test_duplicate_query_ids_are_refused(tmp_path: Path) -> None:
+    value = base_request(tmp_path)
+    value["queries"].append({"id": "q1", "text": "second text"})
+    failure(run_script(value, work=tmp_path / "work"), "QUERY_DUPLICATE")
+
+
+def test_a_duplicate_recorded_text_hash_is_a_shape_failure(tmp_path: Path) -> None:
+    payload = base_payload()
+    payload["rankings"].append({"text_sha256": payload["rankings"][0]["text_sha256"],
+                                "ranking": payload["rankings"][0]["ranking"]})
+    value = base_request(tmp_path, payload)
+    failure(run_script(value, work=tmp_path / "work"), "RECORDED_SHAPE")
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda payload: payload["rankings"][0]["ranking"][0].update({"score": 10 ** 400}),
+    lambda payload: payload["rankings"][0]["ranking"][0].update(
+        {"detail": {"semantic": 10 ** 400}}),
+    lambda payload: payload["source"].update({"numpy": 10 ** 400}),
+])
+def test_an_oversized_number_is_a_shape_failure(tmp_path: Path, mutate) -> None:
+    payload = base_payload()
+    mutate(payload)
+    value = base_request(tmp_path, payload)
+    failure(run_script(value, work=tmp_path / "work"), "RECORDED_SHAPE")
+
+
+def test_the_eight_detail_keys_boundary(tmp_path: Path) -> None:
+    eight = {f"k{index}": float(index) for index in range(8)}
+    payload = base_payload()
+    for entry in payload["rankings"]:
+        entry["ranking"][0]["detail"] = dict(eight)
+    value = base_request(tmp_path, payload)
+    answer = answer_of(run_script(value, work=tmp_path / "work"))
+    detail = answer["rankings"]["q1"][0]["detail"]
+    assert detail == eight
+    nine = dict(eight, k8=8.0)
+    payload = base_payload()
+    payload["rankings"][0]["ranking"][0]["detail"] = nine
+    value = base_request(tmp_path, payload)
+    failure(run_script(value, work=tmp_path / "work"), "RECORDED_SHAPE")
+
+
 # -- nothing is written anywhere -------------------------------------------------------
 
 SANDBOX_PROFILE = """(version 1)

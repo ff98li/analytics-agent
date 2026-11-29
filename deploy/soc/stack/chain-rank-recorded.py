@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -79,9 +80,14 @@ def _is_sha256(value: object) -> bool:
 
 
 def _finite_number(value: object) -> float | None:
+    """A finite JSON number; a 401-digit integer is not one (float() would raise)."""
+
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
     return number if math.isfinite(number) else None
 
 
@@ -148,7 +154,7 @@ def parse_request(raw: bytes) -> dict:
         if key not in KNOWN_OPTIONS:
             _fail("OPTIONS_UNKNOWN:" + _safe_text(key))
     recorded = options.get("recorded")
-    if not isinstance(recorded, str) or not recorded:
+    if not isinstance(recorded, str) or not recorded or not os.path.isabs(recorded):
         _fail("OPTIONS_RECORDED")
     recorded_sha256 = options.get("recorded_sha256")
     if not _is_sha256(recorded_sha256):

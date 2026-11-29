@@ -350,26 +350,25 @@ def fixed_versions(monkeypatch) -> None:
     monkeypatch.setattr(MODULE, "_package_version", lambda name: versions[name])
 
 
-def test_the_scoring_option_absent_keeps_todays_answer(monkeypatch) -> None:
+def test_the_scoring_option_absent_keeps_todays_answer_bytes(monkeypatch) -> None:
     fixed_versions(monkeypatch)
     memory = FakeMemory(FAKE_HITS)
     answer = MODULE.rank_with_memory(memory, fake_request(), "f" * 64)
-    expected = {
-        "version": "chain9-rank/v1",
-        "backend": {
-            "name": "mem0", "library": "mem0ai 2.2.1", "qdrant_client": "1.20.0",
-            "fastembed": "0.9.1", "onnxruntime": "1.23.2", "numpy": "2.5.5",
-            "embedding_model": "BAAI/bge-small-en-v1.5",
-            "embedding_repo": "Qdrant/bge-small-en-v1.5-onnx-Q",
-            "embedding_file_sha256": "f" * 64, "dims": 384, "distance": "cosine",
-            "bm25": True, "entities": False, "threshold": 0.0,
-            "store": "qdrant-local-memory"},
-        "rankings": {"q1": [
-            {"id": "i-a", "score": 0.9, "detail": {"semantic": 0.8, "bm25": 0.99}},
-            {"id": "i-b", "score": 0.4, "detail": {"semantic": 0.3, "bm25": 0.5}}]},
-    }
-    assert answer == expected
-    assert "scoring" not in json.dumps(answer)
+    expected = (
+        '{"backend":{"bm25":true,"dims":384,"distance":"cosine",'
+        '"embedding_file_sha256":"' + "f" * 64 + '",'
+        '"embedding_model":"BAAI/bge-small-en-v1.5",'
+        '"embedding_repo":"Qdrant/bge-small-en-v1.5-onnx-Q","entities":false,'
+        '"fastembed":"0.9.1","library":"mem0ai 2.2.1","name":"mem0","numpy":"2.5.5",'
+        '"onnxruntime":"1.23.2","qdrant_client":"1.20.0",'
+        '"store":"qdrant-local-memory","threshold":0.0},'
+        '"rankings":{"q1":[{"detail":{"bm25":0.99,"semantic":0.8},"id":"i-a",'
+        '"score":0.9},{"detail":{"bm25":0.5,"semantic":0.3},"id":"i-b",'
+        '"score":0.4}]},"version":"chain9-rank/v1"}')
+    actual = json.dumps(answer, ensure_ascii=False, sort_keys=True,
+                        separators=(",", ":"), allow_nan=False)
+    assert actual == expected
+    assert "scoring" not in actual
     assert memory.added == [("i-a", "alpha", MODULE.USER_ID, False),
                             ("i-b", "beta", MODULE.USER_ID, False)]
 

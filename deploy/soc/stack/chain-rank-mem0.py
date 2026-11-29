@@ -192,9 +192,14 @@ def _package_version(name: str) -> str:
 
 
 def _finite_number(value: object) -> float | None:
+    """A finite number; a 401-digit integer is not one (float() would raise)."""
+
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
     return number if math.isfinite(number) else None
 
 
