@@ -37,24 +37,22 @@ curl_probe() {
     curl --connect-timeout 2 --max-time 10 "$@"
 }
 
-redis_cli() {
+redis_cli() (
+    export REDISCLI_AUTH="$STACK_REDIS_PASSWORD"
     if [ "$STACK_REDIS_AUTH_MODE" = "acl" ]; then
-        env -i "HOME=$HOME" "PATH=$PATH" \
-            "REDISCLI_AUTH=$STACK_REDIS_PASSWORD" redis-cli \
+        stack_exec_clean REDISCLI_AUTH -- redis-cli \
             --no-auth-warning --user "$STACK_REDIS_USER" \
             -h 127.0.0.1 -p "$STACK_REDIS_PORT" "$@"
     else
-        env -i "HOME=$HOME" "PATH=$PATH" \
-            "REDISCLI_AUTH=$STACK_REDIS_PASSWORD" redis-cli \
+        stack_exec_clean REDISCLI_AUTH -- redis-cli \
             -h 127.0.0.1 -p "$STACK_REDIS_PORT" "$@"
     fi
-}
+)
 
-minio_app_mc() {
-    env -i "HOME=$HOME" "PATH=$PATH" "MC_CONFIG_DIR=$MC_CONFIG_DIR" \
-        "MC_HOST_${STACK_MINIO_ALIAS}=$STACK_MINIO_APP_MC_URL" \
-        mc "$@"
-}
+minio_app_mc() (
+    export MC_CONFIG_DIR "MC_HOST_${STACK_MINIO_ALIAS}=$STACK_MINIO_APP_MC_URL"
+    stack_exec_clean MC_CONFIG_DIR "MC_HOST_${STACK_MINIO_ALIAS}" -- mc "$@"
+)
 
 postgres_livez() {
     pg_isready -q -h 127.0.0.1 -p "$STACK_PG_PORT" -U "$STACK_PGUSER"

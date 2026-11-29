@@ -494,6 +494,124 @@ wait "$test_child_pid" 2>/dev/null || true
 test_child_pid=""
 grep -Fq 'fake-planner stopped: 3 answered, 2 rejected' "$test_root/planner.log"
 
+# The clients of Redis and MinIO get their credentials in their environment only. A
+# value written as `env NAME=value command` is in the argument list of an env(1)
+# process that any user of the node can read, so the helper functions may not start
+# one with a credential, and the clients' own arguments may not hold one. Stubs on
+# PATH record the arguments and the environment of the clients and the arguments of
+# every env(1); an old-style function is run as the check of the check.
+credential_stub_test() (
+    set -euo pipefail
+    stub_bin="$test_root/stub-bin"
+    stub_log="$test_root/stub-log"
+    mkdir -p "$stub_bin" "$stub_log"
+    for stub in redis-cli mc; do
+        printf '#!/bin/bash\nprintf "%%s\\n" "$*" >"%s/%s.args"\n/usr/bin/env >"%s/%s.env"\n' \
+            "$stub_log" "$stub" "$stub_log" "$stub" >"$stub_bin/$stub"
+    done
+    printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"%s/env.args"\nexec /usr/bin/env "$@"\n' \
+        "$stub_log" >"$stub_bin/env"
+    chmod 700 "$stub_bin"/*
+    PATH="$stub_bin:$PATH"
+    # Usage: expect_clean CLIENT SECRET...: the client ran, its arguments and the
+    # arguments of every env(1) hold none of the secrets, its environment holds one.
+    expect_clean() {
+        local client="$1" secret
+        shift
+        [ -s "$stub_log/$client.args" ]
+        for secret in "$@"; do
+            if grep -Fq -- "$secret" "$stub_log/$client.args"; then
+                echo "credential in the arguments of $client" >&2
+                return 1
+            fi
+            if [ -f "$stub_log/env.args" ] && grep -Fq -- "$secret" "$stub_log/env.args"; then
+                echo "credential in the arguments of an env process" >&2
+                return 1
+            fi
+        done
+    }
+    # The check of the check: the old form is found.
+    (
+        env -i "HOME=$HOME" "PATH=$PATH" "REDISCLI_AUTH=$STACK_REDIS_PASSWORD" redis-cli ping
+        if expect_clean redis-cli "$STACK_REDIS_PASSWORD" 2>/dev/null; then
+            echo "the check does not see a credential in an env process" >&2
+            exit 1
+        fi
+        grep -Fq "REDISCLI_AUTH=$STACK_REDIS_PASSWORD" "$stub_log/redis-cli.env"
+    )
+    for script in stack-up.sh health.sh stack-down.sh; do
+        rm -f "$stub_log"/*
+        (
+            eval "$(sed -n '/^redis_cli() ($/,/^)$/p' "$SCRIPT_DIR/$script")"
+            redis_cli ping extra
+        )
+        expect_clean redis-cli "$STACK_REDIS_PASSWORD"
+        grep -Fq "REDISCLI_AUTH=$STACK_REDIS_PASSWORD" "$stub_log/redis-cli.env"
+        grep -Eq -- '-p [0-9]+ ping extra$' "$stub_log/redis-cli.args"
+        # HOME, PATH and the one named variable; bash may add _ and SHLVL, PWD, OLDPWD.
+        if grep -Ev '^(HOME|PATH|REDISCLI_AUTH|_|SHLVL|PWD|OLDPWD)=' "$stub_log/redis-cli.env" |
+            grep -Eq '^[A-Za-z_][A-Za-z0-9_]*='; then
+            echo "redis_cli of $script passes on more variables than it needs" >&2
+            exit 1
+        fi
+    done
+    for script in stack-up.sh health.sh e2e-smoke.sh; do
+        rm -f "$stub_log"/*
+        (
+            eval "$(sed -n '/^minio_app_mc() ($/,/^)$/p' "$SCRIPT_DIR/$script")"
+            minio_app_mc stat thing
+        )
+        expect_clean mc "$MINIO_APP_PASSWORD" "$STACK_MINIO_APP_MC_URL"
+        grep -Fq "MC_HOST_${STACK_MINIO_ALIAS}=$STACK_MINIO_APP_MC_URL" "$stub_log/mc.env"
+        [ "$(cat "$stub_log/mc.args")" = "stat thing" ]
+    done
+    rm -f "$stub_log"/*
+    (
+        eval "$(sed -n '/^minio_root_mc() ($/,/^)$/p' "$SCRIPT_DIR/stack-up.sh")"
+        minio_root_mc admin info root
+    )
+    expect_clean mc "$MINIO_ROOT_PASSWORD" "$STACK_MINIO_ROOT_MC_URL"
+    grep -Fq "MC_HOST_${STACK_MINIO_ROOT_ALIAS}=$STACK_MINIO_ROOT_MC_URL" "$stub_log/mc.env"
+    rm -f "$stub_log"/*
+    (
+        eval "$(sed -n '/^checkpoint_minio_mc() ($/,/^)$/p' "$SCRIPT_DIR/checkpoint.sh")"
+        checkpoint_minio_mc mirror a b
+    )
+    expect_clean mc "$MINIO_APP_PASSWORD" "$STACK_MINIO_APP_MC_URL"
+    grep -Fq "MC_HOST_${STACK_MINIO_ALIAS}=$STACK_MINIO_APP_MC_URL" "$stub_log/mc.env"
+    # The exit status of the client is the status of the function.
+    printf '#!/bin/bash\nexit 7\n' >"$stub_bin/mc"
+    client_rc=0
+    (
+        eval "$(sed -n '/^minio_app_mc() ($/,/^)$/p' "$SCRIPT_DIR/health.sh")"
+        minio_app_mc anything
+    ) || client_rc=$?
+    [ "$client_rc" = 7 ]
+)
+credential_stub_test
+# The sources: no env(1) call that names a credential value as an argument.
+python3 - "$SCRIPT_DIR" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+bad = []
+for path in sorted(list(directory.glob("*.sh")) + list(directory.glob("*.sbatch"))):
+    if path.name == "test-stack-scripts.sh":
+        continue
+    text = re.sub(r"\\\n\s*", " ", path.read_text(encoding="utf-8"))
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        if re.search(r'(^|[\s(;|&])env\s.*(REDISCLI_AUTH|MC_HOST_|_PASSWORD|_SECRET|_TOKEN|API_KEY)[A-Za-z0-9_{}$]*=', stripped):
+            bad.append("%s: %s" % (path.name, stripped[:100]))
+if bad:
+    print("\n".join(bad), file=sys.stderr)
+    sys.exit("an env command names a credential as an argument")
+PY
+
 # A live same-identity PID whose ownership evidence cannot be revalidated must
 # never be signalled and must retain its record for inspection/retry. `/proc`
 # is available on the SoC Linux nodes; macOS still runs the static assertions.

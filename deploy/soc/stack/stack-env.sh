@@ -70,6 +70,35 @@ stack_lock_release() {
     unset STACK_LOCK_STYLE
 }
 
+# Replace the calling subshell by one command whose exported environment is HOME,
+# PATH and the variables named before "--". A value written as `env NAME=value
+# command` stands in the argument list of a short-lived env(1) process, which
+# every user of the node can read while it runs. Exported by the shell itself, it
+# is only in the environment of the command. Use it as the last command of a
+# function whose body is a subshell, after exporting what the command needs:
+#   f() ( export NAME="$SECRET"; stack_exec_clean NAME -- command "$@" )
+stack_exec_clean() {
+    local keep=" HOME PATH " name
+    while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+        keep="$keep$1 "
+        shift
+    done
+    if [ "$#" -gt 0 ]; then shift; fi
+    for name in $(compgen -e); do
+        case "$name" in
+            ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;;
+        esac
+        case "$keep" in
+            *" $name "*) ;;
+            *) export -n "$name" ;;
+        esac
+    done
+    for name in $(compgen -A function); do
+        export -nf "$name"
+    done
+    exec "$@"
+}
+
 export STACK_DEPLOYMENT_ID="${STACK_DEPLOYMENT_ID:-${SLURM_JOB_ID:-manual-${UID}}}"
 case "$STACK_DEPLOYMENT_ID" in
     *[!A-Za-z0-9_.-]*)
