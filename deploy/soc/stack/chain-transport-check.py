@@ -25,6 +25,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -34,8 +35,25 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-ALIAS = "cp5105-qwen3-8b"
-REVISION = "b968826d9c46dd6066d109eabc6255188de91218"
+def _model_from_env(variable, default, pattern, rule):
+    """A model value for the overridden model, checked as chain-run.sh checks it."""
+
+    value = os.environ.get(variable, "")
+    if not value:
+        return default
+    if not re.fullmatch(pattern, value):
+        sys.stderr.write("chain-transport-check.py: %s %s\n" % (variable, rule))
+        raise SystemExit(2)
+    return value
+
+
+ALIAS = _model_from_env("STACK_CHAIN_MODEL_ALIAS", "cp5105-qwen3-8b",
+                        r"[a-z0-9][a-z0-9._-]{0,63}",
+                        "must match ^[a-z0-9][a-z0-9._-]{0,63}$")
+REVISION = _model_from_env("STACK_CHAIN_MODEL_REVISION",
+                           "b968826d9c46dd6066d109eabc6255188de91218",
+                           r"[0-9a-f]{40}",
+                           "must be 40 lowercase hexadecimal characters")
 FIRST_REQUEST = {
     "model": "chain-adapter",
     "messages": [

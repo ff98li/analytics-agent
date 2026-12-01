@@ -639,6 +639,307 @@ grep -Fq 'CHAIN10_MEMORY_STOP setup build_timeout' \
     "$chain10_root/cases/strict_build_timeout/out.txt" ||
     pin_failed "chain-memory-lib.sh: a strict build timeout is not a stop"
 
+# chain11: the model override and the hard stop. The three model values are all
+# or none; with none set the function gives the present values and writes
+# nothing to standard output. The function runs before chain-run.sh sources
+# stack-env.sh, starts the model server or the adapter, or writes a file of its
+# own; in a job the wrapper has already started the stack, which is outside this
+# script. The function is evaluated by this file under bash 5 and under
+# /bin/bash 3.2.
+chain11_run="$SCRIPT_DIR/chain-run.sh"
+chain11_root="$test_root/chain11"
+chain11_rev="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+chain11_default_revision="b968826d9c46dd6066d109eabc6255188de91218"
+chain11_root_snapshot="$chain11_root/home/.cache/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/$chain11_default_revision"
+mkdir -p "$chain11_root/cases" "$chain11_root/home"
+chain11_snapshot="$chain11_root/snapshot/snapshots/$chain11_rev"
+mkdir -p "$chain11_snapshot"
+: >"$chain11_snapshot/config.json"
+sed -n '/^chain_model_variables() {$/,/^}$/p' "$chain11_run" >"$chain11_root/chain_model_variables.sh"
+[ "$(wc -l <"$chain11_root/chain_model_variables.sh" | tr -d ' ')" -ge 90 ] ||
+    pin_failed "chain-run.sh: chain_model_variables not found"
+cat >"$chain11_root/run.sh" <<'SH'
+#!/bin/bash
+set -u
+set +e
+. "$1"
+job_started_at="${CHAIN11_JOB_STARTED_AT:-1000000}"
+[ "${CHAIN11_NOCASEMATCH:-0}" = 1 ] && shopt -s nocasematch
+chain_model_variables >"$3" 2>"$2"
+rc=$?
+printf '%s %s %s %s %s %s %s\n' "$rc" "${model_override:-}" "${hard_stop_override:-}" \
+    "${model_alias:-}" "${model_revision:-}" "${model_snapshot:-}" "${hard_stop_seconds:-}"
+SH
+chain11_case() {
+    local name="$1" dir
+    shift
+    dir="$chain11_root/cases/$name"
+    mkdir -p "$dir"
+    env -i "HOME=$chain11_root/home" "PATH=$PATH" "CHAIN11_JOB_STARTED_AT=1000000" "$@" \
+        "$BASH" "$chain11_root/run.sh" "$chain11_root/chain_model_variables.sh" \
+        "$dir/err.txt" "$dir/stdout.txt" >"$dir/out.txt" 2>&1
+}
+chain11_expect() {
+    local name="$1" want="$2" dir
+    dir="$chain11_root/cases/$name"
+    [ "$(cat "$dir/out.txt")" = "$want" ] ||
+        pin_failed "chain-run.sh: $name gives '$(cat "$dir/out.txt")' not '$want'"
+    [ ! -s "$dir/err.txt" ] || pin_failed "chain-run.sh: $name prints on standard error"
+    [ ! -s "$dir/stdout.txt" ] || pin_failed "chain-run.sh: $name prints on standard output"
+}
+chain11_refused() {
+    local name="$1" pattern="$2" dir
+    shift 2
+    chain11_case "$name" "$@"
+    dir="$chain11_root/cases/$name"
+    [ "$(cut -d' ' -f1 "$dir/out.txt")" = 2 ] ||
+        pin_failed "chain-run.sh: $name accepted: $(cat "$dir/out.txt")"
+    [ "$(wc -l <"$dir/err.txt" | tr -d ' ')" = 1 ] ||
+        pin_failed "chain-run.sh: $name does not print exactly one line: $(cat "$dir/err.txt")"
+    [ ! -s "$dir/stdout.txt" ] ||
+        pin_failed "chain-run.sh: $name prints on standard output when refused"
+    grep -Fq -- "$pattern" "$dir/err.txt" ||
+        pin_failed "chain-run.sh: $name refused for another reason: $(cat "$dir/err.txt")"
+}
+
+# Unset: the values and the hard stop of commit 80d9470, nothing printed.
+chain11_case unset
+chain11_expect unset "0 0 0 cp5105-qwen3-8b $chain11_default_revision $chain11_root_snapshot 2580"
+# All three set: the new values, the model override recorded.
+chain11_case all_set "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model" \
+    "STACK_CHAIN_MODEL_REVISION=$chain11_rev" "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_snapshot"
+chain11_expect all_set "0 1 0 cp5105-test-model $chain11_rev $chain11_snapshot 2580"
+# Only the hard stop set, then both overrides.
+chain11_case hard_stop_only STACK_CHAIN_HARD_STOP_SECONDS=3000
+chain11_expect hard_stop_only "0 0 1 cp5105-qwen3-8b $chain11_default_revision $chain11_root_snapshot 3000"
+chain11_case both_overrides "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model" \
+    "STACK_CHAIN_MODEL_REVISION=$chain11_rev" "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_snapshot" \
+    STACK_CHAIN_HARD_STOP_SECONDS=9000
+chain11_expect both_overrides "0 1 1 cp5105-test-model $chain11_rev $chain11_snapshot 9000"
+# A repeated separator before the revision names the same directory and is accepted.
+chain11_separator="$chain11_root/separator/snapshots//$chain11_rev"
+mkdir -p "$chain11_root/separator/snapshots/$chain11_rev"
+: >"$chain11_root/separator/snapshots/$chain11_rev/config.json"
+chain11_case repeated_separator "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model" \
+    "STACK_CHAIN_MODEL_REVISION=$chain11_rev" "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_separator"
+chain11_expect repeated_separator "0 1 0 cp5105-test-model $chain11_rev $chain11_separator 2580"
+# One or two of the three model values: refused.
+chain11_refused alias_only "are all or none" "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model"
+chain11_refused alias_revision "are all or none" "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model" \
+    "STACK_CHAIN_MODEL_REVISION=$chain11_rev"
+chain11_refused snapshot_only "are all or none" "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_snapshot"
+# Bad values: refused with one line before anything is created.
+chain11_refused bad_alias "STACK_CHAIN_MODEL_ALIAS must match" "STACK_CHAIN_MODEL_ALIAS=Bad_Alias" \
+    "STACK_CHAIN_MODEL_REVISION=$chain11_rev" "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_snapshot"
+# nocasematch would make [[ =~ ]] case-insensitive; the check must not follow it.
+chain11_refused bad_alias_nocasematch "STACK_CHAIN_MODEL_ALIAS must match" \
+    "CHAIN11_NOCASEMATCH=1" "STACK_CHAIN_MODEL_ALIAS=Bad_Alias" \
+    "STACK_CHAIN_MODEL_REVISION=$chain11_rev" "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_snapshot"
+chain11_refused bad_revision "STACK_CHAIN_MODEL_REVISION must be 40" \
+    "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model" STACK_CHAIN_MODEL_REVISION=xyz \
+    "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_snapshot"
+chain11_refused relative_snapshot "must be an absolute path" \
+    "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model" "STACK_CHAIN_MODEL_REVISION=$chain11_rev" \
+    "STACK_CHAIN_MODEL_SNAPSHOT=snapshots/$chain11_rev"
+chain11_refused missing_snapshot "must be an absolute path" \
+    "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model" "STACK_CHAIN_MODEL_REVISION=$chain11_rev" \
+    "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_root/absent/snapshots/$chain11_rev"
+chain11_wrong_end="$chain11_root/wrong-end/$chain11_rev"
+mkdir -p "$chain11_wrong_end"
+: >"$chain11_wrong_end/config.json"
+chain11_refused wrong_snapshot_end "must be an absolute path" \
+    "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model" "STACK_CHAIN_MODEL_REVISION=$chain11_rev" \
+    "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_wrong_end"
+chain11_no_config="$chain11_root/no-config/snapshots/$chain11_rev"
+mkdir -p "$chain11_no_config"
+chain11_refused snapshot_without_config "must be an absolute path" \
+    "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model" "STACK_CHAIN_MODEL_REVISION=$chain11_rev" \
+    "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_no_config"
+# The hard stop's own checks, including the explicit-empty and huge forms.
+chain11_refused hard_stop_low "600 to 9000" STACK_CHAIN_HARD_STOP_SECONDS=599
+chain11_refused hard_stop_high "600 to 9000" STACK_CHAIN_HARD_STOP_SECONDS=9001
+chain11_refused hard_stop_not_integer "600 to 9000" STACK_CHAIN_HARD_STOP_SECONDS=12x
+chain11_refused hard_stop_empty "600 to 9000" "STACK_CHAIN_HARD_STOP_SECONDS="
+chain11_refused hard_stop_wrapped "600 to 9000" \
+    STACK_CHAIN_HARD_STOP_SECONDS=18446744073709552216
+chain11_case hard_stop_fits STACK_CHAIN_HARD_STOP_SECONDS=2580 SLURM_JOB_END_TIME=1003600
+chain11_expect hard_stop_fits "0 0 1 cp5105-qwen3-8b $chain11_default_revision $chain11_root_snapshot 2580"
+chain11_refused hard_stop_does_not_fit "does not fit before SLURM_JOB_END_TIME" \
+    STACK_CHAIN_HARD_STOP_SECONDS=2580 SLURM_JOB_END_TIME=1003599
+chain11_case hard_stop_fits_3000 STACK_CHAIN_HARD_STOP_SECONDS=3000 SLURM_JOB_END_TIME=1004020
+chain11_expect hard_stop_fits_3000 "0 0 1 cp5105-qwen3-8b $chain11_default_revision $chain11_root_snapshot 3000"
+chain11_refused hard_stop_3000_does_not_fit "does not fit before SLURM_JOB_END_TIME" \
+    STACK_CHAIN_HARD_STOP_SECONDS=3000 SLURM_JOB_END_TIME=1004019
+chain11_refused end_time_empty "SLURM_JOB_END_TIME must be an integer" \
+    STACK_CHAIN_HARD_STOP_SECONDS=600 "SLURM_JOB_END_TIME="
+chain11_refused end_time_huge "SLURM_JOB_END_TIME must be an integer" \
+    STACK_CHAIN_HARD_STOP_SECONDS=600 SLURM_JOB_END_TIME=123456789012345678901234567890
+# A value must be one line; a value with a line feed or a carriage return is
+# refused with the variable's message and nothing of the value is printed.
+chain11_no_leak() {
+    local name="$1" marker="$2" dir
+    dir="$chain11_root/cases/$name"
+    if grep -Fq -- "$marker" "$dir/out.txt" "$dir/err.txt" "$dir/stdout.txt" 2>/dev/null; then
+        pin_failed "chain-run.sh: $name prints part of the rejected value"
+    fi
+}
+chain11_refused alias_line_break "STACK_CHAIN_MODEL_ALIAS must match" \
+    "STACK_CHAIN_MODEL_ALIAS=valid-alias"$'\n'"INVALID!" \
+    "STACK_CHAIN_MODEL_REVISION=$chain11_rev" "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_snapshot"
+chain11_no_leak alias_line_break INVALID!
+chain11_refused revision_line_break "STACK_CHAIN_MODEL_REVISION must be 40" \
+    "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model" \
+    "STACK_CHAIN_MODEL_REVISION=$chain11_rev"$'\n'"secondline" \
+    "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_snapshot"
+chain11_no_leak revision_line_break secondline
+chain11_refused snapshot_line_break "must be an absolute path" \
+    "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model" "STACK_CHAIN_MODEL_REVISION=$chain11_rev" \
+    "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_snapshot"$'\n'"trailingline"
+chain11_no_leak snapshot_line_break trailingline
+chain11_refused hard_stop_line_break "600 to 9000" \
+    "STACK_CHAIN_HARD_STOP_SECONDS=600"$'\n'"1"
+[ "$(cat "$chain11_root/cases/hard_stop_line_break/err.txt")" = \
+    "chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to 9000" ] ||
+    pin_failed "chain-run.sh: hard_stop_line_break prints something besides the rule"
+chain11_refused end_time_line_break "SLURM_JOB_END_TIME must be an integer" \
+    STACK_CHAIN_HARD_STOP_SECONDS=600 "SLURM_JOB_END_TIME=1003600"$'\n'"1"
+chain11_no_leak end_time_line_break 1003600
+
+# The function runs before stack-env.sh is sourced, before the chain directory is
+# made and before any service starts; the override is logged once and only when
+# one is in force; the vLLM start line, the readiness check and both transport
+# files take the values; the model server is not started after an overridden
+# hard stop has passed.
+chain11_call_line="$(first_line_with 'chain_model_variables || exit 2' "$chain11_run")"
+[ -n "$chain11_call_line" ] || pin_failed "chain-run.sh: chain_model_variables not called"
+[ "$chain11_call_line" -lt \
+    "$(first_line_with 'source "$SCRIPT_DIR/stack-env.sh"' "$chain11_run")" ] ||
+    pin_failed "chain-run.sh: the model checks after stack-env.sh"
+[ "$chain11_call_line" -lt \
+    "$(first_line_with 'mkdir -p "$chain_dir/trajectories"' "$chain11_run")" ] ||
+    pin_failed "chain-run.sh: the model checks after the chain directory"
+[ "$chain11_call_line" -lt \
+    "$(first_line_with 'start_clean_service --supervise-child chain-vllm' "$chain11_run")" ] ||
+    pin_failed "chain-run.sh: the model checks after the vLLM start"
+[ "$(grep -c 'CHAIN_MODEL_OVERRIDE' "$chain11_run")" = 1 ] ||
+    pin_failed "chain-run.sh: the override line not logged exactly once"
+sed -n '/^if \[ "\$model_override" = 1 \] || \[ "\$hard_stop_override" = 1 \]; then$/,/^fi$/p' \
+    "$chain11_run" | grep -Fq 'CHAIN_MODEL_OVERRIDE' ||
+    pin_failed "chain-run.sh: the override line not behind the override test"
+grep -Fq -- '--model "$model_snapshot" --served-model-name "$model_alias" \' "$chain11_run" ||
+    pin_failed "chain-run.sh: the vLLM start line does not take the values"
+grep -Fq '"$chain_dir/vllm/models.json" "$model_alias"' "$chain11_run" ||
+    pin_failed "chain-run.sh: the readiness check does not take the alias"
+grep -Fq '"expected_server_alias": alias, "model_artifact": snapshot,' "$chain11_run" ||
+    pin_failed "chain-run.sh: the transport config does not take the values"
+sed -n '/^start_vllm() {$/,/^}$/p' "$chain11_run" >"$chain11_root/start_vllm.sh"
+[ "$(wc -l <"$chain11_root/start_vllm.sh" | tr -d ' ')" -gt 50 ] &&
+    grep -Fq 'CHAIN_MODEL_HARD_STOP' "$chain11_root/start_vllm.sh" &&
+    grep -Fq '[ "${hard_stop_override:-0}" = 1 ]' "$chain11_root/start_vllm.sh" &&
+    grep -Fq 'return 1' "$chain11_root/start_vllm.sh" ||
+    pin_failed "chain-run.sh: start_vllm does not stop after an overridden hard stop"
+awk '/^write_transport_config\(\) \{$/ { on = 1 } on { print } on && /^PY$/ { body = 1 } on && body && /^}$/ { exit }' \
+    "$chain11_run" >"$chain11_root/write_transport_config.sh"
+[ -s "$chain11_root/write_transport_config.sh" ] ||
+    pin_failed "chain-run.sh: write_transport_config not found"
+chain11_transport() {
+    local name="$1" alias="$2" revision="$3" snapshot="$4" dir
+    dir="$chain11_root/transport/$name"
+    mkdir -p "$dir/vllm"
+    (
+        set -u
+        . "$chain11_root/write_transport_config.sh"
+        chain_dir="$dir"
+        vllm_port=1234
+        model_alias="$alias"
+        model_revision="$revision"
+        model_snapshot="$snapshot"
+        call_deadline_seconds=300
+        SLURM_JOB_ID=selftest
+        write_transport_config
+    ) >/dev/null 2>&1 || pin_failed "chain-run.sh: write_transport_config failed for $name"
+}
+chain11_transport default cp5105-qwen3-8b "$chain11_default_revision" "$chain11_root_snapshot"
+for chain11_file in local-http.json serving-manifest.json; do
+    chain11_path="$chain11_root/transport/default/vllm/$chain11_file"
+    grep -Fq -- '"expected_server_alias": "cp5105-qwen3-8b"' "$chain11_path" &&
+        grep -Fq -- "\"model_artifact\": \"$chain11_root_snapshot\"" "$chain11_path" &&
+        grep -Fq -- "\"model_revision\": \"$chain11_default_revision\"" "$chain11_path" ||
+        pin_failed "chain-run.sh: $chain11_file does not hold the present values"
+done
+chain11_transport override cp5105-test-model "$chain11_rev" "$chain11_snapshot"
+for chain11_file in local-http.json serving-manifest.json; do
+    chain11_path="$chain11_root/transport/override/vllm/$chain11_file"
+    grep -Fq -- '"expected_server_alias": "cp5105-test-model"' "$chain11_path" &&
+        grep -Fq -- "\"model_artifact\": \"$chain11_snapshot\"" "$chain11_path" &&
+        grep -Fq -- "\"model_revision\": \"$chain11_rev\"" "$chain11_path" ||
+        pin_failed "chain-run.sh: $chain11_file does not hold the override values"
+done
+# The two Python ranking scripts read the same two variables, with the same rules,
+# and a bad value stops them with one line before they start anything.
+cat >"$chain11_root/model-values.py" <<'PY'
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("model_script", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+print(module.ALIAS)
+print(module.REVISION)
+PY
+chain11_python() {
+    local name="$1" script="$2" dir rc
+    shift 2
+    dir="$chain11_root/python/$name"
+    mkdir -p "$dir"
+    rc=0
+    env -i "PATH=$PATH" "$@" python3 "$chain11_root/model-values.py" "$script" \
+        >"$dir/out.txt" 2>"$dir/err.txt" || rc=$?
+    printf '%s\n' "$rc" >"$dir/rc.txt"
+}
+for chain11_script in chain-transport-check.py chain-offline-check.py; do
+    chain11_python "default-$chain11_script" "$SCRIPT_DIR/$chain11_script"
+    [ "$(cat "$chain11_root/python/default-$chain11_script/rc.txt")" = 0 ] &&
+        [ "$(sed -n '1p' "$chain11_root/python/default-$chain11_script/out.txt")" = cp5105-qwen3-8b ] &&
+        [ "$(sed -n '2p' "$chain11_root/python/default-$chain11_script/out.txt")" = "$chain11_default_revision" ] &&
+        [ ! -s "$chain11_root/python/default-$chain11_script/err.txt" ] ||
+        pin_failed "$chain11_script: the default alias and revision changed"
+    chain11_python "override-$chain11_script" "$SCRIPT_DIR/$chain11_script" \
+        "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model" "STACK_CHAIN_MODEL_REVISION=$chain11_rev"
+    [ "$(cat "$chain11_root/python/override-$chain11_script/rc.txt")" = 0 ] &&
+        [ "$(sed -n '1p' "$chain11_root/python/override-$chain11_script/out.txt")" = cp5105-test-model ] &&
+        [ "$(sed -n '2p' "$chain11_root/python/override-$chain11_script/out.txt")" = "$chain11_rev" ] ||
+        pin_failed "$chain11_script: the override alias and revision not read"
+    chain11_python "bad-$chain11_script" "$SCRIPT_DIR/$chain11_script" \
+        "STACK_CHAIN_MODEL_ALIAS=Bad_Alias" "STACK_CHAIN_MODEL_REVISION=$chain11_rev"
+    [ "$(cat "$chain11_root/python/bad-$chain11_script/rc.txt")" = 2 ] &&
+        [ "$(wc -l <"$chain11_root/python/bad-$chain11_script/err.txt" | tr -d ' ')" = 1 ] &&
+        grep -Fq 'STACK_CHAIN_MODEL_ALIAS must match' \
+            "$chain11_root/python/bad-$chain11_script/err.txt" ||
+        pin_failed "$chain11_script: a bad alias does not stop it with one line"
+done
+# Refusals happen after the shell's own startup only: the whole script, under a
+# clean environment, writes its one line and creates nothing under STACK_ROOT.
+chain11_full() {
+    local name="$1" dir rc
+    shift
+    dir="$chain11_root/full/$name"
+    mkdir -p "$dir"
+    rc=0
+    env -i "HOME=$chain11_root/home" "PATH=$PATH" "STACK_DIR=$SCRIPT_DIR" \
+        "STACK_ROOT=$dir/stackroot" "STACK_DEPLOYMENT_ID=selftest-chain11-$name" \
+        "$@" "$BASH" "$chain11_run" >"$dir/out.txt" 2>"$dir/err.txt" || rc=$?
+    printf '%s\n' "$rc" >"$dir/rc.txt"
+    [ "$rc" = 2 ] && [ ! -s "$dir/out.txt" ] &&
+        [ "$(wc -l <"$dir/err.txt" | tr -d ' ')" = 1 ] &&
+        [ ! -e "$dir/stackroot" ] ||
+        pin_failed "chain-run.sh: a full run with $name did not stop before creating anything (rc=$rc)"
+}
+chain11_full bad_alias "STACK_CHAIN_MODEL_ALIAS=Bad_Alias" \
+    "STACK_CHAIN_MODEL_REVISION=$chain11_rev" "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_snapshot"
+chain11_full partial "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model"
+chain11_full hard_stop_end "SLURM_JOB_END_TIME=1003599" "STACK_CHAIN_HARD_STOP_SECONDS=2580"
+
 # chain-summary.py: an evidence directory without records gives every
 # trajectory an outcome and fails the scripted check.
 mkdir -p "$test_root/chain-empty"

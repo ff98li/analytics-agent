@@ -46,7 +46,7 @@ chain-summary.py now pairs planner lines only. With --text-finals DIR (the
 chain-finals/ directory) four more trajectories, view-f1-news-lite,
 view-f2-single-aapl, view-f2-pair-aapl-nvda and view-f3-income-news-lite, run on
 a third adapter process started with --text-mode view --text-model
-cp5105-qwen3-8b and the scripted replies of DIR, into a directory of their own.
+the alias above and the scripted replies of DIR, into a directory of their own.
 Each must end final; its round's child must hold exactly the two leaves s1_r1
 and s1_v1; the view's rows must equal the first min(20, n) rows of s1_r1 with
 the cut of DESIGN.md B.3 done in Python; and chain-summary.py on these records
@@ -89,6 +89,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -110,8 +111,25 @@ EXPECTED = {
     "late-zero": "execution_failure",
     "rewrite": "final",
 }
-ALIAS = "cp5105-qwen3-8b"
-REVISION = "b968826d9c46dd6066d109eabc6255188de91218"
+def _model_from_env(variable, default, pattern, rule):
+    """A model value for the overridden model, checked as chain-run.sh checks it."""
+
+    value = os.environ.get(variable, "")
+    if not value:
+        return default
+    if not re.fullmatch(pattern, value):
+        sys.stderr.write("chain-offline-check.py: %s %s\n" % (variable, rule))
+        raise SystemExit(2)
+    return value
+
+
+ALIAS = _model_from_env("STACK_CHAIN_MODEL_ALIAS", "cp5105-qwen3-8b",
+                        r"[a-z0-9][a-z0-9._-]{0,63}",
+                        "must match ^[a-z0-9][a-z0-9._-]{0,63}$")
+REVISION = _model_from_env("STACK_CHAIN_MODEL_REVISION",
+                           "b968826d9c46dd6066d109eabc6255188de91218",
+                           r"[0-9a-f]{40}",
+                           "must be 40 lowercase hexadecimal characters")
 # The model phase's adapter flags (chain-run.sh).
 REWRITE_SEED = 67
 REWRITE_FLAGS = ["--max-rewrites", "4", "--rewrite-start-limit", "540",
@@ -369,6 +387,16 @@ def main():
                     or not all(isinstance(reply, str) for reply in item["replies"])
                     or item.get("mode", "model") != "model"):
                 report("writeback control file", False, "a trajectory is malformed")
+        control_ids = [item["id"] for item in control["trajectories"]]
+        if len(set(control_ids)) != len(control_ids):
+            report("writeback control file", False, "trajectory ids repeat")
+        for control_id in control_ids:
+            # plan-<id>.json is written per trajectory; "model" is the aggregate
+            # plan-model.json, and a path separator would leave the directory.
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", control_id) \
+                    or control_id == "model":
+                report("writeback control file", False,
+                       "a trajectory id is not usable: %r" % control_id)
         pack = Path(control["pack_dir"]).resolve()
     else:
         pack = Path(args.pack_dir).resolve()

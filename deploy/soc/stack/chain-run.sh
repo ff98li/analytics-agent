@@ -26,16 +26,141 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck disable=SC1091
-source "$SCRIPT_DIR/stack-env.sh"
-# shellcheck disable=SC1091
-source "$SCRIPT_DIR/process-lib.sh"
-# shellcheck disable=SC1091
-source "$SCRIPT_DIR/chain-text-lib.sh"
-# shellcheck disable=SC1091
-source "$SCRIPT_DIR/chain-memory-lib.sh"
 
 log() { echo "[chain-run] $(date +%H:%M:%S) $*"; }
+
+# -- the model override and the hard stop (release chain11) --------------------
+# Release chain11: the planner model's alias, its revision and its snapshot and
+# the model phase's hard stop can be given by the job's environment.  With none
+# of the STACK_CHAIN_MODEL_* variables set the values are the ones of commit
+# 80d9470 and nothing new is printed or written.  The three model values are one
+# override: all three or none.  A wrong value stops the run here, with one line
+# on standard error: before chain-run.sh sources stack-env.sh, starts the model
+# server or the adapter, or writes a file of its own.  In a job the stack is
+# already up by now (slurm-stack.sbatch starts it and runs the smoke before it
+# calls this script) and the job file takes it down as usual.
+chain_model_variables() {
+    local alias="${STACK_CHAIN_MODEL_ALIAS:-}"
+    local revision="${STACK_CHAIN_MODEL_REVISION:-}"
+    local snapshot="${STACK_CHAIN_MODEL_SNAPSHOT:-}"
+    local seconds="" seconds_set=0
+    local snapshot_dir parent value
+    model_override=0
+    hard_stop_override=0
+    if [ -n "${STACK_CHAIN_HARD_STOP_SECONDS+x}" ]; then
+        seconds_set=1
+        seconds="${STACK_CHAIN_HARD_STOP_SECONDS}"
+    fi
+    # A value is one line: grep -Eq would accept a value whose first line
+    # matches and ignore the rest, and $(...) drops a trailing line break.  The
+    # rejected value is never printed.
+    case "$alias" in
+        *$'\n'*|*$'\r'*)
+            printf 'chain-run: STACK_CHAIN_MODEL_ALIAS must match ^[a-z0-9][a-z0-9._-]{0,63}$\n' >&2
+            return 2 ;;
+    esac
+    case "$revision" in
+        *$'\n'*|*$'\r'*)
+            printf 'chain-run: STACK_CHAIN_MODEL_REVISION must be 40 lowercase hexadecimal characters\n' >&2
+            return 2 ;;
+    esac
+    case "$snapshot" in
+        *$'\n'*|*$'\r'*)
+            printf 'chain-run: STACK_CHAIN_MODEL_SNAPSHOT must be an absolute path to an existing directory holding config.json whose last two components are snapshots/<revision>\n' >&2
+            return 2 ;;
+    esac
+    case "$seconds" in
+        *$'\n'*|*$'\r'*)
+            printf 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to 9000\n' >&2
+            return 2 ;;
+    esac
+    if [ -n "$alias" ] || [ -n "$revision" ] || [ -n "$snapshot" ]; then
+        if [ -z "$alias" ] || [ -z "$revision" ] || [ -z "$snapshot" ]; then
+            printf 'chain-run: STACK_CHAIN_MODEL_ALIAS, STACK_CHAIN_MODEL_REVISION and STACK_CHAIN_MODEL_SNAPSHOT are all or none\n' >&2
+            return 2
+        fi
+        # grep, not [[ =~ ]]: bash's nocasematch option would make the regex case-insensitive.
+        if ! printf '%s\n' "$alias" | LC_ALL=C grep -Eq '^[a-z0-9][a-z0-9._-]{0,63}$'; then
+            printf 'chain-run: STACK_CHAIN_MODEL_ALIAS must match ^[a-z0-9][a-z0-9._-]{0,63}$\n' >&2
+            return 2
+        fi
+        if ! printf '%s\n' "$revision" | LC_ALL=C grep -Eq '^[0-9a-f]{40}$'; then
+            printf 'chain-run: STACK_CHAIN_MODEL_REVISION must be 40 lowercase hexadecimal characters\n' >&2
+            return 2
+        fi
+        case "$snapshot" in
+            /*) ;;
+            *)
+                printf 'chain-run: STACK_CHAIN_MODEL_SNAPSHOT must be an absolute path to an existing directory holding config.json whose last two components are snapshots/<revision>\n' >&2
+                return 2 ;;
+        esac
+        # tr, not ${x//\/\//\/}: bash 3.2 keeps the backslashes of that spelling.
+        snapshot_dir="$(printf '%s' "$snapshot" | tr -s '/')"
+        while [ "${snapshot_dir%/}" != "$snapshot_dir" ]; do
+            snapshot_dir="${snapshot_dir%/}"
+        done
+        parent="${snapshot_dir%/*}"
+        if [ ! -d "$snapshot_dir" ] || [ ! -f "$snapshot_dir/config.json" ] \
+                || [ "${snapshot_dir##*/}" != "$revision" ] \
+                || [ "${parent##*/}" != "snapshots" ]; then
+            printf 'chain-run: STACK_CHAIN_MODEL_SNAPSHOT must be an absolute path to an existing directory holding config.json whose last two components are snapshots/<revision>\n' >&2
+            return 2
+        fi
+        model_alias="$alias"
+        model_revision="$revision"
+        model_snapshot="$snapshot"
+        model_override=1
+    else
+        model_revision="b968826d9c46dd6066d109eabc6255188de91218"
+        model_alias="cp5105-qwen3-8b"
+        model_snapshot="$HOME/.cache/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/$model_revision"
+    fi
+    if [ "$seconds_set" = 1 ]; then
+        hard_stop_override=1
+        case "$seconds" in
+            ''|*[!0-9]*)
+                printf 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to 9000\n' >&2
+                return 2 ;;
+        esac
+        while [ "${seconds#0}" != "$seconds" ]; do
+            seconds="${seconds#0}"
+        done
+        if [ -z "$seconds" ] || [ "${#seconds}" -gt 4 ]; then
+            printf 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to 9000\n' >&2
+            return 2
+        fi
+        value=$((10#$seconds))
+        if [ "$value" -lt 600 ] || [ "$value" -gt 9000 ]; then
+            printf 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to 9000\n' >&2
+            return 2
+        fi
+        case "$job_started_at" in
+            ''|*[!0-9]*)
+                printf 'chain-run: STACK_JOB_STARTED_AT must be an integer number of epoch seconds when STACK_CHAIN_HARD_STOP_SECONDS is set\n' >&2
+                return 2 ;;
+        esac
+        if [ -n "${SLURM_JOB_END_TIME+x}" ]; then
+            case "$SLURM_JOB_END_TIME" in
+                *$'\n'*|*$'\r'*)
+                    printf 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS cannot be checked: SLURM_JOB_END_TIME must be an integer number of epoch seconds\n' >&2
+                    return 2 ;;
+            esac
+            if ! printf '%s\n' "$SLURM_JOB_END_TIME" | LC_ALL=C grep -Eq '^[0-9]{1,10}$'; then
+                printf 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS cannot be checked: SLURM_JOB_END_TIME must be an integer number of epoch seconds\n' >&2
+                return 2
+            fi
+            if [ "$((job_started_at + value + 1020))" -gt "$SLURM_JOB_END_TIME" ]; then
+                printf 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS does not fit before SLURM_JOB_END_TIME (job_started_at + value + 1020 is after it)\n' >&2
+                return 2
+            fi
+        fi
+        hard_stop_seconds="$value"
+    else
+        hard_stop_seconds=2580
+    fi
+    return 0
+}
+
 
 chain_src="${STACK_CHAIN_SRC:-$HOME/src/analytics-agent-chain-v01}"
 chain_pack="${STACK_CHAIN_PACK:-$SCRIPT_DIR/chain-pack}"
@@ -44,9 +169,9 @@ chain_python="${STACK_CHAIN_PYTHON:-$HOME/src/FlowMesh/.venv/bin/python}"
 # The intake directory is matched by its date and suffix, not written out in full.
 dump="${STACK_CHAIN_DUMP:-$(printf '%s\n' "$HOME"/slurm/*-intake-r2-20260908.McMobj/demo.dump | head -n 1)}"
 dump_sha256="4bf135762f322fd668631262b554978fc99a983442f457a853c9ab44d71d425a"
-model_revision="b968826d9c46dd6066d109eabc6255188de91218"
-model_snapshot="${STACK_CHAIN_MODEL_SNAPSHOT:-$HOME/.cache/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/$model_revision}"
-model_alias="cp5105-qwen3-8b"
+# The model values and the hard stop are set by chain_model_variables at
+# the top of this script (release chain11); without the new variables they are
+# the values of commit 80d9470.
 model_budget_seconds="${STACK_CHAIN_MODEL_BUDGET_SECONDS:-2400}"
 vllm_ready_seconds="${STACK_CHAIN_VLLM_READY_SECONDS:-600}"
 # The toolkit FlashInfer compiles vLLM's sampler with. Without CUDA_HOME it takes the first
@@ -62,9 +187,23 @@ rewrite_start_limit_seconds=540
 # step keeps the trajectory's seed (0 or 1).
 rewrite_seed=67
 job_started_at="${STACK_JOB_STARTED_AT:-$(date +%s)}"
-# The model phase ends 43 minutes after the job started at the latest; the rest
-# of the hour is for collecting records, the checkpoints and the teardown.
-hard_stop=$((job_started_at + 2580))
+chain_model_variables || exit 2
+if [ "$model_override" = 1 ] || [ "$hard_stop_override" = 1 ]; then
+    log "CHAIN_MODEL_OVERRIDE alias=$model_alias revision=$model_revision hard_stop_seconds=$hard_stop_seconds"
+fi
+# The model phase ends hard_stop_seconds after the job started at the latest
+# (2580, 43 minutes, unless the environment overrides it); the rest of the hour
+# is for collecting records, the checkpoints and the teardown.
+hard_stop=$((job_started_at + hard_stop_seconds))
+
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/stack-env.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/process-lib.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/chain-text-lib.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/chain-memory-lib.sh"
 
 chain_dir="$STACK_ROOT/logs/chain"
 archive_dir="$STACK_LOG_ARCHIVE_ROOT/stack-logs-${SLURM_JOB_ID:-manual}-$(hostname)/chain"
@@ -486,6 +625,10 @@ PY
 start_vllm() {
     local venv_bin tries code started
     [ "${memory_strict_stop:-0}" != 1 ] || return 1
+    if [ "${hard_stop_override:-0}" = 1 ] && [ "$(date +%s)" -ge "$hard_stop" ]; then
+        log "CHAIN_MODEL_HARD_STOP the model phase's hard stop passed before the model server started"
+        return 1
+    fi
     venv_bin="$(dirname "$chain_python")"
     vllm_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')" || return 1
     python3 -c 'import secrets; print(secrets.token_hex(32))' >"$vllm_key_file" || return 1
