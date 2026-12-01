@@ -43,10 +43,28 @@ chain_model_variables() {
     local alias="${STACK_CHAIN_MODEL_ALIAS:-}"
     local revision="${STACK_CHAIN_MODEL_REVISION:-}"
     local snapshot="${STACK_CHAIN_MODEL_SNAPSHOT:-}"
+    local gdn="${STACK_CHAIN_GDN_PREFILL_BACKEND:-}"
     local seconds="" seconds_set=0
     local snapshot_dir parent value
     model_override=0
     hard_stop_override=0
+    gdn_override=0
+    gdn_prefill_backend_args=()
+    # Release chain11: the 27B jobs on an H100 need vLLM's triton GDN prefill
+    # backend; the 8B and 9B jobs on the A100 must not get the flag.  Only that
+    # one value is accepted; empty means no switch.  A wrong value (a line feed
+    # or a carriage return included) stops the run here, with one line on
+    # standard error, like the model values; the value is never printed.  It is
+    # checked before the model values so that a bad GDN value always prints this
+    # line.
+    if [ -n "$gdn" ]; then
+        if [ "$gdn" != "triton" ]; then
+            printf 'chain-run: STACK_CHAIN_GDN_PREFILL_BACKEND must be triton\n' >&2
+            return 2
+        fi
+        gdn_override=1
+        gdn_prefill_backend_args=(--gdn-prefill-backend triton)
+    fi
     if [ -n "${STACK_CHAIN_HARD_STOP_SECONDS+x}" ]; then
         seconds_set=1
         seconds="${STACK_CHAIN_HARD_STOP_SECONDS}"
@@ -190,6 +208,9 @@ job_started_at="${STACK_JOB_STARTED_AT:-$(date +%s)}"
 chain_model_variables || exit 2
 if [ "$model_override" = 1 ] || [ "$hard_stop_override" = 1 ]; then
     log "CHAIN_MODEL_OVERRIDE alias=$model_alias revision=$model_revision hard_stop_seconds=$hard_stop_seconds"
+fi
+if [ "${gdn_override:-0}" = 1 ]; then
+    log "CHAIN_GDN_PREFILL_BACKEND value=triton"
 fi
 # The model phase ends hard_stop_seconds after the job started at the latest
 # (2580, 43 minutes, unless the environment overrides it); the rest of the hour
@@ -655,7 +676,8 @@ start_vllm() {
         --host 127.0.0.1 --port "$vllm_port" --dtype bfloat16 --max-model-len 16384 \
         --max-num-seqs 1 --gpu-memory-utilization 0.85 --enforce-eager --seed 0 \
         --enable-log-requests --generation-config vllm \
-        --override-generation-config '{"temperature": 0.7, "top_p": 0.8, "top_k": 20}' || return 1
+        --override-generation-config '{"temperature": 0.7, "top_p": 0.8, "top_k": 20}' \
+        ${gdn_prefill_backend_args[@]+"${gdn_prefill_backend_args[@]}"} || return 1
     log "vLLM starting on 127.0.0.1:$vllm_port"
     for tries in $(seq 1 "$vllm_ready_seconds"); do
         tracked_process_alive chain-vllm || { log "vLLM exited; see vllm/vllm.log"; return 1; }

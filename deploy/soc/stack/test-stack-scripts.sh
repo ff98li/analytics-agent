@@ -939,6 +939,408 @@ chain11_full bad_alias "STACK_CHAIN_MODEL_ALIAS=Bad_Alias" \
     "STACK_CHAIN_MODEL_REVISION=$chain11_rev" "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_snapshot"
 chain11_full partial "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model"
 chain11_full hard_stop_end "SLURM_JOB_END_TIME=1003599" "STACK_CHAIN_HARD_STOP_SECONDS=2580"
+chain11_full bad_gdn STACK_CHAIN_GDN_PREFILL_BACKEND=Triton
+printf 'chain-run: STACK_CHAIN_GDN_PREFILL_BACKEND must be triton\n' \
+    >"$chain11_root/full/bad_gdn/err.want"
+cmp "$chain11_root/full/bad_gdn/err.txt" "$chain11_root/full/bad_gdn/err.want" ||
+    pin_failed "chain-run.sh: the whole script's stderr is not exactly the GDN diagnostic"
+[ ! -s "$chain11_root/full/bad_gdn/out.txt" ] ||
+    pin_failed "chain-run.sh: the whole script prints on standard output for a bad GDN value"
+
+# chain11 (the 27B jobs): the optional GDN prefill backend switch. Unset or
+# empty changes nothing; exactly triton adds vLLM's two arguments as the last
+# two of its command line and logs one line; any other value (a line feed or a
+# carriage return included) stops the run with the model values' one line,
+# before anything starts, and the value is never printed.
+chain11_gdn_run="$chain11_root/gdn-run.sh"
+cat >"$chain11_gdn_run" <<'SH'
+#!/bin/bash
+set -u
+set +e
+. "$1"
+job_started_at="${CHAIN11_JOB_STARTED_AT:-1000000}"
+chain_model_variables >"$3" 2>"$2"
+rc=$?
+gdn_count="${#gdn_prefill_backend_args[@]}"
+gdn_joined=""
+if [ "$gdn_count" -gt 0 ]; then
+    gdn_joined="$(printf '%s ' "${gdn_prefill_backend_args[@]}")"
+    gdn_joined="${gdn_joined% }"
+fi
+printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$rc" "${model_override:-}" "${hard_stop_override:-}" \
+    "${model_alias:-}" "${model_revision:-}" "${model_snapshot:-}" "${hard_stop_seconds:-}" \
+    "${gdn_override:-}" "$gdn_count" "$gdn_joined"
+SH
+chain11_gdn_case() {
+    local name="$1" dir
+    shift
+    dir="$chain11_root/gdn/$name"
+    mkdir -p "$dir"
+    env -i "HOME=$chain11_root/home" "PATH=$PATH" "CHAIN11_JOB_STARTED_AT=1000000" "$@" \
+        "$BASH" "$chain11_gdn_run" "$chain11_root/chain_model_variables.sh" \
+        "$dir/err.txt" "$dir/stdout.txt" >"$dir/out.txt" 2>&1
+}
+chain11_gdn_expect() {
+    local name="$1" want="$2" dir
+    shift 2
+    chain11_gdn_case "$name" "$@"
+    dir="$chain11_root/gdn/$name"
+    [ "$(cat "$dir/out.txt")" = "$want" ] ||
+        pin_failed "chain-run.sh: gdn $name gives '$(cat "$dir/out.txt")' not '$want'"
+    [ ! -s "$dir/err.txt" ] || pin_failed "chain-run.sh: gdn $name prints on standard error"
+    [ ! -s "$dir/stdout.txt" ] || pin_failed "chain-run.sh: gdn $name prints on standard output"
+}
+chain11_gdn_refused() {
+    local name="$1" marker="$2" dir
+    shift 2
+    chain11_gdn_case "$name" "$@"
+    dir="$chain11_root/gdn/$name"
+    [ "$(cut -d'|' -f1 "$dir/out.txt")" = 2 ] ||
+        pin_failed "chain-run.sh: gdn $name accepted: $(cat "$dir/out.txt")"
+    [ "$(wc -l <"$dir/err.txt" | tr -d ' ')" = 1 ] ||
+        pin_failed "chain-run.sh: gdn $name does not print exactly one line: $(cat "$dir/err.txt")"
+    [ "$(cat "$dir/err.txt")" = "chain-run: STACK_CHAIN_GDN_PREFILL_BACKEND must be triton" ] ||
+        pin_failed "chain-run.sh: gdn $name refused for another reason: $(cat "$dir/err.txt")"
+    [ ! -s "$dir/stdout.txt" ] ||
+        pin_failed "chain-run.sh: gdn $name prints on standard output when refused"
+    if [ -n "$marker" ] &&
+        grep -Fq -- "$marker" "$dir/out.txt" "$dir/err.txt" "$dir/stdout.txt" 2>/dev/null; then
+        pin_failed "chain-run.sh: gdn $name prints part of the rejected value"
+    fi
+}
+chain11_gdn_defaults="cp5105-qwen3-8b|$chain11_default_revision|$chain11_root_snapshot|2580"
+chain11_gdn_expect unset "0|0|0|$chain11_gdn_defaults|0|0|"
+chain11_gdn_expect empty "0|0|0|$chain11_gdn_defaults|0|0|" STACK_CHAIN_GDN_PREFILL_BACKEND=
+chain11_gdn_expect triton_only "0|0|0|$chain11_gdn_defaults|1|2|--gdn-prefill-backend triton" \
+    STACK_CHAIN_GDN_PREFILL_BACKEND=triton
+chain11_gdn_expect with_model_and_hard_stop \
+    "0|1|1|cp5105-test-model|$chain11_rev|$chain11_snapshot|9000|1|2|--gdn-prefill-backend triton" \
+    "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model" "STACK_CHAIN_MODEL_REVISION=$chain11_rev" \
+    "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_snapshot" STACK_CHAIN_HARD_STOP_SECONDS=9000 \
+    STACK_CHAIN_GDN_PREFILL_BACKEND=triton
+chain11_gdn_refused wrong_case Triton STACK_CHAIN_GDN_PREFILL_BACKEND=Triton
+chain11_gdn_refused trailing_blank "triton " "STACK_CHAIN_GDN_PREFILL_BACKEND=triton "
+chain11_gdn_refused other_word tritonx STACK_CHAIN_GDN_PREFILL_BACKEND=tritonx
+chain11_gdn_refused trailing_line_feed "" "STACK_CHAIN_GDN_PREFILL_BACKEND=triton"$'\n'
+chain11_gdn_refused line_break secondline \
+    "STACK_CHAIN_GDN_PREFILL_BACKEND=triton"$'\n'"secondline"
+chain11_gdn_refused carriage_return secondline \
+    "STACK_CHAIN_GDN_PREFILL_BACKEND=triton"$'\r'"secondline"
+chain11_gdn_refused refused_with_model tritonx \
+    "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model" "STACK_CHAIN_MODEL_REVISION=$chain11_rev" \
+    "STACK_CHAIN_MODEL_SNAPSHOT=$chain11_snapshot" STACK_CHAIN_HARD_STOP_SECONDS=9000 \
+    STACK_CHAIN_GDN_PREFILL_BACKEND=tritonx
+# The GDN value is checked before the model values: a partial model override and
+# a bad GDN value both present give the GDN diagnostic, not the model one.
+chain11_gdn_refused precedence_over_partial_model tritonx \
+    "STACK_CHAIN_MODEL_ALIAS=cp5105-test-model" STACK_CHAIN_GDN_PREFILL_BACKEND=tritonx
+[ "$(grep -c 'STACK_CHAIN_GDN_PREFILL_BACKEND' "$chain11_run")" = 2 ] ||
+    pin_failed "chain-run.sh: STACK_CHAIN_GDN_PREFILL_BACKEND read in a place not expected"
+[ "$(grep -c -- '--gdn-prefill-backend' "$chain11_run")" = 1 ] ||
+    pin_failed "chain-run.sh: --gdn-prefill-backend passed in a place not expected"
+# The two words are the last arguments of the vLLM command, after
+# --override-generation-config, and only when the switch is set: the captured
+# argument list without the switch plus the two words equals the one with it.
+sed -n '/^start_vllm() {$/,/^}$/p' "$chain11_run" >"$chain11_root/start_vllm_gdn.sh"
+[ -s "$chain11_root/start_vllm_gdn.sh" ] ||
+    pin_failed "chain-run.sh: start_vllm not found"
+awk '/--override-generation-config/ { getline; if ($0 !~ /gdn_prefill_backend_args/) exit 1; found = 1 }
+     END { exit(found ? 0 : 1) }' "$chain11_root/start_vllm_gdn.sh" ||
+    pin_failed "chain-run.sh: the two words are not the last arguments after --override-generation-config"
+chain11_vllm_args() {
+    local name="$1" gdn_args="$2" dir
+    dir="$chain11_root/vllm-args"
+    mkdir -p "$dir/cuda/bin" "$dir/chain-dir" "$dir/chain-dir/vllm"
+    printf '#!/bin/sh\necho "nvcc: synthetic"\n' >"$dir/cuda/bin/nvcc"
+    chmod 700 "$dir/cuda/bin/nvcc"
+    (
+        set -u
+        . "$chain11_root/start_vllm_gdn.sh"
+        chain_dir="$dir/chain-dir"
+        chain_python="$(command -v python3)"
+        vllm_cuda_home="$dir/cuda"
+        vllm_key_file="$dir/vllm.key"
+        vllm_curl_config="$dir/vllm.curl"
+        STACK_ROOT="$dir/stack"
+        SERVICE_ENV_FILE="$dir/service.env"
+        STACK_SLURM_GPU_TOKENS=0
+        model_snapshot="$chain11_snapshot"
+        model_alias="cp5105-test-model"
+        vllm_ready_seconds=1
+        model_deadline=9999999999
+        hard_stop=9999999999
+        hard_stop_override=0
+        memory_strict_stop=0
+        gdn_prefill_backend_args=()
+        if [ -n "$gdn_args" ]; then
+            gdn_prefill_backend_args=(--gdn-prefill-backend triton)
+        fi
+        write_env_file() { :; }
+        start_clean_service() {
+            printf '%s\n' "$@" >"$dir/$name.args"
+            printf '%s\n' "$#" >"$dir/$name.argc"
+            printf 'call\n' >>"$dir/$name.calls"
+            return 1
+        }
+        rc=0
+        start_vllm >"$dir/$name.out" 2>&1 || rc=$?
+        printf '%s\n' "$rc" >"$dir/$name.rc"
+    )
+}
+chain11_vllm_args_hostile_ifs() {
+    local name="set_hostile_ifs" gdn_args="$1" dir
+    dir="$chain11_root/vllm-args"
+    (
+        set -u
+        . "$chain11_root/start_vllm_gdn.sh"
+        chain_dir="$dir/chain-dir"
+        chain_python="$(command -v python3)"
+        vllm_cuda_home="$dir/cuda"
+        vllm_key_file="$dir/vllm.key"
+        vllm_curl_config="$dir/vllm.curl"
+        STACK_ROOT="$dir/stack"
+        SERVICE_ENV_FILE="$dir/service.env"
+        STACK_SLURM_GPU_TOKENS=0
+        model_snapshot="$chain11_snapshot"
+        model_alias="cp5105-test-model"
+        vllm_ready_seconds=1
+        model_deadline=9999999999
+        hard_stop=9999999999
+        hard_stop_override=0
+        memory_strict_stop=0
+        gdn_prefill_backend_args=(--gdn-prefill-backend triton)
+        write_env_file() { :; }
+        start_clean_service() {
+            printf '%s\n' "$@" >"$dir/$name.args"
+            printf '%s\n' "$#" >"$dir/$name.argc"
+            printf 'call\n' >>"$dir/$name.calls"
+            return 1
+        }
+        IFS='- '
+        rc=0
+        start_vllm >"$dir/$name.out" 2>&1 || rc=$?
+        printf '%s\n' "$rc" >"$dir/$name.rc"
+    )
+}
+# The enabled run is built by chain_model_variables from the environment and
+# then launched, so a lost override between the parser and the launch is caught.
+chain11_vllm_args_from_parser() {
+    local dir
+    dir="$chain11_root/vllm-args"
+    (
+        set -u
+        . "$chain11_root/chain_model_variables.sh"
+        job_started_at=1000000
+        STACK_CHAIN_GDN_PREFILL_BACKEND=triton
+        chain_model_variables
+        [ "${gdn_override:-0}" = 1 ] && [ "${#gdn_prefill_backend_args[@]}" = 2 ]
+        chain_dir="$dir/chain-dir"
+        chain_python="$(command -v python3)"
+        vllm_cuda_home="$dir/cuda"
+        vllm_key_file="$dir/vllm.key"
+        vllm_curl_config="$dir/vllm.curl"
+        STACK_ROOT="$dir/stack"
+        SERVICE_ENV_FILE="$dir/service.env"
+        STACK_SLURM_GPU_TOKENS=0
+        model_snapshot="$chain11_snapshot"
+        model_alias="cp5105-test-model"
+        vllm_ready_seconds=1
+        model_deadline=9999999999
+        hard_stop=9999999999
+        hard_stop_override=0
+        memory_strict_stop=0
+        . "$chain11_root/start_vllm_gdn.sh"
+        write_env_file() { :; }
+        start_clean_service() {
+            printf '%s\n' "$@" >"$dir/from-parser.args"
+            printf '%s\n' "$#" >"$dir/from-parser.argc"
+            printf 'call\n' >>"$dir/from-parser.calls"
+            return 1
+        }
+        rc=0
+        start_vllm >"$dir/from-parser.out" 2>&1 || rc=$?
+        printf '%s\n' "$rc" >"$dir/from-parser.rc"
+    ) || { printf 'parser-to-launch setup failed\n' >"$chain11_root/vllm-args/from-parser.setup"; }
+}
+# A start that returns success reaches the readiness check; the start is still
+# attempted exactly once, so a second start after a successful first one would
+# be counted.
+chain11_vllm_args_success_start() {
+    local dir
+    dir="$chain11_root/vllm-args"
+    (
+        set -u
+        . "$chain11_root/start_vllm_gdn.sh"
+        chain_dir="$dir/chain-dir"
+        chain_python="$(command -v python3)"
+        vllm_cuda_home="$dir/cuda"
+        vllm_key_file="$dir/vllm.key"
+        vllm_curl_config="$dir/vllm.curl"
+        STACK_ROOT="$dir/stack"
+        SERVICE_ENV_FILE="$dir/service.env"
+        STACK_SLURM_GPU_TOKENS=0
+        model_snapshot="$chain11_snapshot"
+        model_alias="cp5105-test-model"
+        vllm_ready_seconds=1
+        model_deadline=9999999999
+        hard_stop=9999999999
+        hard_stop_override=0
+        memory_strict_stop=0
+        log() { printf '[chain-run] %s\n' "$*"; }
+        write_env_file() { :; }
+        tracked_process_alive() { return 1; }
+        start_clean_service() {
+            printf 'call\n' >>"$dir/success.calls"
+            return 0
+        }
+        rc=0
+        start_vllm >"$dir/success.out" 2>&1 || rc=$?
+        printf '%s\n' "$rc" >"$dir/success.rc"
+    )
+}
+rm -f "$chain11_root/vllm-args/"*.calls "$chain11_root/vllm-args/"*.args
+chain11_vllm_args unset ""
+chain11_vllm_args set "--gdn-prefill-backend triton"
+chain11_vllm_args_hostile_ifs "--gdn-prefill-backend triton"
+chain11_vllm_args_from_parser
+chain11_vllm_args_success_start
+for chain11_args_case in unset set set_hostile_ifs; do
+    [ "$(cat "$chain11_root/vllm-args/$chain11_args_case.rc")" = 1 ] ||
+        pin_failed "chain-run.sh: the vLLM argument capture did not stop the start ($chain11_args_case)"
+    awk 'previous == "--port" && $0 ~ /^[0-9]+$/ { print "PORT"; previous = $0; next }
+         { print; previous = $0 }' "$chain11_root/vllm-args/$chain11_args_case.args" \
+        >"$chain11_root/vllm-args/$chain11_args_case.canon"
+done
+chain11_unset_lines="$(wc -l <"$chain11_root/vllm-args/unset.canon" | tr -d ' ')"
+chain11_set_lines="$(wc -l <"$chain11_root/vllm-args/set.canon" | tr -d ' ')"
+[ "$chain11_set_lines" = "$((chain11_unset_lines + 2))" ] ||
+    pin_failed "chain-run.sh: the vLLM argument list gains more or fewer than two arguments"
+[ "$(sed -n "1,${chain11_unset_lines}p" "$chain11_root/vllm-args/set.canon")" = \
+    "$(cat "$chain11_root/vllm-args/unset.canon")" ] ||
+    pin_failed "chain-run.sh: the arguments before the switch are not the ones without it"
+[ "$(tail -n 2 "$chain11_root/vllm-args/set.canon")" = \
+    "$(printf '%s\n' --gdn-prefill-backend triton)" ] ||
+    pin_failed "chain-run.sh: the last two arguments are not --gdn-prefill-backend triton"
+[ "$(cat "$chain11_root/vllm-args/set_hostile_ifs.canon")" = \
+    "$(cat "$chain11_root/vllm-args/set.canon")" ] ||
+    pin_failed "chain-run.sh: the two arguments do not survive a hostile IFS"
+# The whole invocation is anchored independently: its argument count and the
+# number of start attempts, so an argument shared by both captures (or a retry)
+# cannot pass unnoticed.
+[ "$(cat "$chain11_root/vllm-args/unset.argc")" = 32 ] ||
+    pin_failed "chain-run.sh: the vLLM invocation without the switch has $(cat "$chain11_root/vllm-args/unset.argc") arguments, not 32"
+[ "$(cat "$chain11_root/vllm-args/set.argc")" = 34 ] ||
+    pin_failed "chain-run.sh: the vLLM invocation with the switch has $(cat "$chain11_root/vllm-args/set.argc") arguments, not 34"
+[ "$(cat "$chain11_root/vllm-args/set_hostile_ifs.argc")" = 34 ] ||
+    pin_failed "chain-run.sh: the hostile-IFS invocation does not have 34 arguments"
+for chain11_args_case in unset set set_hostile_ifs; do
+    [ "$(wc -l <"$chain11_root/vllm-args/$chain11_args_case.calls" | tr -d ' ')" = 1 ] ||
+        pin_failed "chain-run.sh: the vLLM start is attempted more than once ($chain11_args_case)"
+done
+[ ! -e "$chain11_root/vllm-args/from-parser.setup" ] ||
+    pin_failed "chain-run.sh: the parser-to-launch harness failed"
+[ "$(cat "$chain11_root/vllm-args/from-parser.rc")" = 1 ] ||
+    pin_failed "chain-run.sh: the parser-to-launch capture did not stop the start"
+[ "$(cat "$chain11_root/vllm-args/from-parser.argc")" = 34 ] ||
+    pin_failed "chain-run.sh: a triton setting read by chain_model_variables does not reach the launch as 34 arguments"
+awk 'previous == "--port" && $0 ~ /^[0-9]+$/ { print "PORT"; previous = $0; next }
+     { print; previous = $0 }' "$chain11_root/vllm-args/from-parser.args" \
+    >"$chain11_root/vllm-args/from-parser.canon"
+[ "$(cat "$chain11_root/vllm-args/from-parser.canon")" = \
+    "$(cat "$chain11_root/vllm-args/set.canon")" ] ||
+    pin_failed "chain-run.sh: the launch from the parser is not the enabled launch"
+[ "$(wc -l <"$chain11_root/vllm-args/from-parser.calls" | tr -d ' ')" = 1 ] ||
+    pin_failed "chain-run.sh: the parse-to-launch path starts the service more than once"
+[ "$(wc -l <"$chain11_root/vllm-args/success.calls" | tr -d ' ')" = 1 ] ||
+    pin_failed "chain-run.sh: a successful start is followed by another start"
+grep -Fq -- '--enable-log-requests --generation-config vllm \' "$chain11_run" ||
+    pin_failed "chain-run.sh: the vLLM start line lost a fixed argument"
+grep -Fq -- '--host 127.0.0.1 --port "$vllm_port" --dtype bfloat16 --max-model-len 16384 \' \
+    "$chain11_run" ||
+    pin_failed "chain-run.sh: the vLLM start line lost a fixed argument"
+# The complete disabled invocation, as the program writes it, with the port
+# normalised: an independent baseline, so a change shared by both captures
+# cannot pass.
+{
+    printf '%s\n' --supervise-child chain-vllm
+    printf '%s\n' "$chain11_root/vllm-args/chain-dir/vllm/vllm.log"
+    printf '%s\n' "$chain11_root/vllm-args/service.env"
+    printf '%s\n' "$chain11_root/vllm-args/stack"
+    printf '%s\n' "$(command -v python3)"
+    printf '%s\n' -m vllm.entrypoints.openai.api_server
+    printf '%s\n' --model "$chain11_snapshot"
+    printf '%s\n' --served-model-name cp5105-test-model
+    printf '%s\n' --host 127.0.0.1
+    printf '%s\n' --port PORT
+    printf '%s\n' --dtype bfloat16
+    printf '%s\n' --max-model-len 16384
+    printf '%s\n' --max-num-seqs 1
+    printf '%s\n' --gpu-memory-utilization 0.85
+    printf '%s\n' --enforce-eager
+    printf '%s\n' --seed 0
+    printf '%s\n' --enable-log-requests
+    printf '%s\n' --generation-config vllm
+    printf '%s\n' --override-generation-config '{"temperature": 0.7, "top_p": 0.8, "top_k": 20}'
+} >"$chain11_root/vllm-args/expected.canon"
+[ "$(cat "$chain11_root/vllm-args/unset.canon")" = \
+    "$(cat "$chain11_root/vllm-args/expected.canon")" ] ||
+    pin_failed "chain-run.sh: the vLLM invocation without the switch is not the expected one"
+[ "$(tail -n 1 "$chain11_root/vllm-args/unset.canon")" = \
+    '{"temperature": 0.7, "top_p": 0.8, "top_k": 20}' ] ||
+    pin_failed "chain-run.sh: the generation-config JSON is not one argument before the switch"
+# The line is logged once and only when the switch is set.
+sed -n '/^if \[ "${gdn_override:-0}" = 1 \]; then$/,/^fi$/p' "$chain11_run" \
+    >"$chain11_root/gdn-log.sh"
+[ -s "$chain11_root/gdn-log.sh" ] ||
+    pin_failed "chain-run.sh: the GDN log line not found behind its test"
+chain11_gdn_log() {
+    local name="$1" flag="$2" dir
+    dir="$chain11_root/gdn-log/$name"
+    mkdir -p "$dir"
+    (
+        set -u
+        log() { printf '[chain-run] %s\n' "$*"; }
+        gdn_override="$flag"
+        . "$chain11_root/gdn-log.sh"
+    ) >"$dir/out.txt" 2>"$dir/err.txt"
+}
+chain11_gdn_log unset 0
+[ ! -s "$chain11_root/gdn-log/unset/out.txt" ] ||
+    pin_failed "chain-run.sh: the GDN log line is printed without the switch"
+[ ! -s "$chain11_root/gdn-log/unset/err.txt" ] ||
+    pin_failed "chain-run.sh: the GDN block prints on standard error without the switch"
+chain11_gdn_log set 1
+printf '[chain-run] CHAIN_GDN_PREFILL_BACKEND value=triton\n' \
+    >"$chain11_root/gdn-log/set/out.want"
+cmp "$chain11_root/gdn-log/set/out.txt" "$chain11_root/gdn-log/set/out.want" ||
+    pin_failed "chain-run.sh: the GDN log line on standard output is not exactly the expected one"
+[ ! -s "$chain11_root/gdn-log/set/err.txt" ] ||
+    pin_failed "chain-run.sh: the GDN log line does not go to standard output"
+[ "$(grep -c 'CHAIN_GDN_PREFILL_BACKEND value=triton' "$chain11_run")" = 1 ] ||
+    pin_failed "chain-run.sh: the GDN log line not written exactly once"
+chain11_gdn_log_line="$(first_line_with 'CHAIN_GDN_PREFILL_BACKEND value=triton' "$chain11_run")"
+chain11_model_log_line="$(first_line_with 'CHAIN_MODEL_OVERRIDE alias=' "$chain11_run")"
+[ -n "$chain11_gdn_log_line" ] && [ -n "$chain11_model_log_line" ] &&
+    [ "$chain11_gdn_log_line" -gt "$chain11_model_log_line" ] ||
+    pin_failed "chain-run.sh: the GDN log line is not after the model override line's place"
+# Between the two lines is the model block's fi and the GDN block's own if, and
+# nothing else, so no other output can come between them.
+chain11_log_between="$(sed -n "$((chain11_model_log_line + 1)),$((chain11_gdn_log_line - 1))p" \
+    "$chain11_run" | sed '/^[[:space:]]*$/d')"
+[ "$(printf '%s\n' "$chain11_log_between" | wc -l | tr -d ' ')" = 2 ] &&
+    [ "$(printf '%s\n' "$chain11_log_between" | sed -n '1p')" = "fi" ] &&
+    [ "$(printf '%s\n' "$chain11_log_between" | sed -n '2p')" = 'if [ "${gdn_override:-0}" = 1 ]; then' ] ||
+    pin_failed "chain-run.sh: something else stands between the model and the GDN log lines"
+# The log line is in the main flow, not inside the model override's block: the
+# GDN if starts at column 0 and after the fi that closes the model override's
+# block, so a GDN-only run reaches it.
+chain11_model_if_line="$(first_line_with 'if [ "$model_override" = 1 ] || [ "$hard_stop_override" = 1 ]; then' "$chain11_run")"
+chain11_gdn_if_line="$(grep -n -F -x 'if [ "${gdn_override:-0}" = 1 ]; then' "$chain11_run" | head -n 1 | cut -d: -f1)"
+[ -n "$chain11_model_if_line" ] && [ -n "$chain11_gdn_if_line" ] ||
+    pin_failed "chain-run.sh: the model or GDN override block not found at column 0"
+chain11_model_fi_line="$(awk -v from="$chain11_model_if_line" 'NR > from && /^fi$/ { print NR; exit }' "$chain11_run")"
+[ -n "$chain11_model_fi_line" ] && [ "$chain11_gdn_if_line" -gt "$chain11_model_fi_line" ] ||
+    pin_failed "chain-run.sh: the GDN log line is nested inside the model override's block"
 
 # chain-summary.py: an evidence directory without records gives every
 # trajectory an outcome and fails the scripted check.
