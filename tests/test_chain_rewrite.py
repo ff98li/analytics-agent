@@ -193,13 +193,14 @@ def request(nodes: list[str], observation: str | None = None, tag: str = "") -> 
 def make(tmp_path: Path, replies: list, *, max_rewrites: int = 2, case: str = SCRIPTED,
          step_budget: int = STEP_BUDGET, clock: Clock | None = None, seconds: float = 1.0,
          on_call=None, seed: int = SEED,
-         rewrite_seed: int | None = None) -> tuple[Engine, Replies]:
+         rewrite_seed: int | None = None, thinking: bool = False) -> tuple[Engine, Replies]:
     pack = require_pack()
     clock = clock or Clock(100.0)
     source = Replies(replies, clock, seconds, on_call)
     trajectory = Trajectory("t1", pack.cases[case], seed, "model", source)
     engine = Engine(pack, {"t1": trajectory}, tmp_path, step_budget=step_budget,
-                    max_rewrites=max_rewrites, rewrite_seed=rewrite_seed, monotonic=clock)
+                    max_rewrites=max_rewrites, rewrite_seed=rewrite_seed, monotonic=clock,
+                    thinking=thinking)
     return engine, source
 
 
@@ -1226,6 +1227,8 @@ def _script_flags() -> tuple[list[str], list[str], list[str], dict[str, str]]:
     # Chain9: run_model_pass also adds $(memory_args), which prints nothing
     # unless the memory switch is set and a pool was built.
     model = model.replace("$(memory_args)", " ")
+    # Chain12: run_model_pass alone adds the thinking arguments.
+    model = model.replace('${model_thinking_args[@]+"${model_thinking_args[@]}"}', " ")
     scripted = re.search(r'start_adapter "\$chain_dir/plan-scripted\.json"(.*?); then',
                          _joined(script), re.S).group(1)
     return fixed, shlex.split(model), shlex.split(scripted), variables
@@ -1363,3 +1366,61 @@ def test_a_reply_that_differs_from_every_earlier_one_by_a_byte_is_asked_again(
     engine, source = make(tmp_path, replies, max_rewrites=4)
     assert ask(engine, request([]))["next"] == "subgraph"
     assert source.calls == 4
+
+
+# -- chain12: the thinking switch ------------------------------------------------
+
+def test_thinking_estimate_counts_the_text_not_the_reasoning(tmp_path: Path) -> None:
+    text = json.dumps(literal_refused(), indent=2)
+    reply = parsed(literal_refused(), text, prompt_tokens=4400, completion_tokens=9000)
+    off_dir = tmp_path / "off"
+    engine, source = make(off_dir, [reply])
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 1
+    step = calls(off_dir)[0]["step"]
+    assert step["rewrite_stop"] == "prompt_tokens"
+    on_dir = tmp_path / "on"
+    engine, source = make(on_dir, [reply, parsed(valid_first())], thinking=True)
+    assert ask(engine, request([]))["next"] == "subgraph"
+    assert source.calls == 2
+    step = calls(on_dir)[0]["step"]
+    estimate = step["attempts"][0]["rewrite_request"]["prompt_tokens_estimate"]
+    assert 4400 < estimate <= SPEC_MAX_PROMPT_TOKENS
+    assert step["attempts"][1]["prompt_bytes"] > 0
+
+
+def test_the_thinking_summary_key_is_only_written_with_the_option(tmp_path: Path) -> None:
+    make(tmp_path / "off", [parsed(valid_first())])
+    # The factory's engine is inside make(); write one reply with it here.
+    engine, _source = make(tmp_path / "off2", [parsed(valid_first())])
+    ask(engine, request([]))
+    assert "thinking" not in summary(tmp_path / "off2")
+    engine, _source = make(tmp_path / "on", [parsed(valid_first())], thinking=True)
+    ask(engine, request([]))
+    assert summary(tmp_path / "on")["thinking"] is True
+
+
+def test_a_length_stop_with_no_content_is_a_parse_failure_without_a_rewrite(
+        tmp_path: Path) -> None:
+    reply = failed("CONTENT_NOT_STRING", "content_parse", None,
+                   completion_tokens=9000, finish_reason="length")
+    engine, source = make(tmp_path, [reply], thinking=True)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 1
+    step = calls(tmp_path)[0]["step"]
+    assert step["outcome"] == "step_parse_failure"
+    assert len(step["attempts"]) == 1
+    assert step["model"]["finish_reason"] == "length"
+
+
+def test_an_empty_stop_with_no_content_is_a_parse_failure_without_a_rewrite(
+        tmp_path: Path) -> None:
+    reply = failed("CONTENT_PARSE_FAILURE", "content_parse", "",
+                   completion_tokens=12, finish_reason="stop")
+    engine, source = make(tmp_path, [reply], thinking=True)
+    assert ask(engine, request([])) == {"next": "STOP"}
+    assert source.calls == 1
+    step = calls(tmp_path)[0]["step"]
+    assert step["outcome"] == "step_parse_failure"
+    assert len(step["attempts"]) == 1
+    assert step["model"]["finish_reason"] == "stop"

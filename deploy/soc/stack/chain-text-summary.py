@@ -51,7 +51,7 @@ SPANS = (("pass-a", "pass-a-start", "pass-a-end"), ("finals-a", "pass-a-end", "f
          ("own-b1", "pass-b-end", "own-b1-end"), ("finals-b", "own-b1-end", "finals-b-end"),
          ("own-b2", "finals-b-end", "own-b2-end"))
 PAIR_KINDS = ("B-own~B-engine", "A-own~B-engine", "A-own~B-own")
-PLANNER_MAX_TOKENS = 8192
+PLANNER_MAX_TOKENS = (8192, 16384)
 TEXT_MAX_TOKENS = 1024
 KV_CACHE_TOKENS = "129,712"
 SEEN_NOTE = ('"seen before" counts earlier sends of the same messages by this proxy; it is not '
@@ -87,7 +87,7 @@ def line_class(line):
     match = re.search(r"\bmax_tokens=(\d+)(?=[,)])", params)
     max_tokens = int(match.group(1)) if match else None
     json_object = re.search(r"\bjson_object=True(?=[,)])", params) is not None
-    if max_tokens == PLANNER_MAX_TOKENS and json_object:
+    if max_tokens in PLANNER_MAX_TOKENS and json_object:
         return "planner"
     if max_tokens == TEXT_MAX_TOKENS and not json_object:
         return "text"

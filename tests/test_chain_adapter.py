@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 
 from analytics_agent.chain import adapter as adapter_module
+from analytics_agent.inference.base import InferenceMessage
+
 from analytics_agent.chain.adapter import (
     MAX_PROMPT_BYTES,
     Engine,
@@ -946,3 +948,116 @@ def test_main_with_a_ranker_reads_the_choices_through_it(tmp_path: Path, monkeyp
     assert out[1].startswith("chain-adapter memory: ranker fake ok, 2 items, 1 queries, ")
     assert out[2].startswith("chain-adapter memory: zz-1 example demo-v01-zzb-pair-bars "
                              "(score 2.000000 by fake, ")
+
+
+# -- release chain12: the thinking switch ------------------------------------------
+
+import base64  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from analytics_agent.chain.adapter import (  # noqa: E402
+    LocalHttpReplies,
+    _reasoning_from_wire,
+    _rewrite_token_estimate,
+)
+
+
+def _wire(message: dict, *, truncated: bool = False) -> SimpleNamespace:
+    payload = {"choices": [{"message": message, "finish_reason": "stop"}]}
+    return SimpleNamespace(wire_b64=base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii"),
+                           wire_capture_truncated=truncated, content_text="{}")
+
+
+def _reply_from(message: dict, thinking: bool, *, truncated: bool = False) -> ModelReply:
+    raw = _wire(message, truncated=truncated)
+    attempt = SimpleNamespace(
+        ok=True,
+        result=SimpleNamespace(content={"ok": True}),
+        trace=SimpleNamespace(prompt_tokens=10, completion_tokens=20, finish_reason="stop"),
+        raw_observation=raw,
+        error_code=None,
+        phase=None,
+    )
+    adapter = SimpleNamespace(generate_with_trace=lambda request: attempt)
+    messages = [InferenceMessage(role="user", content="ask")]
+    return LocalHttpReplies(adapter, 0.7, 16384, thinking=thinking).reply(1, messages, 0)
+
+
+def test_the_thinking_option_leaves_the_parser_namespace_unchanged() -> None:
+    base = ["--pack-dir", "p", "--trajectories", "t", "--record-dir", "r",
+            "--token-file", "k", "--port-file", "f"]
+    plain = build_parser().parse_args(base)
+    assert "thinking" not in vars(plain)
+    asked = build_parser().parse_args(base + ["--thinking"])
+    assert asked.thinking is True
+
+
+def test_thinking_keeps_the_reasoning_text_from_the_wire() -> None:
+    for key in ("reasoning", "reasoning_content"):
+        reply = _reply_from({key: "think " + key, "content": "{}"}, True)
+        record = reply.record()
+        assert record["reasoning_state"] == "present"
+        assert record["reasoning_text"] == "think " + key
+    fallback = _reply_from({"reasoning": None, "reasoning_content": "fallback"}, True).record()
+    assert fallback["reasoning_state"] == "present" and fallback["reasoning_text"] == "fallback"
+    second = _reply_from({"reasoning": False, "reasoning_content": "checked"}, True).record()
+    assert second["reasoning_state"] == "present" and second["reasoning_text"] == "checked"
+    absent = _reply_from({"content": "{}"}, True).record()
+    assert absent["reasoning_state"] == "absent" and absent["reasoning_text"] is None
+    unreadable = _reply_from({"content": "{}"}, True, truncated=True).record()
+    assert unreadable["reasoning_state"] == "unreadable"
+    assert unreadable["reasoning_text"] is None
+    plain = _reply_from({"reasoning": "kept"}, False).record()
+    assert "reasoning_text" not in plain and "reasoning_state" not in plain
+
+
+def test_thinking_reads_the_reasoning_state_from_the_recorded_bytes() -> None:
+    present = _wire({"reasoning": "abc"})
+    assert _reasoning_from_wire(present) == ("abc", "present")
+    absent = _wire({"content": "{}"})
+    assert _reasoning_from_wire(absent) == (None, "absent")
+    broken = SimpleNamespace(wire_b64="not base64!", wire_capture_truncated=False)
+    assert _reasoning_from_wire(broken) == (None, "unreadable")
+    assert _reasoning_from_wire(None) == (None, "unreadable")
+
+
+def test_thinking_counts_a_refused_reply_by_its_text() -> None:
+    reply = ModelReply("local_http", False, raw_text="abcd", error_code="CONTENT_PARSE_FAILURE",
+                       phase="content_parse", completion_tokens=9000)
+    first = {"prompt_tokens": 100}
+    assert _rewrite_token_estimate(first, reply, "xyz") == 9101
+    assert _rewrite_token_estimate(first, reply, "xyz", thinking=True) == 103
+    no_text = ModelReply("local_http", False, raw_text=None, completion_tokens=1)
+    assert _rewrite_token_estimate(first, no_text, "xyz", thinking=True) is None
+
+
+def _raw_body(message: Any, *, truncated: bool = False) -> SimpleNamespace:
+    payload = {"choices": [{"message": message, "finish_reason": "stop"}]}
+    return SimpleNamespace(
+        wire_b64=base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii"),
+        wire_capture_truncated=truncated, content_text="{}")
+
+
+def test_unreadable_reasoning_never_raises_or_misreads_absent() -> None:
+    from analytics_agent.inference.local_http import LocalHttpTransportError
+
+    assert _reasoning_from_wire(_raw_body(None)) == (None, "unreadable")
+    assert _reasoning_from_wire(_raw_body([])) == (None, "unreadable")
+    assert _reasoning_from_wire(_raw_body({})) == (None, "absent")
+    assert _reasoning_from_wire(_raw_body({"reasoning": "\ud800"})) == (None, "unreadable")
+    assert _reasoning_from_wire(_raw_body({"reasoning": "\ud800",
+                                           "reasoning_content": "checked"})) == (
+        "checked", "present")
+    assert _reasoning_from_wire(SimpleNamespace(wire_b64=None, wire_capture_truncated=False)) == (
+        None, "unreadable")
+
+    class Boom:
+        def generate_with_trace(self, request):
+            raise LocalHttpTransportError("SOCKET_TIMEOUT", phase="connect")
+
+    messages = [InferenceMessage(role="user", content="ask")]
+    reply = LocalHttpReplies(Boom(), 0.7, 16384, thinking=True).reply(1, messages, 0)
+    record = reply.record()
+    assert record["reasoning_state"] == "unreadable" and record["reasoning_text"] is None
+    plain = LocalHttpReplies(Boom(), 0.7, 16384).reply(1, messages, 0).record()
+    assert "reasoning_state" not in plain and "reasoning_text" not in plain

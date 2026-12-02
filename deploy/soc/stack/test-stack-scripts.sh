@@ -135,7 +135,7 @@ fi
 # executed rounds and never retries the planner; the run script takes the
 # model key from a 0600 env file and puts no secret on a command line, checks
 # the dump before restoring it, and restores only the four context tables.
-grep -Fq 'timeout --signal=TERM --kill-after=180 4800 bash "$STACK_DIR/chain-run.sh"' \
+grep -Fq 'timeout --signal=TERM --kill-after=180 "$chain_run_timeout" bash "$STACK_DIR/chain-run.sh"' \
     "$SCRIPT_DIR/slurm-stack.sbatch"
 grep -Fq 'if [ "${STACK_CHAIN_RUN:-0}" = "1" ]; then' "$SCRIPT_DIR/slurm-stack.sbatch"
 grep -Fq 'authorization: Bearer __ADAPTER_TOKEN__' "$SCRIPT_DIR/chain-trajectory.yaml"
@@ -182,7 +182,7 @@ grep -Fq 'dump_sha256="4bf135762f322fd668631262b554978fc99a983442f457a853c9ab44d
 [ "$(grep -o -- ' -t ' "$SCRIPT_DIR/chain-run.sh" | wc -l | tr -d ' ')" = 4 ]
 grep -Fq -- "--override-generation-config '{\"temperature\": 0.7, \"top_p\": 0.8, \"top_k\": 20}'" \
     "$SCRIPT_DIR/chain-run.sh"
-grep -Fq -- '--dtype bfloat16 --max-model-len 16384' "$SCRIPT_DIR/chain-run.sh"
+grep -Fq -- '--dtype bfloat16 --max-model-len "$max_model_len"' "$SCRIPT_DIR/chain-run.sh"
 grep -Fq -- '--max-num-seqs 1 --gpu-memory-utilization 0.85 --enforce-eager --seed 0' \
     "$SCRIPT_DIR/chain-run.sh"
 # vLLM's own start pins the CUDA toolkit and records it.
@@ -665,6 +665,7 @@ set +e
 . "$1"
 job_started_at="${CHAIN11_JOB_STARTED_AT:-1000000}"
 [ "${CHAIN11_NOCASEMATCH:-0}" = 1 ] && shopt -s nocasematch
+if [ "${CHAIN12_NOCASEMATCH:-}" = 1 ]; then shopt -s nocasematch; fi
 chain_model_variables >"$3" 2>"$2"
 rc=$?
 printf '%s %s %s %s %s %s %s\n' "$rc" "${model_override:-}" "${hard_stop_override:-}" \
@@ -855,6 +856,8 @@ chain11_transport() {
         model_revision="$revision"
         model_snapshot="$snapshot"
         call_deadline_seconds=300
+        thinking_profile=0
+        thinking_control=0
         SLURM_JOB_ID=selftest
         write_transport_config
     ) >/dev/null 2>&1 || pin_failed "chain-run.sh: write_transport_config failed for $name"
@@ -1072,6 +1075,8 @@ chain11_vllm_args() {
         hard_stop_override=0
         memory_strict_stop=0
         gdn_prefill_backend_args=()
+        max_model_len=16384
+        vllm_thinking_args=()
         if [ -n "$gdn_args" ]; then
             gdn_prefill_backend_args=(--gdn-prefill-backend triton)
         fi
@@ -1109,6 +1114,8 @@ chain11_vllm_args_hostile_ifs() {
         hard_stop_override=0
         memory_strict_stop=0
         gdn_prefill_backend_args=(--gdn-prefill-backend triton)
+        max_model_len=16384
+        vllm_thinking_args=()
         write_env_file() { :; }
         start_clean_service() {
             printf '%s\n' "$@" >"$dir/$name.args"
@@ -1186,6 +1193,8 @@ chain11_vllm_args_success_start() {
         hard_stop=9999999999
         hard_stop_override=0
         memory_strict_stop=0
+        max_model_len=16384
+        vllm_thinking_args=()
         log() { printf '[chain-run] %s\n' "$*"; }
         write_env_file() { :; }
         tracked_process_alive() { return 1; }
@@ -1255,7 +1264,7 @@ awk 'previous == "--port" && $0 ~ /^[0-9]+$/ { print "PORT"; previous = $0; next
     pin_failed "chain-run.sh: a successful start is followed by another start"
 grep -Fq -- '--enable-log-requests --generation-config vllm \' "$chain11_run" ||
     pin_failed "chain-run.sh: the vLLM start line lost a fixed argument"
-grep -Fq -- '--host 127.0.0.1 --port "$vllm_port" --dtype bfloat16 --max-model-len 16384 \' \
+grep -Fq -- '--host 127.0.0.1 --port "$vllm_port" --dtype bfloat16 --max-model-len "$max_model_len" \' \
     "$chain11_run" ||
     pin_failed "chain-run.sh: the vLLM start line lost a fixed argument"
 # The complete disabled invocation, as the program writes it, with the port
@@ -1663,5 +1672,397 @@ text_timeout="$(sed -n 's/^TEXT_TIMEOUT_SECONDS = \([0-9][0-9]*\)\.0$/\1/p' \
 [ "$proxy_timeout" = 170 ] || pin_failed "chain-text-proxy.py: UPSTREAM_TIMEOUT_DEFAULT = 170"
 [ "$text_timeout" = 180 ] || pin_failed "textnode.py: TEXT_TIMEOUT_SECONDS = 180.0"
 [ "$proxy_timeout" -lt "$text_timeout" ] || pin_failed "proxy timeout not below the text node's"
+
+# chain12: one thinking switch.  Unset or empty is 2c2c093's command line,
+# configuration, yaml and record; exactly 1 is the profile, and the control
+# value keeps that profile with enable_thinking false.  The header must name
+# the switch's variables itself and no file outside the repository.
+chain12_run="$chain11_run"
+chain12_func="$chain11_root/chain_model_variables.sh"
+[ -s "$chain12_func" ] || pin_failed "chain-run.sh: no chain_model_variables for chain12"
+if grep -Eq 'RELEASE-SPEC|sibling design|\.md' <(sed -n '18,28p' "$chain12_run"); then
+    pin_failed "chain-run.sh: the chain12 header names a file outside the repository"
+fi
+for chain12_name in STACK_CHAIN_THINKING STACK_CHAIN_THINKING_EFFORT \
+    STACK_CHAIN_THINKING_JSON STACK_CHAIN_THINKING_CONTROL; do
+    grep -Fq "$chain12_name" <(sed -n '18,28p' "$chain12_run") ||
+        pin_failed "chain-run.sh: the chain12 header does not name $chain12_name"
+done
+# The checks below run chain_model_variables and the two extracted functions.
+cat >"$chain11_root/chain12-case.sh" <<'SH'
+#!/bin/bash
+set -u
+set +e
+. "$1"
+job_started_at="${STACK_JOB_STARTED_AT-${CHAIN12_JOB_STARTED_AT-1000000}}"
+vllm_thinking_args=(); model_thinking_args=()
+[ "${CHAIN12_NOCASEMATCH:-}" = 1 ] || true
+if [ "${CHAIN12_NOCASEMATCH:-}" = 1 ]; then shopt -s nocasematch; fi
+chain_model_variables >"$3" 2>"$2"
+rc=$?
+join() {
+    local out="" item
+    if [ "$#" -gt 0 ]; then
+        for item in "$@"; do out="$out$item|"; done
+        out="${out%|}"
+    fi
+    printf '%s' "$out"
+}
+printf 'rc=%s|profile=%s|effort=%s|json=%s|max_model_len=%s|call=%s|rewrite=%s|planner=%s|vllm_count=%s|vllm=%s|model_count=%s|model=%s|hard=%s|control=%s|start=%s\n' \
+    "$rc" "${thinking_profile:-}" "${thinking_effort:-}" "${thinking_json_mode:-}" \
+    "${max_model_len:-}" "${call_deadline_seconds:-}" "${rewrite_start_limit_seconds:-}" \
+    "${planner_timeout_seconds:-}" "${#vllm_thinking_args[@]}" "$(join ${vllm_thinking_args[@]+"${vllm_thinking_args[@]}"})" \
+    "${#model_thinking_args[@]}" "$(join ${model_thinking_args[@]+"${model_thinking_args[@]}"})" \
+    "${hard_stop_seconds:-}" "${thinking_control:-}" "${job_started_at:-}"
+SH
+chain12_case() {
+    local name="$1" dir start=1000000 pair
+    shift
+    dir="$chain11_root/chain12/$name"
+    mkdir -p "$dir"
+    for pair in "$@"; do
+        case "$pair" in
+            CHAIN12_JOB_STARTED_AT=*) start="${pair#*=}" ;;
+        esac
+    done
+    env -i "HOME=$chain11_root/home" "PATH=$PATH" "CHAIN12_JOB_STARTED_AT=$start" "$@" \
+        "$BASH" "$chain11_root/chain12-case.sh" "$chain12_func" \
+        "$dir/err.txt" "$dir/stdout.txt" >"$dir/out.txt" 2>&1 || true
+}
+chain12_expect() {
+    local name="$1" want="$2" dir
+    shift 2
+    chain12_case "$name" "$@"
+    dir="$chain11_root/chain12/$name"
+    [ "$(cat "$dir/out.txt")" = "$want" ] ||
+        pin_failed "chain-run.sh: thinking $name gives '$(cat "$dir/out.txt")' not '$want'"
+    [ ! -s "$dir/err.txt" ] || pin_failed "chain-run.sh: thinking $name prints on standard error"
+    [ ! -s "$dir/stdout.txt" ] || pin_failed "chain-run.sh: thinking $name prints on standard output"
+}
+chain12_refused() {
+    local name="$1" line="$2" dir
+    shift 2
+    chain12_case "$name" "$@"
+    dir="$chain11_root/chain12/$name"
+    [ "$(cut -d'|' -f1 "$dir/out.txt")" = "rc=2" ] ||
+        pin_failed "chain-run.sh: thinking $name accepted: $(cat "$dir/out.txt")"
+    [ "$(wc -l <"$dir/err.txt" | tr -d ' ')" = 1 ] ||
+        pin_failed "chain-run.sh: thinking $name does not print exactly one line: $(cat "$dir/err.txt")"
+    [ "$(cat "$dir/err.txt")" = "$line" ] ||
+        pin_failed "chain-run.sh: thinking $name refused for another reason: $(cat "$dir/err.txt")"
+    [ ! -s "$dir/stdout.txt" ] ||
+        pin_failed "chain-run.sh: thinking $name prints on standard output when refused"
+}
+chain12_expect off 'rc=0|profile=0|effort=default|json=auto|max_model_len=16384|call=300|rewrite=540|planner=900|vllm_count=0|vllm=|model_count=0|model=|hard=2580|control=0|start=1000000'
+chain12_expect on 'rc=0|profile=1|effort=default|json=auto|max_model_len=32768|call=1200|rewrite=2400|planner=3700|vllm_count=2|vllm=--reasoning-parser|qwen3|model_count=3|model=--thinking|--max-tokens|16384|hard=2580|control=0|start=1000000' STACK_CHAIN_THINKING=1
+chain12_expect on_control 'rc=0|profile=1|effort=default|json=auto|max_model_len=32768|call=1200|rewrite=2400|planner=3700|vllm_count=2|vllm=--reasoning-parser|qwen3|model_count=3|model=--thinking|--max-tokens|16384|hard=2580|control=1|start=1000000' STACK_CHAIN_THINKING=1 STACK_CHAIN_THINKING_CONTROL=1
+[ "$(cut -d'|' -f2-13 "$chain11_root/chain12/on/out.txt")" = \
+    "$(cut -d'|' -f2-13 "$chain11_root/chain12/on_control/out.txt")" ] ||
+    pin_failed "chain-run.sh: the control changes more than enable_thinking and the log word"
+chain12_expect on_control_memory 'rc=0|profile=1|effort=default|json=auto|max_model_len=32768|call=1200|rewrite=2400|planner=3700|vllm_count=2|vllm=--reasoning-parser|qwen3|model_count=3|model=--thinking|--max-tokens|16384|hard=2580|control=1|start=1000000' STACK_CHAIN_THINKING=1 STACK_CHAIN_THINKING_CONTROL=1 STACK_CHAIN_MEMORY=1 STACK_CHAIN_MEMORY_PACK=/pool STACK_CHAIN_MEMORY_COUNT=1 STACK_CHAIN_MEMORY_SHA256=4d44b2c4221b8e1e415dc795fc216d81833c4bd7e623475ef19a66545eafb453 STACK_CHAIN_MEMORY_EXPECTED=/expected.json STACK_CHAIN_MEMORY_SAME_STRUCTURE=1 STACK_CHAIN_MEMORY_STRICT=1
+chain12_expect on_effort 'rc=0|profile=1|effort=medium|json=auto|max_model_len=32768|call=1200|rewrite=2400|planner=3700|vllm_count=4|vllm=--reasoning-parser|qwen3|--default-chat-template-kwargs|{"reasoning_effort": "medium"}|model_count=3|model=--thinking|--max-tokens|16384|hard=2580|control=0|start=1000000' STACK_CHAIN_THINKING=1 STACK_CHAIN_THINKING_EFFORT=medium
+chain12_expect on_json 'rc=0|profile=1|effort=default|json=compact|max_model_len=32768|call=1200|rewrite=2400|planner=3700|vllm_count=4|vllm=--reasoning-parser|qwen3|--structured-outputs-config|{"backend": "xgrammar", "disable_any_whitespace": true}|model_count=3|model=--thinking|--max-tokens|16384|hard=2580|control=0|start=1000000' STACK_CHAIN_THINKING=1 STACK_CHAIN_THINKING_JSON=compact
+chain12_expect on_both 'rc=0|profile=1|effort=medium|json=compact|max_model_len=32768|call=1200|rewrite=2400|planner=3700|vllm_count=6|vllm=--reasoning-parser|qwen3|--default-chat-template-kwargs|{"reasoning_effort": "medium"}|--structured-outputs-config|{"backend": "xgrammar", "disable_any_whitespace": true}|model_count=3|model=--thinking|--max-tokens|16384|hard=2580|control=0|start=1000000' STACK_CHAIN_THINKING=1 STACK_CHAIN_THINKING_EFFORT=medium STACK_CHAIN_THINKING_JSON=compact
+chain12_expect hard_36000 'rc=0|profile=1|effort=default|json=auto|max_model_len=32768|call=1200|rewrite=2400|planner=3700|vllm_count=2|vllm=--reasoning-parser|qwen3|model_count=3|model=--thinking|--max-tokens|16384|hard=36000|control=0|start=1000000' STACK_CHAIN_THINKING=1 STACK_CHAIN_HARD_STOP_SECONDS=36000
+chain12_expect hard_9000 'rc=0|profile=0|effort=default|json=auto|max_model_len=16384|call=300|rewrite=540|planner=900|vllm_count=0|vllm=|model_count=0|model=|hard=9000|control=0|start=1000000' STACK_CHAIN_HARD_STOP_SECONDS=9000
+chain12_refused thinking_zero 'chain-run: STACK_CHAIN_THINKING must be 1' STACK_CHAIN_THINKING=0
+chain12_refused thinking_text 'chain-run: STACK_CHAIN_THINKING must be 1' STACK_CHAIN_THINKING=yes
+chain12_refused thinking_newline 'chain-run: STACK_CHAIN_THINKING must be 1' STACK_CHAIN_THINKING=1$'\n'x
+chain12_refused with_text_node 'chain-run: STACK_CHAIN_THINKING cannot be combined with STACK_CHAIN_TEXT_NODE' STACK_CHAIN_THINKING=1 STACK_CHAIN_TEXT_NODE=1
+chain12_refused effort_without 'chain-run: STACK_CHAIN_THINKING_EFFORT requires STACK_CHAIN_THINKING=1' STACK_CHAIN_THINKING_EFFORT=medium
+chain12_refused json_without 'chain-run: STACK_CHAIN_THINKING_JSON requires STACK_CHAIN_THINKING=1' STACK_CHAIN_THINKING_JSON=compact
+chain12_refused effort_bad 'chain-run: STACK_CHAIN_THINKING_EFFORT must be medium' STACK_CHAIN_THINKING=1 STACK_CHAIN_THINKING_EFFORT=high
+chain12_refused json_bad 'chain-run: STACK_CHAIN_THINKING_JSON must be compact' STACK_CHAIN_THINKING=1 STACK_CHAIN_THINKING_JSON=full
+chain12_refused control_bad 'chain-run: STACK_CHAIN_THINKING_CONTROL must be 1' STACK_CHAIN_THINKING=1 STACK_CHAIN_THINKING_CONTROL=0
+chain12_refused control_newline 'chain-run: STACK_CHAIN_THINKING_CONTROL must be 1' STACK_CHAIN_THINKING=1 STACK_CHAIN_THINKING_CONTROL=1$'\n'x
+chain12_refused control_without 'chain-run: STACK_CHAIN_THINKING_CONTROL requires STACK_CHAIN_THINKING=1' STACK_CHAIN_THINKING_CONTROL=1
+chain12_refused effort_nocasematch 'chain-run: STACK_CHAIN_THINKING_EFFORT must be medium' CHAIN12_NOCASEMATCH=1 STACK_CHAIN_THINKING=1 STACK_CHAIN_THINKING_EFFORT=MEDIUM
+chain12_refused json_nocasematch 'chain-run: STACK_CHAIN_THINKING_JSON must be compact' CHAIN12_NOCASEMATCH=1 STACK_CHAIN_THINKING=1 STACK_CHAIN_THINKING_JSON=COMPACT
+chain12_refused effort_newline 'chain-run: STACK_CHAIN_THINKING_EFFORT must be medium' STACK_CHAIN_THINKING=1 STACK_CHAIN_THINKING_EFFORT=medium$'\n'x
+chain12_refused json_newline 'chain-run: STACK_CHAIN_THINKING_JSON must be compact' STACK_CHAIN_THINKING=1 STACK_CHAIN_THINKING_JSON=compact$'\n'x
+chain12_refused hard_stop_abc 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to 36000' STACK_CHAIN_THINKING=1 STACK_CHAIN_HARD_STOP_SECONDS=abc
+chain12_refused hard_stop_36001 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to 36000' STACK_CHAIN_THINKING=1 STACK_CHAIN_HARD_STOP_SECONDS=36001
+chain12_expect padded_start 'rc=0|profile=0|effort=default|json=auto|max_model_len=16384|call=300|rewrite=540|planner=900|vllm_count=0|vllm=|model_count=0|model=|hard=2580|control=0|start=1700000000' CHAIN12_JOB_STARTED_AT=01700000000
+chain12_refused oversized_start 'chain-run: STACK_JOB_STARTED_AT must be an integer number of epoch seconds when STACK_CHAIN_HARD_STOP_SECONDS is set' CHAIN12_JOB_STARTED_AT=18446744073709551616
+chain12_refused empty_start 'chain-run: STACK_JOB_STARTED_AT must be an integer number of epoch seconds when STACK_CHAIN_HARD_STOP_SECONDS is set' STACK_CHAIN_HARD_STOP_SECONDS=600 STACK_JOB_STARTED_AT=
+chain12_refused hard_stop_9001 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to 9000' STACK_CHAIN_HARD_STOP_SECONDS=9001
+# The memory-on control carries both the memory options and the thinking ones.
+cat >"$chain11_root/chain12-memory-args.sh" <<'SH'
+#!/bin/bash
+set -u
+. "$1"
+chain_dir="$2"
+memory_ready=1
+memory_args
+SH
+chain12_memory() {
+    local out="$1" control="$2" vars=()
+    [ -z "$control" ] || vars=("STACK_CHAIN_THINKING_CONTROL=$control")
+    env -i "HOME=$chain11_root/home" "PATH=$PATH" "STACK_CHAIN_MEMORY=1" \
+        "STACK_CHAIN_MEMORY_SAME_STRUCTURE=1" "STACK_CHAIN_THINKING=1" \
+        ${vars[@]+"${vars[@]}"} "$BASH" \
+        "$chain11_root/chain12-memory-args.sh" "$SCRIPT_DIR/chain-memory-lib.sh" \
+        "$chain11_root/chain12/on_control_memory/chain" >"$out" 2>&1
+}
+chain12_memory "$chain11_root/memory-control-args.txt" 1
+chain12_memory "$chain11_root/memory-profile-args.txt" ""
+grep -qxF -- '--memory on --memory-store '"$chain11_root"'/chain12/on_control_memory/chain/memory/pool.sqlite' "$chain11_root/memory-control-args.txt" &&
+    grep -qxF -- '--memory-same-structure' "$chain11_root/memory-control-args.txt" ||
+    pin_failed "chain-memory-lib.sh: the memory-on control loses the memory options"
+[ "$(cat "$chain11_root/memory-control-args.txt")" = "$(cat "$chain11_root/memory-profile-args.txt")" ] ||
+    pin_failed "chain-memory-lib.sh: the control changes the memory options"
+# 2400 + 1200 < 3700 is the profile's own sum.
+chain12_on="$(cat "$chain11_root/chain12/on/out.txt")"
+chain12_rewrite="$(printf '%s\n' "$chain12_on" | cut -d'|' -f7 | cut -d= -f2)"
+chain12_call="$(printf '%s\n' "$chain12_on" | cut -d'|' -f6 | cut -d= -f2)"
+chain12_planner="$(printf '%s\n' "$chain12_on" | cut -d'|' -f8 | cut -d= -f2)"
+[ "$((chain12_rewrite + chain12_call))" -lt "$chain12_planner" ] ||
+    pin_failed "chain-run.sh: rewrite start plus one call is not below the planner timeout"
+# The profile's log line is one line, after the override lines, and exact.
+chain12_log='CHAIN_THINKING enabled=$((1 - thinking_control)) effort=<default|medium> json=<auto|compact> max_model_len=32768 max_tokens=16384 call_deadline_seconds=1200 rewrite_start_limit_seconds=2400 planner_timeout_seconds=3700 reasoning_parser=qwen3'
+[ "$(grep -cF 'CHAIN_THINKING enabled=$((1 - thinking_control)) effort=$thinking_effort json=$thinking_json_mode max_model_len=32768 max_tokens=16384 call_deadline_seconds=1200 rewrite_start_limit_seconds=2400 planner_timeout_seconds=3700 reasoning_parser=qwen3' "$chain12_run")" = 1 ] ||
+    pin_failed "chain-run.sh: the thinking log line not logged exactly once"
+[ "$(first_line_with 'CHAIN_THINKING enabled=' "$chain12_run")" -gt \
+    "$(first_line_with 'CHAIN_GDN_PREFILL_BACKEND' "$chain12_run")" ] ||
+    pin_failed "chain-run.sh: the thinking log line is not after the override lines"
+# vLLM gets the profile arguments after the gdn ones, and the adapter only in
+# the model pass.
+[ "$(grep -c -- '--reasoning-parser qwen3' "$chain12_run")" = 1 ] ||
+    pin_failed "chain-run.sh: --reasoning-parser not passed exactly once"
+[ "$(grep -c -- '--default-chat-template-kwargs' "$chain12_run")" = 1 ] ||
+    pin_failed "chain-run.sh: the effort argument not passed exactly once"
+[ "$(grep -c -- '--structured-outputs-config' "$chain12_run")" = 1 ] ||
+    pin_failed "chain-run.sh: the json argument not passed exactly once"
+grep -Fq '${vllm_thinking_args[@]+"${vllm_thinking_args[@]}"} || return 1' "$chain12_run" ||
+    pin_failed "chain-run.sh: the vLLM thinking arguments are not in the start"
+[ "$(grep -c 'model_thinking_args' "$chain12_run")" = 3 ] ||
+    pin_failed "chain-run.sh: the adapter thinking arguments not set and used once"
+sed -n '/^run_model_pass() {$/,/^}$/p' "$chain12_run" | grep -Fq '${model_thinking_args[@]+"${model_thinking_args[@]}"} \' ||
+    pin_failed "chain-run.sh: the adapter thinking arguments are not in the model pass"
+chain12_pass="$(sed -n '/^run_model_pass() {$/,/^}$/p' "$chain12_run")"
+[ "$(printf '%s\n' "$chain12_pass" | grep -nF '$(memory_args) \' | cut -d: -f1)" -lt \
+    "$(printf '%s\n' "$chain12_pass" | grep -nF '${model_thinking_args[@]+"${model_thinking_args[@]}"} \' | cut -d: -f1)" ] &&
+    [ "$(printf '%s\n' "$chain12_pass" | grep -nF '${model_thinking_args[@]+"${model_thinking_args[@]}"} \' | cut -d: -f1)" -lt \
+    "$(printf '%s\n' "$chain12_pass" | grep -nF -- '--max-rewrites' | cut -d: -f1)" ] ||
+    pin_failed "chain-run.sh: memory, thinking and rewrite arguments are not in one model-pass line"
+if sed -n '/^if start_adapter "\$chain_dir\/plan-scripted.json"; then$/,/^else$/p' "$chain12_run" |
+        grep -Fq 'model_thinking_args'; then
+    pin_failed "chain-run.sh: the scripted adapter gets the thinking arguments"
+fi
+# The transport config of the profile: thinking true and the 1200 s deadlines.
+chain12_transport() {
+    local dir="$chain11_root/thinking-transport"
+    mkdir -p "$dir/vllm"
+    (
+        set -u
+        . "$chain11_root/write_transport_config.sh"
+        chain_dir="$dir"
+        vllm_port=1234
+        model_alias="cp5105-test-model"
+        model_revision="$chain11_rev"
+        model_snapshot="$chain11_snapshot"
+        call_deadline_seconds=1200
+        thinking_profile=1
+        thinking_control=0
+        SLURM_JOB_ID=selftest
+        write_transport_config
+    ) >/dev/null 2>&1 || pin_failed "chain-run.sh: thinking write_transport_config failed"
+    grep -Fq '"enable_thinking": true' "$dir/vllm/local-http.json" ||
+        pin_failed "chain-run.sh: thinking transport does not enable thinking"
+    grep -Fq '"socket_timeout_seconds": 1200.0' "$dir/vllm/local-http.json" &&
+        grep -Fq '"total_deadline_seconds": 1200.0' "$dir/vllm/local-http.json" ||
+        pin_failed "chain-run.sh: thinking transport does not take the 1200 s deadlines"
+}
+chain12_transport
+chain12_transport_control() {
+    local dir="$chain11_root/thinking-transport-control"
+    mkdir -p "$dir/vllm"
+    (
+        set -u
+        . "$chain11_root/write_transport_config.sh"
+        chain_dir="$dir"
+        vllm_port=1234
+        model_alias="cp5105-test-model"
+        model_revision="$chain11_rev"
+        model_snapshot="$chain11_snapshot"
+        call_deadline_seconds=1200
+        thinking_profile=1
+        thinking_control=1
+        SLURM_JOB_ID=selftest
+        write_transport_config
+    ) >/dev/null 2>&1 || pin_failed "chain-run.sh: control write_transport_config failed"
+    grep -Fq '"enable_thinking": false' "$dir/vllm/local-http.json" ||
+        pin_failed "chain-run.sh: control transport does not disable thinking"
+    grep -Fq '"socket_timeout_seconds": 1200.0' "$dir/vllm/local-http.json" &&
+        grep -Fq '"total_deadline_seconds": 1200.0' "$dir/vllm/local-http.json" ||
+        pin_failed "chain-run.sh: control transport does not keep the 1200 s deadlines"
+    grep -Fq '"enable_thinking": true' "$chain11_root/thinking-transport/vllm/local-http.json" ||
+        pin_failed "chain-run.sh: the profile transport lost enable_thinking true"
+}
+chain12_transport_control
+# Everything but enable_thinking is identical between the profile and its control.
+diff <(sed 's/"enable_thinking": true/"enable_thinking": X/' "$chain11_root/thinking-transport/vllm/local-http.json") \
+    <(sed 's/"enable_thinking": false/"enable_thinking": X/' "$chain11_root/thinking-transport-control/vllm/local-http.json") \
+    >/dev/null || pin_failed "chain-run.sh: the control transport differs beyond enable_thinking"
+# The log line reads enabled=0 with the control and 1 without it, same words.
+grep -Fq 'CHAIN_THINKING enabled=$((1 - thinking_control)) effort=$thinking_effort json=$thinking_json_mode' "$chain12_run" ||
+    pin_failed "chain-run.sh: the log line does not use the control"
+sed -n '/CHAIN_THINKING enabled=/p' "$chain12_run" >"$chain11_root/chain12-log-line.txt"
+[ -s "$chain11_root/chain12-log-line.txt" ] || pin_failed "chain-run.sh: no thinking log line"
+for chain12_control in 0 1; do
+    cat >"$chain11_root/chain12-log-run.sh" <<SH
+log() { printf 'LOG %s\n' "\$*"; }
+thinking_control=$chain12_control
+thinking_effort=default
+thinking_json_mode=auto
+SH
+    sed 's/^[[:space:]]*log /log /' "$chain11_root/chain12-log-line.txt" >>"$chain11_root/chain12-log-run.sh"
+    chain12_log_out="$("$BASH" "$chain11_root/chain12-log-run.sh")"
+    case "$chain12_control" in
+        0) want="LOG CHAIN_THINKING enabled=1 effort=default json=auto max_model_len=32768 max_tokens=16384 call_deadline_seconds=1200 rewrite_start_limit_seconds=2400 planner_timeout_seconds=3700 reasoning_parser=qwen3" ;;
+        1) want="LOG CHAIN_THINKING enabled=0 effort=default json=auto max_model_len=32768 max_tokens=16384 call_deadline_seconds=1200 rewrite_start_limit_seconds=2400 planner_timeout_seconds=3700 reasoning_parser=qwen3" ;;
+    esac
+    [ "$chain12_log_out" = "$want" ] ||
+        pin_failed "chain-run.sh: the log line with control $chain12_control is '$chain12_log_out'"
+done
+chain12_render_dir="$chain11_root/thinking-render"
+mkdir -p "$chain12_render_dir/stack"
+cp "$SCRIPT_DIR/chain-trajectory.yaml" "$chain12_render_dir/stack/chain-trajectory.yaml"
+# The function is defined before its top-level call, and that call line is run.
+chain12_definition_line="$(grep -n '^render_thinking_trajectory() {$' "$chain12_run" | cut -d: -f1)"
+chain12_call_line="$(grep -nF '[ "$thinking_profile" != 1 ] || render_thinking_trajectory' "$chain12_run" | cut -d: -f1)"
+[ -n "$chain12_definition_line" ] && [ -n "$chain12_call_line" ] &&
+    [ "$chain12_definition_line" -lt "$chain12_call_line" ] ||
+    pin_failed "chain-run.sh: render_thinking_trajectory is not defined before its call"
+cat >"$chain11_root/chain12-render-call.sh" <<SH
+set -u
+set +e
+SCRIPT_DIR="$chain12_render_dir/stack"
+chain_dir="$chain12_render_dir/call-chain"
+mkdir -p "\$chain_dir"
+thinking_profile=1
+SH
+sed -n '/^render_thinking_trajectory() {$/,/^}$/p' "$chain12_run" >>"$chain11_root/chain12-render-call.sh"
+grep -F '[ "$thinking_profile" != 1 ] || render_thinking_trajectory' "$chain12_run" >>"$chain11_root/chain12-render-call.sh"
+chain12_render_rc=0
+"$BASH" "$chain11_root/chain12-render-call.sh" >"$chain11_root/render-call.out" 2>"$chain11_root/render-call.err" || chain12_render_rc=$?
+[ "$chain12_render_rc" = 0 ] || pin_failed "chain-run.sh: the top-level render call failed"
+[ ! -s "$chain11_root/render-call.err" ] || pin_failed "chain-run.sh: the top-level render call prints on standard error"
+[ -s "$chain12_render_dir/call-chain/chain-trajectory.thinking.yaml" ] ||
+    pin_failed "chain-run.sh: the top-level render call did not write the rendered yaml"
+# The yaml: the template keeps 900.0, the profile's rendered copy has 3700.0.
+sed -n '/^render_thinking_trajectory() {$/,/^}$/p' "$chain12_run" >"$chain11_root/render-thinking.sh"
+[ -s "$chain11_root/render-thinking.sh" ] || pin_failed "chain-run.sh: no render_thinking_trajectory"
+chain12_render() {
+    local stack="$1" chain="$2" out="$3" err="$4"
+    (
+        set +e
+        set -u
+        SCRIPT_DIR="$stack"
+        chain_dir="$chain"
+        . "$chain11_root/render-thinking.sh"
+        render_thinking_trajectory
+    ) >"$out" 2>"$err"
+}
+mkdir -p "$chain12_render_dir/chain"
+chain12_render_rc=0
+chain12_render "$chain12_render_dir/stack" "$chain12_render_dir/chain" \
+    "$chain12_render_dir/out.txt" "$chain12_render_dir/err.txt" || chain12_render_rc=$?
+[ "$chain12_render_rc" = 0 ] || pin_failed "chain-run.sh: rendering the one-line template failed"
+grep -Fq '    timeout_sec: 3700.0' "$chain12_render_dir/chain/chain-trajectory.thinking.yaml" ||
+    pin_failed "chain-run.sh: the rendered yaml does not have 3700.0"
+grep -Fq '    timeout_sec: 900.0' "$chain12_render_dir/stack/chain-trajectory.yaml" ||
+    pin_failed "chain-run.sh: the template yaml was changed"
+[ ! -s "$chain12_render_dir/out.txt" ] || pin_failed "chain-run.sh: rendering prints on standard output"
+[ ! -s "$chain12_render_dir/err.txt" ] || pin_failed "chain-run.sh: rendering prints on standard error"
+# Not exactly one occurrence stops the run with one line.
+mkdir -p "$chain12_render_dir/two"
+printf '    timeout_sec: 900.0\n    timeout_sec: 900.0\n' >"$chain12_render_dir/two/chain-trajectory.yaml"
+mkdir -p "$chain12_render_dir/two-chain"
+chain12_render_rc=0
+chain12_render "$chain12_render_dir/two" "$chain12_render_dir/two-chain" \
+    "$chain12_render_dir/two-out.txt" "$chain12_render_dir/two-err.txt" || chain12_render_rc=$?
+[ "$chain12_render_rc" = 1 ] || pin_failed "chain-run.sh: two timeout lines did not stop the rendering"
+[ "$(wc -l <"$chain12_render_dir/two-err.txt" | tr -d ' ')" = 1 ] ||
+    pin_failed "chain-run.sh: two timeout lines do not print exactly one line"
+grep -Fq 'must hold exactly one timeout_sec: 900.0' "$chain12_render_dir/two-err.txt" ||
+    pin_failed "chain-run.sh: two timeout lines print another line"
+# An inline comment leaves the template valid but the substitution does nothing.
+mkdir -p "$chain12_render_dir/inline"
+printf '    timeout_sec: 900.0  # still 900
+' >"$chain12_render_dir/inline/chain-trajectory.yaml"
+mkdir -p "$chain12_render_dir/inline-chain"
+chain12_render_rc=0
+chain12_render "$chain12_render_dir/inline" "$chain12_render_dir/inline-chain" \
+    "$chain12_render_dir/inline-out.txt" "$chain12_render_dir/inline-err.txt" || chain12_render_rc=$?
+[ "$chain12_render_rc" = 1 ] || pin_failed "chain-run.sh: an inline comment did not stop the rendering"
+[ "$(wc -l <"$chain12_render_dir/inline-err.txt" | tr -d ' ')" = 1 ] ||
+    pin_failed "chain-run.sh: the inline-comment stop is not one line"
+# A template whose real planner timeout is another value is not approved.
+mkdir -p "$chain12_render_dir/wrong-field"
+printf 'driver:\n  api:\n    timeout_sec: 600.0\ngoal: >-\n  text timeout_sec: 900.0\n' >"$chain12_render_dir/wrong-field/chain-trajectory.yaml"
+mkdir -p "$chain12_render_dir/wrong-field-chain"
+chain12_render_rc=0
+chain12_render "$chain12_render_dir/wrong-field" "$chain12_render_dir/wrong-field-chain" \
+    "$chain12_render_dir/wrong-field-out.txt" "$chain12_render_dir/wrong-field-err.txt" || chain12_render_rc=$?
+[ "$chain12_render_rc" = 1 ] || pin_failed "chain-run.sh: a wrong planner timeout was approved"
+[ "$(wc -l <"$chain12_render_dir/wrong-field-err.txt" | tr -d ' ')" = 1 ] ||
+    pin_failed "chain-run.sh: the wrong-field stop is not one line"
+# A timeout line moved to driver.output_location is not the api timeout.
+mkdir -p "$chain12_render_dir/sibling"
+printf 'driver:\n  api:\n    url: http://127.0.0.1:1\n  output_location:\n    timeout_sec: 900.0\n' >"$chain12_render_dir/sibling/chain-trajectory.yaml"
+mkdir -p "$chain12_render_dir/sibling-chain"
+chain12_render_rc=0
+chain12_render "$chain12_render_dir/sibling" "$chain12_render_dir/sibling-chain" \
+    "$chain12_render_dir/sibling-out.txt" "$chain12_render_dir/sibling-err.txt" || chain12_render_rc=$?
+[ "$chain12_render_rc" = 1 ] || pin_failed "chain-run.sh: a sibling timeout was approved"
+# The sbatch timeout: 4800 by default, 4800 to 40000 with the switch only.
+sed -n '/^chain_run_timeout_variables() {$/,/^}$/p' "$SCRIPT_DIR/slurm-stack.sbatch" >"$chain11_root/sbatch-timeout.sh"
+[ -s "$chain11_root/sbatch-timeout.sh" ] || pin_failed "slurm-stack.sbatch: no chain_run_timeout_variables"
+cat >"$chain11_root/sbatch-timeout-case.sh" <<'SH'
+#!/bin/bash
+set -u
+set +e
+chain_run_timeout=4800
+. "$1"
+chain_run_timeout_variables >"$3" 2>"$2"
+printf 'rc=%s|timeout=%s\n' "$?" "$chain_run_timeout"
+SH
+chain12_timeout() {
+    local name="$1" dir
+    shift
+    dir="$chain11_root/timeout/$name"
+    mkdir -p "$dir"
+    env -i "HOME=$chain11_root/home" "PATH=$PATH" "$@" "$BASH" \
+        "$chain11_root/sbatch-timeout-case.sh" "$chain11_root/sbatch-timeout.sh" \
+        "$dir/err.txt" "$dir/stdout.txt" >"$dir/out.txt" 2>&1
+}
+chain12_timeout default
+[ "$(cat "$chain11_root/timeout/default/out.txt")" = "rc=0|timeout=4800" ] ||
+    pin_failed "slurm-stack.sbatch: the default timeout is not 4800"
+chain12_timeout raised STACK_CHAIN_THINKING=1 STACK_CHAIN_RUN_TIMEOUT_SECONDS=28000
+[ "$(cat "$chain11_root/timeout/raised/out.txt")" = "rc=0|timeout=28000" ] ||
+    pin_failed "slurm-stack.sbatch: the thinking timeout is not taken"
+chain12_timeout max STACK_CHAIN_THINKING=1 STACK_CHAIN_RUN_TIMEOUT_SECONDS=40000
+[ "$(cat "$chain11_root/timeout/max/out.txt")" = "rc=0|timeout=40000" ] ||
+    pin_failed "slurm-stack.sbatch: 40000 is not accepted"
+for chain12_bad in "no_switch|STACK_CHAIN_RUN_TIMEOUT_SECONDS=4800" \
+    "low|STACK_CHAIN_THINKING=1 STACK_CHAIN_RUN_TIMEOUT_SECONDS=4799" \
+    "high|STACK_CHAIN_THINKING=1 STACK_CHAIN_RUN_TIMEOUT_SECONDS=40001" \
+    "text|STACK_CHAIN_THINKING=1 STACK_CHAIN_RUN_TIMEOUT_SECONDS=abc" \
+    "empty|STACK_CHAIN_THINKING=1 STACK_CHAIN_RUN_TIMEOUT_SECONDS="; do
+    chain12_name="${chain12_bad%%|*}"
+    chain12_vars="${chain12_bad#*|}"
+    chain12_timeout "$chain12_name" $chain12_vars
+    chain12_dir="$chain11_root/timeout/$chain12_name"
+    [ "$(cat "$chain12_dir/out.txt")" = "rc=2|timeout=4800" ] ||
+        pin_failed "slurm-stack.sbatch: timeout $chain12_name not refused: $(cat "$chain12_dir/out.txt")"
+    [ "$(wc -l <"$chain12_dir/err.txt" | tr -d ' ')" = 1 ] ||
+        pin_failed "slurm-stack.sbatch: timeout $chain12_name does not print one line"
+done
+grep -Fq 'chain_run_timeout_variables || exit 2' "$SCRIPT_DIR/slurm-stack.sbatch" ||
+    pin_failed "slurm-stack.sbatch: the timeout value is not checked"
+[ "$(grep -c 'timeout --signal=TERM --kill-after=180 "\$chain_run_timeout" bash "\$STACK_DIR/chain-run.sh"' "$SCRIPT_DIR/slurm-stack.sbatch")" = 1 ] ||
+    pin_failed "slurm-stack.sbatch: chain-run.sh is not bounded by chain_run_timeout"
 
 echo "STACK_SCRIPT_SELF_TEST_OK"

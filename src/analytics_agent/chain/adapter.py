@@ -50,6 +50,7 @@ namespace of a command line without them is the one of 5b08376).
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import hashlib
 import hmac
@@ -140,9 +141,13 @@ class ModelReply:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     finish_reason: str | None = None
+    # Release chain12: only a --thinking adapter writes these.
+    thinking: bool = False
+    reasoning_text: str | None = None
+    reasoning_state: str | None = None
 
     def record(self) -> dict[str, Any]:
-        return {
+        record = {
             "mode": self.mode,
             "ok": self.ok,
             "error_code": self.error_code,
@@ -153,6 +158,59 @@ class ModelReply:
             "finish_reason": self.finish_reason,
             "raw_text": self.raw_text,
         }
+        if self.thinking:
+            record["reasoning_text"] = self.reasoning_text
+            record["reasoning_state"] = self.reasoning_state
+        return record
+
+
+REASONING_TEXT_BYTES = 64 * 1024
+
+
+def _reasoning_from_wire(raw: Any) -> tuple[str | None, str]:
+    """(text, state) of reasoning in a recorded response, state present/absent/unreadable.
+
+    Only the raw wire bytes are read: dynamic/ and inference/ are unchanged.
+    A cut or unparsable capture is unreadable; a parsed message with neither
+    reasoning field is absent. The text is kept up to 64 KiB of UTF-8.
+    """
+    if raw is None or not isinstance(getattr(raw, "wire_b64", None), str):
+        return None, "unreadable"
+    if getattr(raw, "wire_capture_truncated", False):
+        return None, "unreadable"
+    try:
+        wire = base64.b64decode(raw.wire_b64, validate=True)
+        body = json.loads(wire.decode("utf-8"))
+        message = body["choices"][0]["message"]
+    except Exception:
+        return None, "unreadable"
+    if not isinstance(message, dict):
+        return None, "unreadable"
+    found = False
+    bad = False
+    value = None
+    encoded = None
+    for key in ("reasoning", "reasoning_content"):
+        if key not in message:
+            continue
+        found = True
+        candidate = message.get(key)
+        if candidate is None:
+            continue
+        if isinstance(candidate, str):
+            try:
+                encoded = candidate.encode("utf-8")[:REASONING_TEXT_BYTES]
+            except UnicodeError:
+                bad = True
+                continue
+            value = candidate
+            break
+        bad = True
+    if not found:
+        return None, "absent"
+    if value is None:
+        return (None, "unreadable") if bad else (None, "absent")
+    return encoded.decode("utf-8", "ignore"), "present"
 
 
 class ReplySource(Protocol):
@@ -180,10 +238,12 @@ class ScriptedReplies:
 class LocalHttpReplies:
     """One call per step through the product's local-http transport."""
 
-    def __init__(self, adapter: Any, temperature: float, max_tokens: int) -> None:
+    def __init__(self, adapter: Any, temperature: float, max_tokens: int,
+                 thinking: bool = False) -> None:
         self._adapter = adapter
         self._temperature = temperature
         self._max_tokens = max_tokens
+        self._thinking = thinking
 
     def reply(self, step_index: int, messages: list[Any], seed: int) -> ModelReply:
         from analytics_agent.inference.local_http import LocalHttpTransportError
@@ -200,14 +260,24 @@ class LocalHttpReplies:
             attempt = self._adapter.generate_with_trace(request)
         except LocalHttpTransportError as exc:
             return ModelReply("local_http", False, error_code=exc.code, phase=exc.phase,
-                              latency_ms=int((time.monotonic() - started) * 1000))
+                              latency_ms=int((time.monotonic() - started) * 1000),
+                              thinking=self._thinking, reasoning_text=None,
+                              reasoning_state="unreadable" if self._thinking else None)
         except Exception as exc:  # the transport's own contract failed
             return ModelReply("local_http", False,
                               error_code=f"ATTEMPT_INVALID:{type(exc).__name__}",
-                              latency_ms=int((time.monotonic() - started) * 1000))
+                              latency_ms=int((time.monotonic() - started) * 1000),
+                              thinking=self._thinking, reasoning_text=None,
+                              reasoning_state="unreadable" if self._thinking else None)
         elapsed = int((time.monotonic() - started) * 1000)
         trace = attempt.trace
         raw = attempt.raw_observation
+        reasoning_text = reasoning_state = None
+        if self._thinking:
+            try:
+                reasoning_text, reasoning_state = _reasoning_from_wire(raw)
+            except Exception:
+                reasoning_text, reasoning_state = None, "unreadable"
         reply = ModelReply(
             "local_http",
             bool(attempt.ok),
@@ -218,6 +288,9 @@ class LocalHttpReplies:
             prompt_tokens=trace.prompt_tokens,
             completion_tokens=trace.completion_tokens,
             finish_reason=trace.finish_reason,
+            thinking=self._thinking,
+            reasoning_text=reasoning_text,
+            reasoning_state=reasoning_state,
         )
         if attempt.ok and attempt.result is not None:
             content = attempt.result.content
@@ -324,16 +397,27 @@ def _parse_refusal_line(error_code: str, text: str) -> str | None:
 
 
 def _rewrite_token_estimate(
-    first_model: dict[str, Any], reply: ModelReply, repair: str
+    first_model: dict[str, Any], reply: ModelReply, repair: str, thinking: bool = False
 ) -> int | None:
     """Prompt tokens of a rewrite: the step's first request as vLLM counted it,
     the refused reply as vLLM counted it, and the repair message at three
-    bytes a token. None when a count is missing; the byte limit still holds."""
+    bytes a token. None when a count is missing; the byte limit still holds.
+    With thinking the reply is counted by the text sent back, not by
+    completion_tokens, which includes the reasoning."""
 
     prompt_tokens = first_model.get("prompt_tokens")
-    if type(prompt_tokens) is not int or type(reply.completion_tokens) is not int:
-        return None
-    return prompt_tokens + reply.completion_tokens + math.ceil(len(repair.encode("utf-8")) / 3)
+    if thinking:
+        if type(prompt_tokens) is not int or not isinstance(reply.raw_text, str):
+            return None
+        try:
+            reply_tokens = math.ceil(len(reply.raw_text.encode("utf-8")) / 3)
+        except UnicodeError:
+            return None
+    else:
+        if type(prompt_tokens) is not int or type(reply.completion_tokens) is not int:
+            return None
+        reply_tokens = reply.completion_tokens
+    return prompt_tokens + reply_tokens + math.ceil(len(repair.encode("utf-8")) / 3)
 
 
 class Engine:
@@ -356,6 +440,7 @@ class Engine:
         text_url_base: str | None = None,
         memory_mode: str = "off",
         memory_choices: dict[str, Any] | None = None,
+        thinking: bool = False,
     ) -> None:
         if memory_mode not in MEMORY_MODE_NAMES:
             raise ValueError(f"memory_mode must be one of {', '.join(MEMORY_MODE_NAMES)}")
@@ -388,6 +473,7 @@ class Engine:
         self.text_url_base = text_url_base
         # Release chain9: memory on imports the memory module here and only here.
         self.memory_mode = memory_mode
+        self.thinking = thinking
         self.memory_choices: dict[str, Any] = {}
         if memory_mode == "on":
             from analytics_agent.chain import memory as memory_module
@@ -427,7 +513,7 @@ class Engine:
         return summary
 
     def _summary_off(self, trajectory: Trajectory) -> dict[str, Any]:
-        return {
+        summary = {
             "trajectory_id": trajectory.trajectory_id,
             "case_id": trajectory.case.case_id,
             "seed": trajectory.seed,
@@ -452,6 +538,9 @@ class Engine:
             "adapter_stop_reason": trajectory.stop_reason,
             "adapter_stop_detail": trajectory.stop_detail,
         }
+        if self.thinking:
+            summary["thinking"] = True
+        return summary
 
     # -- protocol --------------------------------------------------------
     def handle(self, trajectory_id: str, body: dict[str, Any], raw_body: bytes) -> str:
@@ -681,7 +770,8 @@ class Engine:
                 repair = build_repair_message(report)
                 rewrite = build_rewrite_prompt(first, reply.raw_text, repair)
                 estimate = _rewrite_token_estimate(
-                    record["attempts"][0]["model"], reply, repair)
+                    record["attempts"][0]["model"], reply, repair,
+                    thinking=self.thinking)
                 attempt["rewrite_request"] = {
                     "prompt_bytes": _message_bytes(rewrite),
                     "prompt_tokens_estimate": estimate,
@@ -867,7 +957,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 
 def _local_http_source(config_path: Path, manifest_path: Path,
-                       temperature: float, max_tokens: int) -> LocalHttpReplies:
+                       temperature: float, max_tokens: int,
+                       thinking: bool = False) -> LocalHttpReplies:
     from analytics_agent.inference.local_http import (
         LocalHttpConfig,
         LocalHttpInferenceAdapter,
@@ -882,7 +973,7 @@ def _local_http_source(config_path: Path, manifest_path: Path,
     readiness = adapter.readiness()
     if readiness.state != "ready":
         raise SystemExit(f"local-http transport is not ready: {readiness.detail_code}")
-    return LocalHttpReplies(adapter, temperature, max_tokens)
+    return LocalHttpReplies(adapter, temperature, max_tokens, thinking=thinking)
 
 
 def build_trajectories(
@@ -964,6 +1055,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="the interpreter that runs the ranking script")
     parser.add_argument("--memory-ranker-script", metavar="FILE", default=argparse.SUPPRESS,
                         help="the ranking script, one file")
+    parser.add_argument("--thinking", action="store_true", default=argparse.SUPPRESS,
+                        help="count a refused reply by its text and keep its reasoning (release chain12)")
     parser.add_argument("--memory-ranker-workdir", metavar="DIR", default=argparse.SUPPRESS,
                         help="a directory the ranking process may write into")
     parser.add_argument("--memory-ranker-option", metavar="KEY=VALUE", action="append",
@@ -1035,7 +1128,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.local_http_config is None or args.serving_manifest is None:
             parser.error("--local-http-config and --serving-manifest go together")
         model_source = _local_http_source(
-            args.local_http_config, args.serving_manifest, args.temperature, args.max_tokens)
+            args.local_http_config, args.serving_manifest, args.temperature, args.max_tokens,
+            thinking=getattr(args, "thinking", False))
     specs = loads_strict(args.trajectories.read_text(encoding="utf-8"))["trajectories"]
     trajectories = build_trajectories(pack, specs, args.trajectories.parent, model_source)
     args.record_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1060,7 +1154,8 @@ def main(argv: list[str] | None = None) -> int:
     engine = Engine(pack, trajectories, args.record_dir, max_rewrites=args.max_rewrites,
                     rewrite_start_limit=args.rewrite_start_limit,
                     rewrite_seed=args.rewrite_seed, text_mode=args.text_mode,
-                    text_model=args.text_model, text_url_base=args.text_url_base, **memory)
+                    text_model=args.text_model, text_url_base=args.text_url_base, **memory,
+                    thinking=getattr(args, "thinking", False))
     server = _Server(engine, token)
     port = server.server_address[1]
     temporary = args.port_file.with_name(args.port_file.name + ".tmp")

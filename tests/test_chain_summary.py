@@ -1536,3 +1536,92 @@ def test_vllm_pairing_not_decidable_pairs_nothing(tmp_path: Path) -> None:
     assert all(view["problems"] == [] for view in summary["trajectories"])
     assert ("vllm request lines / paired with an adapter call: not decidable (the log window "
             "of this pass could not be cut)") in done.stdout
+
+
+# -- release chain12: thinking runs -------------------------------------------------
+
+def test_line_class_accepts_the_thinking_planner_max_tokens() -> None:
+    module = script_module()
+    assert module.line_class(
+        "x SamplingParams(max_tokens=16384, json_object=True, seed=0)") == "planner"
+    assert module.line_class(
+        "x SamplingParams(max_tokens=8192, json_object=True, seed=0)") == "planner"
+    assert module.line_class(
+        "x SamplingParams(max_tokens=16384, json_object=False, seed=0)") == "unclassified"
+    assert module.line_class(
+        "x SamplingParams(max_tokens=1024, json_object=False, seed=0)") == "text"
+
+
+def test_a_thinking_run_shows_the_text_estimate_of_the_replaced_reply() -> None:
+    module = script_module()
+
+    def attempt(text: str, completion: int) -> dict[str, Any]:
+        return {"seed": 0, "requested_at": "2026-11-11T00:00:00+0800",
+                "model": {"mode": "local_http", "ok": False,
+                          "error_code": "CONTENT_PARSE_FAILURE", "phase": "content_parse",
+                          "prompt_tokens": 10, "completion_tokens": completion,
+                          "finish_reason": "stop", "raw_text": text},
+                "verdict": "step_parse_failure"}
+
+    call = {"state": "answered", "received_at": "2026-11-11T00:00:00+0800"}
+    step = {"step_index": 1, "outcome": "step_parse_failure",
+            "attempts": [attempt("{}", 9000), attempt("{\"a\": 1}", 9000)]}
+    thinking_attempts, _problems = module.step_attempts(
+        call, step, 4, False, 0, None, thinking=True)
+    assert thinking_attempts[1]["replaced_completion_tokens"] == 1
+    plain_attempts, _problems = module.step_attempts(
+        call, step, 4, False, 0, None)
+    assert plain_attempts[1]["replaced_completion_tokens"] == 9000
+
+
+def test_the_text_summary_classifier_accepts_the_thinking_planner_limit() -> None:
+    path = SCRIPT.parent / "chain-text-summary.py"
+    spec = importlib.util.spec_from_file_location("chain_text_summary_script", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.line_class(
+        "x SamplingParams(max_tokens=16384, json_object=True, seed=0)") == "planner"
+    assert module.line_class(
+        "x SamplingParams(max_tokens=8192, json_object=True, seed=0)") == "planner"
+
+
+def test_the_rewrite_table_labels_the_thinking_value_as_an_estimate() -> None:
+    module = script_module()
+    attempt = {"attempt": 2, "ends_as": "step_parse_failure", "issue_codes": [],
+               "refusal_code": "CONTENT_PARSE_FAILURE", "error_code": None,
+               "fate": "other", "other_as": "other", "prompt_token_delta": 0,
+               "replaced_completion_tokens": 1, "rewrite_stop": None}
+    view = {"trajectory_id": "t", "mode": "model", "ran": True, "thinking": True,
+            "steps": [{"step_index": 1, "outcome": "step_parse_failure",
+                       "attempts": [{"attempt": 1, "ends_as": "step_parse_failure",
+                                     "issue_codes": [], "refusal_code": None,
+                                     "error_code": None, "rewrite_stop": None}, attempt]}]}
+    fates = {name: 0 for name in ("identical", "passed", "refused_same_first_code",
+                                  "refused_other_first_code", "other")}
+    rewrites = {"final_within": [None, None, None], "model_trajectories_ran": 1,
+                "max_rewrites": 4, "fates": fates, "other": {}, "not_run": []}
+    text = module.render_rewrites([view], rewrites)
+    assert "prompt tokens +0 vs resent text estimate 1" in text
+
+
+def test_the_json_rewrite_row_names_the_thinking_estimate() -> None:
+    module = script_module()
+    attempt = {"attempt": 2, "ends_as": "step_parse_failure", "issue_codes": [],
+               "refusal_code": "CONTENT_PARSE_FAILURE", "error_code": None,
+               "fate": "other", "other_as": "other", "prompt_token_delta": 0,
+               "replaced_completion_tokens": 1, "rewrite_stop": None}
+    view = {"trajectory_id": "t", "mode": "model", "ran": True, "thinking": True,
+            "outcome": "step_parse_failure", "rewrites_needed": None,
+            "max_rewrites": 4,
+            "steps": [{"step_index": 1, "outcome": "step_parse_failure",
+                       "attempts": [{"attempt": 1, "ends_as": "step_parse_failure",
+                                     "issue_codes": [], "refusal_code": None,
+                                     "error_code": None, "rewrite_stop": None}, attempt]}]}
+    summary = module.rewrite_summary([view])
+    row = summary["rewrites"][0]
+    assert row["replaced_text_estimate"] == 1
+    assert "replaced_completion_tokens" not in row
+    exported = module.json_export({"trajectories": [view]})
+    attempt = exported["trajectories"][0]["steps"][0]["attempts"][1]
+    assert attempt["replaced_text_estimate"] == 1
+    assert "replaced_completion_tokens" not in attempt

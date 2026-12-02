@@ -125,7 +125,7 @@ records without a text node:
   exits 2) instead of <root>/vllm/vllm.log; --vllm-pairing not-decidable
   pairs nothing and records that the pass's window could not be cut.
 - A "Received request" line is a planner line (complete fields max_tokens=8192
-  and json_object=True), a text line (max_tokens=1024, no json_object=True) or
+  or 16384 and json_object=True), a text line (max_tokens=1024, no json_object=True) or
   unclassified. Only planner lines are paired. The other two counts are kept
   in vllm_pairing when --vllm-log is given, when one of them is not zero or
   when a trajectory has a text node, and printed on one line when one is not
@@ -146,6 +146,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -187,8 +188,8 @@ FATE_TEXT = {
     "other": "other",
 }
 # chain8: the planner asks with 8192 tokens and JSON output, the text node
-# with 1024 tokens and free text.
-PLANNER_MAX_TOKENS = 8192
+# with 1024 tokens and free text.  chain12's thinking profile asks for 16384.
+PLANNER_MAX_TOKENS = (8192, 16384)
 TEXT_MAX_TOKENS = 1024
 
 
@@ -481,7 +482,8 @@ def is_seed(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def step_attempts(call, step, max_rewrites, scripted, seed=None, rewrite_seed=None):
+def step_attempts(call, step, max_rewrites, scripted, seed=None, rewrite_seed=None,
+                  thinking=False):
     """(attempt entries, problems) of one step; problems only for recorded attempts.
 
     ``seed`` is the trajectory's, ``rewrite_seed`` the one trajectory.json names.
@@ -577,7 +579,20 @@ def step_attempts(call, step, max_rewrites, scripted, seed=None, rewrite_seed=No
         attempt["prompt_token_delta"] = (
             None if attempt["prompt_tokens"] is None or first["prompt_tokens"] is None
             else attempt["prompt_tokens"] - first["prompt_tokens"])
-        attempt["replaced_completion_tokens"] = before["completion_tokens"]
+        if thinking:
+            # chain12: the rewrite estimate counts only the text sent back; the
+            # recorded completion_tokens also hold the reasoning.
+            before_text = texts[position - 1]
+            if isinstance(before_text, str):
+                try:
+                    attempt["replaced_completion_tokens"] = math.ceil(
+                        len(before_text.encode("utf-8")) / 3)
+                except UnicodeError:
+                    attempt["replaced_completion_tokens"] = None
+            else:
+                attempt["replaced_completion_tokens"] = None
+        else:
+            attempt["replaced_completion_tokens"] = before["completion_tokens"]
     return attempts, problems
 
 
@@ -641,6 +656,7 @@ def trajectory_view(root, spec, runner):
     max_rewrites = None if summary is None else whole_number(summary.get("max_rewrites", 0))
     # Absent before chain4; None there when rewrites keep the trajectory's seed.
     rewrite_seed = (summary or {}).get("rewrite_seed")
+    thinking = (summary or {}).get("thinking") is True
     steps = []
     record_problems = []
     for call in calls:
@@ -649,7 +665,8 @@ def trajectory_view(root, spec, runner):
             continue
         attempts, found = step_attempts(call, step, max_rewrites or 0,
                                         spec.get("mode") == "scripted",
-                                        spec.get("seed"), rewrite_seed)
+                                        spec.get("seed"), rewrite_seed,
+                                        thinking=thinking)
         record_problems.extend(found)
         # trajectory.json counts each step's attempts from chain3 on.
         listed = (observed.get(step.get("step_index")) or {}).get("attempts")
@@ -846,6 +863,9 @@ def trajectory_view(root, spec, runner):
         "rewrites_needed": rewrites_needed(steps),
         "rewrite_seed": rewrite_seed,
     }
+    # chain12: present only for a thinking run, so old outputs do not change.
+    if thinking:
+        view["thinking"] = True
     # chain8: present only when a call carries a text node.
     if text_nodes:
         view["text_node"] = text_node_view(text_nodes, emitted, child_extra)
@@ -1088,7 +1108,7 @@ def line_class(line):
     match = re.search(r"\bmax_tokens=(\d+)(?=[,)])", params)
     max_tokens = int(match.group(1)) if match else None
     json_object = re.search(r"\bjson_object=True(?=[,)])", params) is not None
-    if max_tokens == PLANNER_MAX_TOKENS and json_object:
+    if max_tokens in PLANNER_MAX_TOKENS and json_object:
         return "planner"
     if max_tokens == TEXT_MAX_TOKENS and not json_object:
         return "text"
@@ -1217,6 +1237,20 @@ def render(views, extra):
     return "\n".join(lines)
 
 
+def json_export(summary):
+    """The JSON copy: a thinking run names its text estimate, never completion tokens."""
+    exported = json.loads(json.dumps(summary))
+    for view in exported["trajectories"]:
+        if not view.get("thinking"):
+            continue
+        for step in view.get("steps") or []:
+            for attempt in step.get("attempts") or []:
+                if "replaced_completion_tokens" in attempt:
+                    attempt["replaced_text_estimate"] = \
+                        attempt.pop("replaced_completion_tokens")
+    return exported
+
+
 def rewrite_summary(views):
     """The table, the three numbers and the rewrite fates of RELEASE-SPEC-chain3."""
     ran = [view for view in views if view["mode"] == "model" and view["ran"]]
@@ -1244,15 +1278,19 @@ def rewrite_summary(views):
                 fates[attempt["fate"]] = fates.get(attempt["fate"], 0) + 1
                 if attempt["fate"] == "other":
                     other[attempt["other_as"]] = other.get(attempt["other_as"], 0) + 1
-                rewrites.append({
+                entry = {
                     "trajectory_id": view["trajectory_id"],
                     "step_index": step["step_index"],
                     "attempt": attempt["attempt"],
                     "fate": attempt["fate"],
                     "other_as": attempt["other_as"],
                     "prompt_token_delta": attempt["prompt_token_delta"],
-                    "replaced_completion_tokens": attempt["replaced_completion_tokens"],
-                })
+                }
+                if view.get("thinking"):
+                    entry["replaced_text_estimate"] = attempt["replaced_completion_tokens"]
+                else:
+                    entry["replaced_completion_tokens"] = attempt["replaced_completion_tokens"]
+                rewrites.append(entry)
     summary = {
         "max_rewrites": run_max,
         "model_trajectories_ran": len(ran),
@@ -1302,9 +1340,14 @@ def render_rewrites(views, rewrites):
                     line += "  fate %s%s" % (FATE_TEXT[attempt["fate"]], (
                         " (%s)" % attempt["other_as"]) if attempt["fate"] == "other" else "")
                     delta = attempt["prompt_token_delta"]
-                    line += "  prompt tokens %s vs replaced completion %s" % (
-                        "?" if delta is None else "%+d" % delta,
-                        shown(attempt["replaced_completion_tokens"]))
+                    if view.get("thinking"):
+                        line += "  prompt tokens %s vs resent text estimate %s" % (
+                            "?" if delta is None else "%+d" % delta,
+                            shown(attempt["replaced_completion_tokens"]))
+                    else:
+                        line += "  prompt tokens %s vs replaced completion %s" % (
+                            "?" if delta is None else "%+d" % delta,
+                            shown(attempt["replaced_completion_tokens"]))
                 if attempt["rewrite_stop"] is not None:
                     line += "  rewrite stopped: %s" % attempt["rewrite_stop"]
                 lines.append(line)
@@ -1444,7 +1487,7 @@ def main():
     print(render(views, extra))
     if args.json:
         with open(args.json, "w", encoding="utf-8") as handle:
-            json.dump(summary, handle, indent=2, sort_keys=True)
+            json.dump(json_export(summary), handle, indent=2, sort_keys=True)
             handle.write("\n")
     if args.check_scripted:
         print("CHAIN_SCRIPTED_OK" if status == 0 else "CHAIN_SCRIPTED_FAILED")

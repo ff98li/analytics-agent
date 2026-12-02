@@ -18,6 +18,11 @@
 # archive after the scripted phase and after every trajectory. This script
 # deletes nothing: its scratch files stay in the job's private runtime directory.
 #
+# Release chain12: STACK_CHAIN_THINKING=1 runs the planner with thinking on;
+# unset or empty is exactly commit 2c2c093's run. It is checked here together
+# with STACK_CHAIN_THINKING_EFFORT, STACK_CHAIN_THINKING_JSON and
+# STACK_CHAIN_THINKING_CONTROL (the matched thinking-off control: the same
+# profile, with enable_thinking false and enabled=0 in the log line).
 # Release chain8: with STACK_CHAIN_TEXT_NODE=1 the model trajectories run as
 # arm A (pass-a and four scripted finals, the final's prompt view as a second
 # leaf, then our own text request) and arm B (the same with the engine's text
@@ -46,10 +51,119 @@ chain_model_variables() {
     local gdn="${STACK_CHAIN_GDN_PREFILL_BACKEND:-}"
     local seconds="" seconds_set=0
     local snapshot_dir parent value
+    local thinking="${STACK_CHAIN_THINKING:-}"
+    local effort="${STACK_CHAIN_THINKING_EFFORT:-}"
+    local thinking_json="${STACK_CHAIN_THINKING_JSON:-}"
+    local control="${STACK_CHAIN_THINKING_CONTROL:-}"
+    local text_node="${STACK_CHAIN_TEXT_NODE:-}"
+    local hard_stop_max=9000
     model_override=0
     hard_stop_override=0
     gdn_override=0
     gdn_prefill_backend_args=()
+    # The timestamp below is accepted only in decimal, before any arithmetic.
+    case "${STACK_JOB_STARTED_AT+x}" in
+        x)
+            case "$job_started_at" in
+                ''|*[!0-9]*)
+                    printf 'chain-run: STACK_JOB_STARTED_AT must be an integer number of epoch seconds when STACK_CHAIN_HARD_STOP_SECONDS is set\n' >&2
+                    return 2 ;;
+            esac
+            ;;
+    esac
+    while [ "${#job_started_at}" -gt 1 ] && [ "${job_started_at#0}" != "$job_started_at" ]; do
+        job_started_at="${job_started_at#0}"
+    done
+    if [ "${#job_started_at}" -gt 12 ]; then
+        printf 'chain-run: STACK_JOB_STARTED_AT must be an integer number of epoch seconds when STACK_CHAIN_HARD_STOP_SECONDS is set\n' >&2
+        return 2
+    fi
+    job_started_at=$((10#$job_started_at))
+    thinking_profile=0
+    thinking_control=0
+    thinking_effort=default
+    thinking_json_mode=auto
+    max_model_len=16384
+    call_deadline_seconds=300
+    rewrite_start_limit_seconds=540
+    planner_timeout_seconds=900
+    vllm_thinking_args=()
+    model_thinking_args=()
+    # Release chain12: one switch; a value is never printed.  The profile adds
+    # only the values the design names.  Refusals are one line, exit 2, here.
+    case "$thinking" in
+        *$'\n'*|*$'\r'*)
+            printf 'chain-run: STACK_CHAIN_THINKING must be 1\n' >&2
+            return 2 ;;
+    esac
+    if [ -n "$thinking" ]; then
+        if [ "$thinking" != "1" ]; then
+            printf 'chain-run: STACK_CHAIN_THINKING must be 1\n' >&2
+            return 2
+        fi
+        if [ -n "$text_node" ]; then
+            printf 'chain-run: STACK_CHAIN_THINKING cannot be combined with STACK_CHAIN_TEXT_NODE\n' >&2
+            return 2
+        fi
+        thinking_profile=1
+        hard_stop_max=36000
+    fi
+    if [ "$thinking_profile" = 1 ]; then
+        if [ -n "$effort" ]; then
+            case "$effort" in
+                *$'\n'*|*$'\r'*)
+                    printf 'chain-run: STACK_CHAIN_THINKING_EFFORT must be medium\n' >&2
+                    return 2 ;;
+            esac
+        fi
+        if [ -n "$thinking_json" ]; then
+            case "$thinking_json" in
+                *$'\n'*|*$'\r'*)
+                    printf 'chain-run: STACK_CHAIN_THINKING_JSON must be compact\n' >&2
+                    return 2 ;;
+            esac
+        fi
+        if [ -n "$effort" ] && ! printf '%s\n' "$effort" | LC_ALL=C grep -Eq '^medium$'; then
+            printf 'chain-run: STACK_CHAIN_THINKING_EFFORT must be medium\n' >&2
+            return 2
+        fi
+        if [ -n "$thinking_json" ] && ! printf '%s\n' "$thinking_json" | LC_ALL=C grep -Eq '^compact$'; then
+            printf 'chain-run: STACK_CHAIN_THINKING_JSON must be compact\n' >&2
+            return 2
+        fi
+        case "$control" in
+            ''|1) ;;
+            *) printf 'chain-run: STACK_CHAIN_THINKING_CONTROL must be 1\n' >&2; return 2 ;;
+        esac
+        [ "$control" != "1" ] || thinking_control=1
+        [ "$effort" != "medium" ] || thinking_effort=medium
+        [ "$thinking_json" != "compact" ] || thinking_json_mode=compact
+        max_model_len=32768
+        call_deadline_seconds=1200
+        rewrite_start_limit_seconds=2400
+        planner_timeout_seconds=3700
+        vllm_thinking_args=(--reasoning-parser qwen3)
+        if [ "$thinking_effort" = "medium" ]; then
+            vllm_thinking_args+=(--default-chat-template-kwargs '{"reasoning_effort": "medium"}')
+        fi
+        if [ "$thinking_json_mode" = "compact" ]; then
+            vllm_thinking_args+=(--structured-outputs-config '{"backend": "xgrammar", "disable_any_whitespace": true}')
+        fi
+        model_thinking_args=(--thinking --max-tokens 16384)
+    else
+        if [ -n "$control" ]; then
+            printf 'chain-run: STACK_CHAIN_THINKING_CONTROL requires STACK_CHAIN_THINKING=1\n' >&2
+            return 2
+        fi
+        if [ -n "$effort" ]; then
+            printf 'chain-run: STACK_CHAIN_THINKING_EFFORT requires STACK_CHAIN_THINKING=1\n' >&2
+            return 2
+        fi
+        if [ -n "$thinking_json" ]; then
+            printf 'chain-run: STACK_CHAIN_THINKING_JSON requires STACK_CHAIN_THINKING=1\n' >&2
+            return 2
+        fi
+    fi
     # Release chain11: the 27B jobs on an H100 need vLLM's triton GDN prefill
     # backend; the 8B and 9B jobs on the A100 must not get the flag.  Only that
     # one value is accepted; empty means no switch.  A wrong value (a line feed
@@ -89,7 +203,7 @@ chain_model_variables() {
     esac
     case "$seconds" in
         *$'\n'*|*$'\r'*)
-            printf 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to 9000\n' >&2
+            printf 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to %s\n' "$hard_stop_max" >&2
             return 2 ;;
     esac
     if [ -n "$alias" ] || [ -n "$revision" ] || [ -n "$snapshot" ]; then
@@ -137,26 +251,21 @@ chain_model_variables() {
         hard_stop_override=1
         case "$seconds" in
             ''|*[!0-9]*)
-                printf 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to 9000\n' >&2
+                printf 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to %s\n' "$hard_stop_max" >&2
                 return 2 ;;
         esac
         while [ "${seconds#0}" != "$seconds" ]; do
             seconds="${seconds#0}"
         done
-        if [ -z "$seconds" ] || [ "${#seconds}" -gt 4 ]; then
-            printf 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to 9000\n' >&2
+        if [ -z "$seconds" ] || [ "${#seconds}" -gt 5 ]; then
+            printf 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to %s\n' "$hard_stop_max" >&2
             return 2
         fi
         value=$((10#$seconds))
-        if [ "$value" -lt 600 ] || [ "$value" -gt 9000 ]; then
-            printf 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to 9000\n' >&2
+        if [ "$value" -lt 600 ] || [ "$value" -gt "$hard_stop_max" ]; then
+            printf 'chain-run: STACK_CHAIN_HARD_STOP_SECONDS must be an integer from 600 to %s\n' "$hard_stop_max" >&2
             return 2
         fi
-        case "$job_started_at" in
-            ''|*[!0-9]*)
-                printf 'chain-run: STACK_JOB_STARTED_AT must be an integer number of epoch seconds when STACK_CHAIN_HARD_STOP_SECONDS is set\n' >&2
-                return 2 ;;
-        esac
         if [ -n "${SLURM_JOB_END_TIME+x}" ]; then
             case "$SLURM_JOB_END_TIME" in
                 *$'\n'*|*$'\r'*)
@@ -201,16 +310,21 @@ call_deadline_seconds=300
 # ends below the planner timeout of chain-trajectory.yaml; test-stack-scripts.sh
 # checks the sum.
 rewrite_start_limit_seconds=540
+max_model_len=16384
+planner_timeout_seconds=900
 # Release chain4: every rewrite is asked with this seed; the first reply of a
 # step keeps the trajectory's seed (0 or 1).
 rewrite_seed=67
-job_started_at="${STACK_JOB_STARTED_AT:-$(date +%s)}"
+job_started_at="${STACK_JOB_STARTED_AT-$(date +%s)}"
 chain_model_variables || exit 2
 if [ "$model_override" = 1 ] || [ "$hard_stop_override" = 1 ]; then
     log "CHAIN_MODEL_OVERRIDE alias=$model_alias revision=$model_revision hard_stop_seconds=$hard_stop_seconds"
 fi
 if [ "${gdn_override:-0}" = 1 ]; then
     log "CHAIN_GDN_PREFILL_BACKEND value=triton"
+fi
+if [ "$thinking_profile" = 1 ]; then
+    log "CHAIN_THINKING enabled=$((1 - thinking_control)) effort=$thinking_effort json=$thinking_json_mode max_model_len=32768 max_tokens=16384 call_deadline_seconds=1200 rewrite_start_limit_seconds=2400 planner_timeout_seconds=3700 reasoning_parser=qwen3"
 fi
 # The model phase ends hard_stop_seconds after the job started at the latest
 # (2580, 43 minutes, unless the environment overrides it); the rest of the hour
@@ -226,6 +340,31 @@ source "$SCRIPT_DIR/chain-text-lib.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/chain-memory-lib.sh"
 
+# -- thinking profile ----------------------------------------------------------
+
+render_thinking_trajectory() {
+    # Release chain12: the template keeps timeout_sec: 900.0; the profile's
+    # rendered copy has 3700.0.  Not one occurrence stops the run with one line.
+    local count
+    count="$(grep -c 'timeout_sec: 900.0' "$SCRIPT_DIR/chain-trajectory.yaml" || true)"
+    api_keys="$(grep -c '^  api:$' "$SCRIPT_DIR/chain-trajectory.yaml" || true)"
+    if [ "$count" != 1 ] || [ "$api_keys" != 1 ]; then
+        printf 'chain-run: chain-trajectory.yaml must hold exactly one timeout_sec: 900.0 (found %s)\n' "$count" >&2
+        exit 1
+    fi
+    sed 's/^    timeout_sec: 900\.0$/    timeout_sec: 3700.0/' \
+        "$SCRIPT_DIR/chain-trajectory.yaml" >"$chain_dir/chain-trajectory.thinking.yaml" || exit 1
+    api_timeout="$(awk '/^  api:$/ { inside = 1; next }
+        inside && /^  [^ ]/ { exit }
+        inside && /^    timeout_sec: / { print; exit }' "$chain_dir/chain-trajectory.thinking.yaml")"
+    if [ "$api_timeout" != "    timeout_sec: 3700.0" ] ||
+            grep -Fq '    timeout_sec: 900.0' "$chain_dir/chain-trajectory.thinking.yaml"; then
+        printf 'chain-run: the rendered trajectory yaml has no 3700.0 planner timeout\n' >&2
+        exit 1
+    fi
+    trajectory_template="$chain_dir/chain-trajectory.thinking.yaml"
+}
+
 chain_dir="$STACK_ROOT/logs/chain"
 archive_dir="$STACK_LOG_ARCHIVE_ROOT/stack-logs-${SLURM_JOB_ID:-manual}-$(hostname)/chain"
 api_base="http://127.0.0.1:$STACK_LUMILAKE_PORT/api/v1"
@@ -240,6 +379,8 @@ vllm_curl_config="$STACK_CURL_CONFIG_DIR/chain-vllm.conf"
 service_env_dir="$STACK_RUNTIME_DIR/service-env"
 mkdir -p "$chain_dir/trajectories" "$chain_dir/vllm" "$service_env_dir"
 chmod 700 "$chain_dir" "$chain_dir/trajectories" "$chain_dir/vllm" "$service_env_dir"
+trajectory_template="$SCRIPT_DIR/chain-trajectory.yaml"
+[ "$thinking_profile" != 1 ] || render_thinking_trajectory
 text_vars
 
 # -- helpers -----------------------------------------------------------------
@@ -572,7 +713,7 @@ run_trajectory() {
     started_local="$(date '+%m-%d %H:%M:%S')"
     current_trajectory="$id"
     request="$STACK_RUNTIME_DIR/chain-${pass_tag}$id.$$.request.json"
-    python3 - "$SCRIPT_DIR/chain-trajectory.yaml" "$adapter_token_file" "$adapter_port" "$id" \
+    python3 - "$trajectory_template" "$adapter_token_file" "$adapter_port" "$id" \
         "$request" "$base/workflow.yaml" "$base/submit-request.json" <<'PY' || { log "$id: could not build the request"; current_trajectory=""; return 1; }
 import json
 import sys
@@ -673,11 +814,12 @@ start_vllm() {
         "$SERVICE_ENV_FILE" "$STACK_ROOT" \
         "$chain_python" -m vllm.entrypoints.openai.api_server \
         --model "$model_snapshot" --served-model-name "$model_alias" \
-        --host 127.0.0.1 --port "$vllm_port" --dtype bfloat16 --max-model-len 16384 \
+        --host 127.0.0.1 --port "$vllm_port" --dtype bfloat16 --max-model-len "$max_model_len" \
         --max-num-seqs 1 --gpu-memory-utilization 0.85 --enforce-eager --seed 0 \
         --enable-log-requests --generation-config vllm \
         --override-generation-config '{"temperature": 0.7, "top_p": 0.8, "top_k": 20}' \
-        ${gdn_prefill_backend_args[@]+"${gdn_prefill_backend_args[@]}"} || return 1
+        ${gdn_prefill_backend_args[@]+"${gdn_prefill_backend_args[@]}"} \
+        ${vllm_thinking_args[@]+"${vllm_thinking_args[@]}"} || return 1
     log "vLLM starting on 127.0.0.1:$vllm_port"
     for tries in $(seq 1 "$vllm_ready_seconds"); do
         tracked_process_alive chain-vllm || { log "vLLM exited; see vllm/vllm.log"; return 1; }
@@ -714,18 +856,19 @@ PY
 
 write_transport_config() {
     python3 - "$chain_dir/vllm" "$vllm_port" "$model_alias" "$model_snapshot" "$model_revision" \
-        "$call_deadline_seconds" "${SLURM_JOB_ID:-manual}" <<'PY'
+        "$call_deadline_seconds" "${SLURM_JOB_ID:-manual}" "$thinking_profile" "$thinking_control" <<'PY'
 import json
 import sys
 import time
 
-out, port, alias, snapshot, revision, deadline, job = sys.argv[1:]
+out, port, alias, snapshot, revision, deadline, job, thinking, control = sys.argv[1:]
 config = {
     "host": "127.0.0.1", "port": int(port), "path": "/v1/chat/completions",
     "expected_server_alias": alias, "model_artifact": snapshot,
     "model_revision": revision, "api_key_env": "CP5105_SOC_LOCAL_KEY",
     "socket_timeout_seconds": float(deadline), "total_deadline_seconds": float(deadline),
-    "max_response_bytes": 1048576, "enable_thinking": False,
+    "max_response_bytes": 1048576,
+    "enable_thinking": bool(int(thinking)) and not bool(int(control)),
 }
 manifest = {
     "expected_server_alias": alias, "model_artifact": snapshot, "model_revision": revision,
@@ -750,6 +893,7 @@ run_model_pass() {
         --serving-manifest "$chain_dir/vllm/serving-manifest.json" \
         ${text_args[@]+"${text_args[@]}"} \
         $(memory_args) \
+        ${model_thinking_args[@]+"${model_thinking_args[@]}"} \
         --max-rewrites 4 --rewrite-start-limit "$rewrite_start_limit_seconds" \
         --rewrite-seed "$rewrite_seed"; then
         [ "${STACK_CHAIN_MEMORY:-}" != 1 ] || [ "${memory_ready:-0}" != 1 ] || log "CHAIN9_MEMORY_ADAPTER $(python3 -c 'import json, sys; record = json.load(open(sys.argv[1], encoding="utf-8")); choices = record["choices"]; print("chosen=%d trajectories=%d store_status=%s" % (len([1 for item in choices.values() if item["status"] == "chosen"]), len(choices), record["store_status"]))' "$run_dir/adapter/memory.json" 2>/dev/null || echo record_missing)"

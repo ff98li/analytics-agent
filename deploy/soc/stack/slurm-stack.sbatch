@@ -30,6 +30,42 @@ unset slurm_log slurm_log_dir
 STACK_DIR="${STACK_DIR:-$HOME/lakehouse/stack}"
 # shellcheck disable=SC1090
 source "$STACK_DIR/stack-env.sh"
+
+# Release chain12: with STACK_CHAIN_THINKING=1 the timeout around chain-run.sh
+# can be raised from 4800 to 40000 seconds; the value is refused without the
+# switch, one line on stderr and exit 2 before chain-run.sh starts.
+chain_run_timeout=4800
+chain_run_timeout_variables() {
+    local value stripped
+    if [ -n "${STACK_CHAIN_RUN_TIMEOUT_SECONDS+x}" ]; then
+        if [ "${STACK_CHAIN_THINKING:-}" != "1" ]; then
+            printf 'chain-run: STACK_CHAIN_RUN_TIMEOUT_SECONDS requires STACK_CHAIN_THINKING=1\n' >&2
+            return 2
+        fi
+        value="${STACK_CHAIN_RUN_TIMEOUT_SECONDS}"
+        case "$value" in
+            ''|*[!0-9]*)
+                printf 'chain-run: STACK_CHAIN_RUN_TIMEOUT_SECONDS must be an integer from 4800 to 40000\n' >&2
+                return 2 ;;
+        esac
+        stripped="$value"
+        while [ "${stripped#0}" != "$stripped" ]; do
+            stripped="${stripped#0}"
+        done
+        if [ -z "$stripped" ] || [ "${#stripped}" -gt 5 ]; then
+            printf 'chain-run: STACK_CHAIN_RUN_TIMEOUT_SECONDS must be an integer from 4800 to 40000\n' >&2
+            return 2
+        fi
+        value=$((10#$stripped))
+        if [ "$value" -lt 4800 ] || [ "$value" -gt 40000 ]; then
+            printf 'chain-run: STACK_CHAIN_RUN_TIMEOUT_SECONDS must be an integer from 4800 to 40000\n' >&2
+            return 2
+        fi
+        chain_run_timeout="$value"
+    fi
+    return 0
+}
+chain_run_timeout_variables || exit 2
 # shellcheck disable=SC1090
 source "$STACK_DIR/process-lib.sh"
 # shellcheck disable=SC1090
@@ -162,7 +198,7 @@ if [ "${STACK_TEST_MODE:-${STACK_ONESHOT:-0}}" = "1" ]; then
         # code is decided by the data and the scripted trajectory (and by its
         # own services stopping), and a non-zero one fails the job after the
         # usual EXIT cleanup.
-        timeout --signal=TERM --kill-after=180 4800 bash "$STACK_DIR/chain-run.sh"
+        timeout --signal=TERM --kill-after=180 "$chain_run_timeout" bash "$STACK_DIR/chain-run.sh"
     fi
     if [ "${STACK_TEST_RESTORE:-1}" = "1" ]; then
         echo "=== STACK_TEST_MODE: quiesced checkpoint + in-allocation restore rehearsal ==="
